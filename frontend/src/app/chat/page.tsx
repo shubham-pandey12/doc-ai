@@ -17,7 +17,10 @@ import {
   AlertCircle,
   ArrowUp,
   BookOpen,
+  Calculator,
+  Check,
   FileText,
+  ListTree,
   Loader2,
   PanelRightClose,
   PanelRightOpen,
@@ -40,15 +43,27 @@ import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
 
 const SUGGESTED_PROMPTS = [
-  'Summarize the key policies and guidelines in my documents.',
-  'What specific numbers, limits, or deadlines are mentioned?',
-  'List the main sections covered across my uploaded files.',
+  {
+    icon: FileText,
+    label: 'Summary',
+    prompt: 'Summarize the key policies and guidelines in my documents.',
+  },
+  {
+    icon: Calculator,
+    label: 'Figures & Limits',
+    prompt: 'What specific numbers, limits, or deadlines are mentioned?',
+  },
+  {
+    icon: ListTree,
+    label: 'Structure',
+    prompt: 'List the main sections covered across my uploaded files.',
+  },
 ];
 
 const RETRIEVAL_STAGES = [
-  'Searching vector & keyword indexes…',
-  'Ranking relevant passages…',
-  'Verifying citations & grounding…',
+  { short: 'Hybrid Search', detail: 'Searching vector & keyword indexes…' },
+  { short: 'Passage Ranking', detail: 'Ranking relevant passages…' },
+  { short: 'Grounding Guard', detail: 'Verifying citations & grounding…' },
 ];
 
 function RetrievalThinkingCard() {
@@ -57,48 +72,59 @@ function RetrievalThinkingCard() {
   useEffect(() => {
     const id = setInterval(() => {
       setStageIdx((i) => (i + 1) % RETRIEVAL_STAGES.length);
-    }, 2200);
+    }, 2000);
     return () => clearInterval(id);
   }, []);
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 10 }}
+      initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       exit={{ opacity: 0, y: -4 }}
-      transition={{ duration: 0.2 }}
+      transition={{ duration: 0.22 }}
       className="flex justify-start"
     >
-      <div className="flex flex-col gap-2 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3.5 shadow-2xs">
-        <div className="flex items-center gap-2.5 text-sm text-[var(--text-secondary)]">
-          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-          <AnimatePresence mode="wait">
-            <motion.span
-              key={stageIdx}
-              initial={{ opacity: 0, y: 4 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.18 }}
-              className="text-[13.5px] font-medium text-[var(--text-primary)]"
-            >
-              {RETRIEVAL_STAGES[stageIdx]}
-            </motion.span>
-          </AnimatePresence>
+      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-xs">
+        <div className="p-4">
+          <div className="flex items-center gap-2.5 text-sm">
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" />
+            <AnimatePresence mode="wait">
+              <motion.span
+                key={stageIdx}
+                initial={{ opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                transition={{ duration: 0.18 }}
+                className="text-[13.5px] font-medium text-[var(--text-primary)]"
+              >
+                {RETRIEVAL_STAGES[stageIdx].detail}
+              </motion.span>
+            </AnimatePresence>
+          </div>
+
+          <div className="mt-3 flex items-center gap-2">
+            {RETRIEVAL_STAGES.map((stage, i) => {
+              const done = i < stageIdx;
+              const active = i === stageIdx;
+              return (
+                <div
+                  key={stage.short}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                    active
+                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : done
+                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]'
+                  }`}
+                >
+                  {done && <Check className="h-3 w-3" />}
+                  <span>{stage.short}</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
-        <div className="flex items-center gap-1.5 pl-6">
-          {RETRIEVAL_STAGES.map((_, i) => (
-            <span
-              key={i}
-              className={`h-1 rounded-full transition-all duration-300 ${
-                i === stageIdx
-                  ? 'w-6 bg-[var(--accent)]'
-                  : i < stageIdx
-                    ? 'w-2.5 bg-[var(--accent-border)]'
-                    : 'w-2 bg-[var(--border-default)]'
-              }`}
-            />
-          ))}
-        </div>
+        <div className="vl-shimmer-bar h-1 w-full bg-[var(--bg-subtle)]" />
       </div>
     </motion.div>
   );
@@ -637,43 +663,61 @@ function ChatWorkspaceInner() {
               <motion.div
                 initial={{ opacity: 0, y: 12 }}
                 animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.28 }}
-                className="my-8 flex flex-col items-center text-center"
+                transition={{ duration: 0.3 }}
+                className="relative my-6 flex flex-col items-center overflow-hidden rounded-3xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 px-6 py-10 text-center"
               >
-                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-text)]">
+                <div className="vl-dot-grid pointer-events-none absolute inset-0 opacity-45" aria-hidden="true" />
+                <div className="vl-hero-wash pointer-events-none absolute inset-0" aria-hidden="true" />
+
+                <span className="relative z-10 inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--bg-surface)] px-3.5 py-1 text-xs font-medium text-[var(--accent-text)] shadow-2xs">
                   <Sparkles className="h-3.5 w-3.5" />
                   {activeScopeCount} {activeScopeCount === 1 ? 'document' : 'documents'} ready for Q&amp;A
                 </span>
-                <h2 className="mt-4 font-serif text-2xl font-medium text-[var(--text-primary)] sm:text-3xl">
+                <h2 className="relative z-10 mt-4 font-serif text-2xl font-medium text-[var(--text-primary)] sm:text-3xl">
                   What would you like to verify?
                 </h2>
-                <p className="mt-2 max-w-lg text-sm leading-relaxed text-[var(--text-secondary)]">
+                <p className="relative z-10 mt-2 max-w-lg text-sm leading-relaxed text-[var(--text-secondary)]">
                   Ask in natural language. Hover or click inline citations to inspect exact
-                  passages side-by-side, and press{' '}
+                  passages side-by-side, or press{' '}
                   <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                     Ctrl K
                   </kbd>{' '}
                   anytime to switch documents.
                 </p>
 
-                <div className="mt-6 grid w-full max-w-xl gap-2.5 text-left">
-                  {SUGGESTED_PROMPTS.map((prompt, idx) => (
-                    <motion.button
-                      key={prompt}
-                      type="button"
-                      initial={{ opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.22, delay: 0.08 + idx * 0.06 }}
-                      whileHover={{ x: 3 }}
-                      whileTap={{ scale: 0.99 }}
-                      onClick={() => void submitQuestion(prompt)}
-                      disabled={sending}
-                      className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-left text-[13.5px] text-[var(--text-primary)] shadow-2xs transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]/50 disabled:opacity-50"
-                    >
-                      <span>{prompt}</span>
-                      <ArrowUp className="h-4 w-4 shrink-0 rotate-45 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent)]" />
-                    </motion.button>
-                  ))}
+                <div className="relative z-10 mt-7 grid w-full max-w-xl gap-2.5 text-left">
+                  {SUGGESTED_PROMPTS.map((item, idx) => {
+                    const Icon = item.icon;
+                    return (
+                      <motion.button
+                        key={item.prompt}
+                        type="button"
+                        initial={{ opacity: 0, y: 10 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.24, delay: 0.08 + idx * 0.06 }}
+                        whileHover={{ y: -2, x: 2 }}
+                        whileTap={{ scale: 0.99 }}
+                        onClick={() => void submitQuestion(item.prompt)}
+                        disabled={sending}
+                        className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-left shadow-2xs transition-all hover:border-[var(--accent-border)] hover:shadow-sm disabled:opacity-50"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-subtle)] text-[var(--accent)] transition-colors group-hover:bg-[var(--accent-soft)]">
+                            <Icon className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <span className="block text-[10.5px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                              {item.label}
+                            </span>
+                            <span className="text-[13.5px] text-[var(--text-primary)]">
+                              {item.prompt}
+                            </span>
+                          </div>
+                        </div>
+                        <ArrowUp className="h-4 w-4 shrink-0 rotate-45 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent)]" />
+                      </motion.button>
+                    );
+                  })}
                 </div>
               </motion.div>
             ) : (

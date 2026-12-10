@@ -49,6 +49,57 @@ html {
   scroll-behavior: smooth;
 }
 
+/* Architectural dot-grid canvas texture */
+.vl-dot-grid {
+  background-image: radial-gradient(rgba(28, 25, 23, 0.08) 1px, transparent 1px);
+  background-size: 22px 22px;
+}
+
+/* Subtle editorial ambient top wash */
+.vl-hero-wash {
+  background: radial-gradient(
+    ellipse 70% 50% at 50% -10%,
+    rgba(15, 118, 110, 0.09) 0%,
+    rgba(15, 118, 110, 0.02) 45%,
+    transparent 75%
+  );
+}
+
+/* Sleek scanning shimmer for active processing / retrieval */
+@keyframes vl-shimmer-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.vl-shimmer-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.vl-shimmer-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(15, 118, 110, 0.28),
+    transparent
+  );
+  animation: vl-shimmer-slide 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .vl-shimmer-bar::after {
+    animation: none;
+  }
+}
+
 /* Custom subtle scrollbars for workspace panes */
 .vl-scroll::-webkit-scrollbar {
   width: 6px;

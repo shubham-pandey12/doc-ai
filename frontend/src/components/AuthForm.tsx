@@ -90,32 +90,71 @@ export function AuthForm({ mode }: AuthFormProps) {
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] lg:flex-row">
       {/* Left Brand Panel (Desktop) */}
-      <aside className="hidden w-[44%] flex-col justify-between border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] p-10 xl:p-14 lg:flex">
-        <BrandMark href="/" />
+      <aside className="relative hidden w-[44%] flex-col justify-between overflow-hidden border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] p-10 xl:p-14 lg:flex">
+        <div className="vl-dot-grid pointer-events-none absolute inset-0 opacity-50" aria-hidden="true" />
+        <div className="vl-hero-wash pointer-events-none absolute inset-0" aria-hidden="true" />
 
-        <div className="max-w-md">
-          <h2 className="font-serif text-3xl font-medium leading-tight tracking-tight text-[var(--text-primary)] xl:text-4xl">
+        <div className="relative z-10">
+          <BrandMark href="/" />
+        </div>
+
+        <div className="relative z-10 max-w-md">
+          <motion.h2
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.35 }}
+            className="font-serif text-3xl font-medium leading-tight tracking-tight text-[var(--text-primary)] xl:text-4xl"
+          >
             Answers you can verify, from documents only you can access.
-          </h2>
+          </motion.h2>
 
           <ul className="mt-8 space-y-4">
-            {HIGHLIGHTS.map((item) => {
+            {HIGHLIGHTS.map((item, idx) => {
               const Icon = item.icon;
               return (
-                <li key={item.text} className="flex items-start gap-3">
+                <motion.li
+                  key={item.text}
+                  initial={{ opacity: 0, x: -8 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.28, delay: 0.1 + idx * 0.07 }}
+                  className="flex items-start gap-3"
+                >
                   <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent-border)]">
                     <Icon className="h-3.5 w-3.5" />
                   </span>
                   <span className="text-sm leading-relaxed text-[var(--text-secondary)]">
                     {item.text}
                   </span>
-                </li>
+                </motion.li>
               );
             })}
           </ul>
+
+          {/* Floating mini verified citation preview */}
+          <motion.div
+            initial={{ opacity: 0, y: 14 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.4, delay: 0.32 }}
+            className="mt-8 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)]/95 p-4 shadow-sm"
+          >
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--accent)]">
+                <span className="rounded border border-[var(--accent-border)] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px]">
+                  [1]
+                </span>
+                company-policy.pdf
+              </span>
+              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)]">
+                Page 2
+              </span>
+            </div>
+            <p className="mt-2 border-l-2 border-l-[var(--accent)] pl-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              &ldquo;Every factual claim is checked against your uploaded passages before an answer is shown.&rdquo;
+            </p>
+          </motion.div>
         </div>
 
-        <p className="text-xs text-[var(--text-muted)]">
+        <p className="relative z-10 text-xs text-[var(--text-muted)]">
           Private document intelligence · Verifiable source citations
         </p>
       </aside>

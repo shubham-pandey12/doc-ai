@@ -162,7 +162,7 @@ export function MessageCard({
       transition={{ duration: 0.24, ease: 'easeOut' }}
       className="flex justify-start"
     >
-      <article className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-2xs transition-shadow hover:shadow-xs sm:p-6">
+      <article className="w-full overflow-hidden rounded-2xl border border-[var(--border-default)] border-t-2 border-t-[var(--accent)]/80 bg-[var(--bg-surface)] p-5 shadow-xs transition-shadow hover:shadow-sm sm:p-6">
         <MarkdownAnswer
           content={message.content}
           sourceMap={sourceMap}

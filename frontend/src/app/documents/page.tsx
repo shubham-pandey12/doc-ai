@@ -93,12 +93,14 @@ export default function DocumentsPage() {
     let ready = 0;
     let processing = 0;
     let failed = 0;
+    let totalPages = 0;
     for (const d of documents) {
       if (d.status === 'ready') ready++;
       else if (d.status === 'processing') processing++;
       else if (d.status === 'failed') failed++;
+      if (typeof d.pages === 'number') totalPages += d.pages;
     }
-    return { all: documents.length, ready, processing, failed };
+    return { all: documents.length, ready, processing, failed, totalPages };
   }, [documents]);
 
   const filteredDocuments = useMemo(() => {
@@ -281,6 +283,34 @@ export default function DocumentsPage() {
           </motion.div>
 
           <AiStatusBanner status={aiStatus} />
+
+          {/* Live Workspace Summary Strip (real counts from uploaded documents) */}
+          {!docsLoading && documents.length > 0 && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              {[
+                { label: 'Total Documents', value: String(counts.all), note: 'Stored in your private workspace' },
+                { label: 'Ready for Q&A', value: String(counts.ready), note: counts.processing > 0 ? `${counts.processing} currently indexing` : 'Indexed & citation-ready' },
+                { label: 'Indexed Pages', value: String(counts.totalPages), note: 'Extracted across uploaded files' },
+              ].map((stat, idx) => (
+                <motion.div
+                  key={stat.label}
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.22, delay: idx * 0.05 }}
+                  whileHover={{ y: -2 }}
+                  className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3.5 shadow-2xs transition-colors hover:border-[var(--border-strong)]"
+                >
+                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    {stat.label}
+                  </p>
+                  <p className="mt-1 font-serif text-2xl font-medium text-[var(--text-primary)]">
+                    {stat.value}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)]">{stat.note}</p>
+                </motion.div>
+              ))}
+            </div>
+          )}
 
           {/* Animated Drag-and-Drop Upload Zone */}
           <motion.div
@@ -508,9 +538,12 @@ export default function DocumentsPage() {
                           )}
 
                           {doc.status === 'processing' && (
-                            <p className="mt-2 text-[13px] text-[var(--text-muted)]">
-                              Extracting layout, chunking sections, and generating embeddings…
-                            </p>
+                            <div className="mt-2.5 space-y-1.5">
+                              <p className="text-[13px] text-[var(--text-muted)]">
+                                Extracting layout, chunking sections, and generating embeddings…
+                              </p>
+                              <div className="vl-shimmer-bar h-1.5 w-full max-w-xs rounded-full bg-[var(--status-processing-bg)]" />
+                            </div>
                           )}
 
                           {doc.status === 'failed' && doc.error && (
