@@ -5,3 +5,4 @@ dist
 .env.local
 data/
 *.log
+frontend/next-env.d.ts
