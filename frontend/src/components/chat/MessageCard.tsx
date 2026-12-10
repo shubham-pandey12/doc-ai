@@ -1,6 +1,7 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
   Check,
@@ -39,17 +40,26 @@ export function MessageCard({
   const [copied, setCopied] = useState(false);
   const [showClosest, setShowClosest] = useState(false);
 
+  const sourceMap = useMemo(() => {
+    const m = new Map<number, CitationSource>();
+    for (const s of message.sources) m.set(s.n, s);
+    return m;
+  }, [message.sources]);
+
   if (message.role === 'user') {
     return (
-      <div className="flex justify-end">
+      <motion.div
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.2, ease: 'easeOut' }}
+        className="flex justify-end"
+      >
         <div className="max-w-[85%] rounded-2xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-4 py-3 text-[15px] leading-relaxed text-[var(--text-primary)] sm:max-w-[78%]">
           <p className="whitespace-pre-wrap break-words">{message.content}</p>
         </div>
-      </div>
+      </motion.div>
     );
   }
-
-  const validNumbers = new Set(message.sources.map((s) => s.n));
 
   async function handleCopy() {
     try {
@@ -62,10 +72,15 @@ export function MessageCard({
     }
   }
 
-  // Insufficient evidence / refusal card — visually distinct so it NEVER looks like a verified answer
+  // Insufficient evidence / refusal card
   if (message.notFound) {
     return (
-      <div className="flex justify-start">
+      <motion.div
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.24, ease: 'easeOut' }}
+        className="flex justify-start"
+      >
         <div className="w-full rounded-2xl border border-[var(--status-processing-border)] bg-[var(--status-processing-bg)] p-5 text-amber-950 shadow-2xs">
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-800">
             <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
@@ -101,43 +116,56 @@ export function MessageCard({
                 )}
               </button>
 
-              {showClosest && (
-                <ul className="mt-2.5 space-y-2">
-                  {message.closestMatches.map((m, i) => (
-                    <li
-                      key={`${m.documentId}-${i}`}
-                      className="rounded-xl border border-amber-200/80 bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
-                    >
-                      <div className="font-medium text-[var(--text-primary)]">
-                        {m.filename}
-                        {m.section ? ` · ${m.section}` : ''}
-                        {formatPage(m)}
-                      </div>
-                      {m.deleted || m.excerpt === null ? (
-                        <p className="mt-1 italic text-[var(--text-muted)]">Source deleted</p>
-                      ) : (
-                        <pre className="mt-1.5 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-[var(--text-secondary)]">
-                          {m.excerpt}
-                        </pre>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              )}
+              <AnimatePresence initial={false}>
+                {showClosest && (
+                  <motion.ul
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.2 }}
+                    className="mt-2.5 space-y-2 overflow-hidden"
+                  >
+                    {message.closestMatches.map((m, i) => (
+                      <li
+                        key={`${m.documentId}-${i}`}
+                        className="rounded-xl border border-amber-200/80 bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
+                      >
+                        <div className="font-medium text-[var(--text-primary)]">
+                          {m.filename}
+                          {m.section ? ` · ${m.section}` : ''}
+                          {formatPage(m)}
+                        </div>
+                        {m.deleted || m.excerpt === null ? (
+                          <p className="mt-1 italic text-[var(--text-muted)]">Source deleted</p>
+                        ) : (
+                          <pre className="mt-1.5 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-[var(--text-secondary)]">
+                            {m.excerpt}
+                          </pre>
+                        )}
+                      </li>
+                    ))}
+                  </motion.ul>
+                )}
+              </AnimatePresence>
             </div>
           )}
         </div>
-      </div>
+      </motion.div>
     );
   }
 
   // Verified grounded answer card
   return (
-    <div className="flex justify-start">
-      <article className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-2xs sm:p-6">
+    <motion.div
+      initial={{ opacity: 0, y: 12 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.24, ease: 'easeOut' }}
+      className="flex justify-start"
+    >
+      <article className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-2xs transition-shadow hover:shadow-xs sm:p-6">
         <MarkdownAnswer
           content={message.content}
-          validNumbers={validNumbers}
+          sourceMap={sourceMap}
           activeCitation={isSelectedMessage ? activeCitation : null}
           onSelectCitation={(n) => onInspectCitation(message, n)}
         />
@@ -148,7 +176,7 @@ export function MessageCard({
             <button
               type="button"
               onClick={() => onOpenSources(message)}
-              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)]"
+              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent-soft)] active:scale-[0.98]"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               Grounded in {message.sources.length}{' '}
@@ -164,7 +192,7 @@ export function MessageCard({
           <button
             type="button"
             onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] active:scale-[0.97]"
           >
             {copied ? (
               <>
@@ -180,6 +208,6 @@ export function MessageCard({
           </button>
         </div>
       </article>
-    </div>
+    </motion.div>
   );
 }

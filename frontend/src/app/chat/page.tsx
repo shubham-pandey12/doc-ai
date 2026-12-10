@@ -12,6 +12,7 @@ import {
 } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowUp,
@@ -43,6 +44,65 @@ const SUGGESTED_PROMPTS = [
   'What specific numbers, limits, or deadlines are mentioned?',
   'List the main sections covered across my uploaded files.',
 ];
+
+const RETRIEVAL_STAGES = [
+  'Searching vector & keyword indexes…',
+  'Ranking relevant passages…',
+  'Verifying citations & grounding…',
+];
+
+function RetrievalThinkingCard() {
+  const [stageIdx, setStageIdx] = useState(0);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setStageIdx((i) => (i + 1) % RETRIEVAL_STAGES.length);
+    }, 2200);
+    return () => clearInterval(id);
+  }, []);
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -4 }}
+      transition={{ duration: 0.2 }}
+      className="flex justify-start"
+    >
+      <div className="flex flex-col gap-2 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3.5 shadow-2xs">
+        <div className="flex items-center gap-2.5 text-sm text-[var(--text-secondary)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+          <AnimatePresence mode="wait">
+            <motion.span
+              key={stageIdx}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.18 }}
+              className="text-[13.5px] font-medium text-[var(--text-primary)]"
+            >
+              {RETRIEVAL_STAGES[stageIdx]}
+            </motion.span>
+          </AnimatePresence>
+        </div>
+        <div className="flex items-center gap-1.5 pl-6">
+          {RETRIEVAL_STAGES.map((_, i) => (
+            <span
+              key={i}
+              className={`h-1 rounded-full transition-all duration-300 ${
+                i === stageIdx
+                  ? 'w-6 bg-[var(--accent)]'
+                  : i < stageIdx
+                    ? 'w-2.5 bg-[var(--accent-border)]'
+                    : 'w-2 bg-[var(--border-default)]'
+              }`}
+            />
+          ))}
+        </div>
+      </div>
+    </motion.div>
+  );
+}
 
 function ChatWorkspaceInner() {
   const { user, loading: authLoading } = useUser();
@@ -92,7 +152,6 @@ function ChatWorkspaceInner() {
       setDocuments(docsRes.documents);
       setMessages(historyRes.messages);
 
-      // Default right inspector to latest assistant message with citations
       const latestCited = [...historyRes.messages]
         .reverse()
         .find((m) => m.role === 'assistant' && m.sources.length > 0);
@@ -112,7 +171,6 @@ function ChatWorkspaceInner() {
     void loadInitialData();
   }, [user, loadInitialData]);
 
-  // Apply ?doc=<id> scope once documents load
   useEffect(() => {
     if (docParamApplied || !initialDocParam || readyDocs.length === 0) return;
     const match = readyDocs.find((d) => d.id === initialDocParam);
@@ -122,7 +180,6 @@ function ChatWorkspaceInner() {
     setDocParamApplied(true);
   }, [docParamApplied, initialDocParam, readyDocs]);
 
-  // Poll documents while any are still processing
   useEffect(() => {
     if (!user || processingDocs.length === 0) return;
     const interval = setInterval(() => {
@@ -137,17 +194,15 @@ function ChatWorkspaceInner() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
 
-  // Close mobile inspector on Escape
   useEffect(() => {
     if (!mobileInspectorOpen) return;
-    function onKey(e: KeyboardEvent | globalThis.KeyboardEvent) {
+    function onKey(e: globalThis.KeyboardEvent) {
       if (e.key === 'Escape') setMobileInspectorOpen(false);
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [mobileInspectorOpen]);
 
-  // Auto-resize composer textarea
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
@@ -169,7 +224,6 @@ function ChatWorkspaceInner() {
 
   function toggleDocScope(id: string) {
     setSelectedDocIds((prev) => {
-      // If currently "all" (empty array), clicking a checked box means "uncheck this one"
       if (prev.length === 0) {
         const remaining = readyDocs.filter((d) => d.id !== id).map((d) => d.id);
         return remaining.length === 0 ? [] : remaining;
@@ -294,7 +348,6 @@ function ChatWorkspaceInner() {
         ? `All ${readyDocs.length} ${readyDocs.length === 1 ? 'document' : 'documents'}`
         : `${selectedDocIds.length} of ${readyDocs.length} selected`;
 
-  // Sidebar Active Context Document List
   const sidebarContext = (
     <div className="border-t border-[var(--border-default)] pt-4">
       <div className="mb-2 flex items-center justify-between px-1">
@@ -379,7 +432,7 @@ function ChatWorkspaceInner() {
       <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
       <span>Sources</span>
       {activeSources.length > 0 && (
-        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[11px] font-semibold text-[var(--accent)]">
+        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 text-[11px] font-semibold text-[var(--accent)]">
           {activeSources.length}
         </span>
       )}
@@ -391,6 +444,7 @@ function ChatWorkspaceInner() {
       email={user.email}
       sidebarExtra={sidebarContext}
       docCount={documents.length}
+      documents={documents}
       mobileHeaderTitle="Grounded Q&A"
       mobileHeaderRight={mobileSourcesButton}
     >
@@ -439,7 +493,7 @@ function ChatWorkspaceInner() {
                 setMobileInspectorOpen((v) => !v);
               }}
               aria-expanded={inspectorOpen}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] active:scale-[0.98]"
             >
               {inspectorOpen ? (
                 <PanelRightClose className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
@@ -456,7 +510,7 @@ function ChatWorkspaceInner() {
           </div>
         </header>
 
-        {/* Mobile Secondary Action Strip (Scope + Clear) */}
+        {/* Mobile Secondary Action Strip */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2 lg:hidden">
           <button
             type="button"
@@ -491,49 +545,58 @@ function ChatWorkspaceInner() {
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
             <AiStatusBanner status={aiStatus} />
 
-            {error && (
-              <div
-                role="alert"
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
-              >
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{error}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  {lastFailedQuestion && (
+            <AnimatePresence>
+              {error && (
+                <motion.div
+                  initial={{ opacity: 0, y: -6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <span>{error}</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {lastFailedQuestion && (
+                      <button
+                        type="button"
+                        onClick={() => void submitQuestion(lastFailedQuestion)}
+                        className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Retry
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => void submitQuestion(lastFailedQuestion)}
-                      className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                      onClick={() => {
+                        setError('');
+                        setLastFailedQuestion(null);
+                      }}
+                      aria-label="Dismiss error"
+                      className="rounded-md p-1 text-red-600 hover:bg-red-100"
                     >
-                      <RefreshCw className="h-3 w-3" />
-                      Retry
+                      <X className="h-3.5 w-3.5" />
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setError('');
-                      setLastFailedQuestion(null);
-                    }}
-                    aria-label="Dismiss error"
-                    className="rounded-md p-1 text-red-600 hover:bg-red-100"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            )}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
 
             {initialLoading ? (
               <div className="space-y-4 py-4">
                 <div className="ml-auto h-12 w-2/3 animate-pulse rounded-2xl bg-[var(--bg-hover)]" />
-                <div className="h-40 w-full animate-pulse rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)]" />
+                <div className="h-40 w-full animate-pulse rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)]" />
               </div>
             ) : readyDocs.length === 0 && messages.length === 0 ? (
               processingDocs.length > 0 ? (
-                <div className="my-10 flex flex-col items-center rounded-2xl border border-[var(--status-processing-border)] bg-[var(--status-processing-bg)] p-8 text-center">
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="my-10 flex flex-col items-center rounded-2xl border border-[var(--status-processing-border)] bg-[var(--status-processing-bg)] p-8 text-center"
+                >
                   <Loader2 className="h-7 w-7 animate-spin text-amber-600" />
                   <h2 className="mt-4 font-serif text-xl font-medium text-amber-950">
                     Indexing your documents…
@@ -544,9 +607,13 @@ function ChatWorkspaceInner() {
                     being extracted and embedded. You&apos;ll be able to ask questions as soon as
                     status turns Ready.
                   </p>
-                </div>
+                </motion.div>
               ) : (
-                <div className="my-10 flex flex-col items-center rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-10 text-center shadow-2xs">
+                <motion.div
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="my-10 flex flex-col items-center rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-10 text-center shadow-2xs"
+                >
                   <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent-border)]">
                     <Upload className="h-5 w-5" />
                   </span>
@@ -564,10 +631,15 @@ function ChatWorkspaceInner() {
                     <Upload className="h-4 w-4" />
                     Open Document Library
                   </Link>
-                </div>
+                </motion.div>
               )
             ) : messages.length === 0 ? (
-              <div className="my-8 flex flex-col items-center text-center">
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.28 }}
+                className="my-8 flex flex-col items-center text-center"
+              >
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-text)]">
                   <Sparkles className="h-3.5 w-3.5" />
                   {activeScopeCount} {activeScopeCount === 1 ? 'document' : 'documents'} ready for Q&amp;A
@@ -576,24 +648,34 @@ function ChatWorkspaceInner() {
                   What would you like to verify?
                 </h2>
                 <p className="mt-2 max-w-lg text-sm leading-relaxed text-[var(--text-secondary)]">
-                  Ask in natural language. Answers include inline citations you can inspect side-by-side, and the system will say so if your documents don&apos;t contain the answer.
+                  Ask in natural language. Hover or click inline citations to inspect exact
+                  passages side-by-side, and press{' '}
+                  <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
+                    Ctrl K
+                  </kbd>{' '}
+                  anytime to switch documents.
                 </p>
 
                 <div className="mt-6 grid w-full max-w-xl gap-2.5 text-left">
-                  {SUGGESTED_PROMPTS.map((prompt) => (
-                    <button
+                  {SUGGESTED_PROMPTS.map((prompt, idx) => (
+                    <motion.button
                       key={prompt}
                       type="button"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.22, delay: 0.08 + idx * 0.06 }}
+                      whileHover={{ x: 3 }}
+                      whileTap={{ scale: 0.99 }}
                       onClick={() => void submitQuestion(prompt)}
                       disabled={sending}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-left text-[13.5px] text-[var(--text-primary)] shadow-2xs transition-all hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]/50 disabled:opacity-50"
+                      className="group flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-left text-[13.5px] text-[var(--text-primary)] shadow-2xs transition-colors hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]/50 disabled:opacity-50"
                     >
                       <span>{prompt}</span>
-                      <ArrowUp className="h-4 w-4 shrink-0 rotate-45 text-[var(--text-muted)]" />
-                    </button>
+                      <ArrowUp className="h-4 w-4 shrink-0 rotate-45 text-[var(--text-muted)] transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--accent)]" />
+                    </motion.button>
                   ))}
                 </div>
-              </div>
+              </motion.div>
             ) : (
               messages.map((msg) => (
                 <MessageCard
@@ -607,14 +689,7 @@ function ChatWorkspaceInner() {
               ))
             )}
 
-            {sending && (
-              <div className="flex justify-start">
-                <div className="inline-flex items-center gap-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-sm text-[var(--text-secondary)] shadow-2xs">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                  <span>Searching passages and verifying citations…</span>
-                </div>
-              </div>
-            )}
+            <AnimatePresence>{sending && <RetrievalThinkingCard />}</AnimatePresence>
 
             <div ref={bottomRef} />
           </div>
@@ -624,7 +699,7 @@ function ChatWorkspaceInner() {
         <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3 sm:px-6 sm:py-4">
           <form
             onSubmit={handleFormSubmit}
-            className="mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] focus-within:ring-1 focus-within:ring-[var(--accent-border)]"
+            className="mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-2 shadow-sm transition-all focus-within:border-[var(--accent)] focus-within:shadow-md focus-within:ring-1 focus-within:ring-[var(--accent-border)]"
           >
             <div className="flex items-end gap-2">
               <textarea
@@ -660,8 +735,9 @@ function ChatWorkspaceInner() {
                   </button>
                 )}
 
-                <button
+                <motion.button
                   type="submit"
+                  whileTap={{ scale: 0.93 }}
                   disabled={sending || !input.trim() || readyDocs.length === 0}
                   aria-label="Send question"
                   className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
@@ -671,63 +747,87 @@ function ChatWorkspaceInner() {
                   ) : (
                     <ArrowUp className="h-4 w-4" />
                   )}
-                </button>
+                </motion.button>
               </div>
             </div>
           </form>
           <p className="mx-auto mt-1.5 hidden max-w-3xl text-center text-[11px] text-[var(--text-muted)] sm:block">
-            Enter to send · Shift+Enter for new line · Answers are grounded strictly in your private documents
+            Enter to send · Shift+Enter for new line · Ctrl K to jump between documents
           </p>
         </div>
       </div>
 
-      {/* Desktop Right Source Inspector (xl+) */}
-      {inspectorOpen && (
-        <aside className="hidden w-[380px] shrink-0 border-l border-[var(--border-default)] xl:block">
-          <SourceInspectorPanel
-            sources={activeSources}
-            activeCitation={activeCitation}
-            onSelectCitation={setActiveCitation}
-            documents={documents}
-            selectedDocIds={selectedDocIds}
-            onToggleDoc={toggleDocScope}
-            onResetDocs={() => setSelectedDocIds([])}
-            activeTab={inspectorTab}
-            onTabChange={setInspectorTab}
-            onClose={() => setInspectorOpen(false)}
-          />
-        </aside>
-      )}
+      {/* Desktop Right Source Inspector (xl+) with smooth spring width */}
+      <AnimatePresence initial={false}>
+        {inspectorOpen && (
+          <motion.aside
+            key="desktop-inspector"
+            initial={{ width: 0, opacity: 0 }}
+            animate={{ width: 380, opacity: 1 }}
+            exit={{ width: 0, opacity: 0 }}
+            transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+            className="hidden shrink-0 overflow-hidden border-l border-[var(--border-default)] xl:block"
+          >
+            <div className="h-full w-[380px]">
+              <SourceInspectorPanel
+                sources={activeSources}
+                activeCitation={activeCitation}
+                onSelectCitation={setActiveCitation}
+                documents={documents}
+                selectedDocIds={selectedDocIds}
+                onToggleDoc={toggleDocScope}
+                onResetDocs={() => setSelectedDocIds([])}
+                activeTab={inspectorTab}
+                onTabChange={setInspectorTab}
+                onClose={() => setInspectorOpen(false)}
+              />
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
 
       {/* Tablet/Mobile Slide-Over Source Inspector Drawer (< xl) */}
-      {mobileInspectorOpen && (
-        <div
-          className="fixed inset-0 z-40 flex justify-end xl:hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Source Verification Drawer"
-        >
-          <div
-            className="fixed inset-0 bg-[#1c1917]/40 backdrop-blur-[1px]"
-            onClick={() => setMobileInspectorOpen(false)}
-          />
-          <div className="relative z-10 h-full w-full max-w-md border-l border-[var(--border-default)] shadow-xl">
-            <SourceInspectorPanel
-              sources={activeSources}
-              activeCitation={activeCitation}
-              onSelectCitation={setActiveCitation}
-              documents={documents}
-              selectedDocIds={selectedDocIds}
-              onToggleDoc={toggleDocScope}
-              onResetDocs={() => setSelectedDocIds([])}
-              activeTab={inspectorTab}
-              onTabChange={setInspectorTab}
-              onClose={() => setMobileInspectorOpen(false)}
-              isDrawer
+      <AnimatePresence>
+        {mobileInspectorOpen && (
+          <motion.div
+            key="mobile-inspector-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-40 flex justify-end xl:hidden"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Source Verification Drawer"
+          >
+            <div
+              className="fixed inset-0 bg-[#1c1917]/40 backdrop-blur-[2px]"
+              onClick={() => setMobileInspectorOpen(false)}
             />
-          </div>
-        </div>
-      )}
+            <motion.div
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+              className="relative z-10 h-full w-full max-w-md border-l border-[var(--border-default)] shadow-xl"
+            >
+              <SourceInspectorPanel
+                sources={activeSources}
+                activeCitation={activeCitation}
+                onSelectCitation={setActiveCitation}
+                documents={documents}
+                selectedDocIds={selectedDocIds}
+                onToggleDoc={toggleDocScope}
+                onResetDocs={() => setSelectedDocIds([])}
+                activeTab={inspectorTab}
+                onTabChange={setInspectorTab}
+                onClose={() => setMobileInspectorOpen(false)}
+                isDrawer
+              />
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Clear Chat Confirmation Modal */}
       <ConfirmModal

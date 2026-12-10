@@ -10,6 +10,7 @@ import {
   type DragEvent,
 } from 'react';
 import Link from 'next/link';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
   CloudUpload,
@@ -104,7 +105,11 @@ export default function DocumentsPage() {
     const q = searchQuery.trim().toLowerCase();
     return documents.filter((doc) => {
       if (statusFilter !== 'all' && doc.status !== statusFilter) return false;
-      if (q && !doc.filename.toLowerCase().includes(q) && !(doc.summary ?? '').toLowerCase().includes(q)) {
+      if (
+        q &&
+        !doc.filename.toLowerCase().includes(q) &&
+        !(doc.summary ?? '').toLowerCase().includes(q)
+      ) {
         return false;
       }
       return true;
@@ -243,13 +248,19 @@ export default function DocumentsPage() {
     <WorkspaceShell
       email={user.email}
       docCount={documents.length}
+      documents={documents}
       onUploadClick={() => fileInputRef.current?.click()}
       mobileHeaderTitle="Document Library"
     >
       <main className="vl-scroll flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-6 sm:px-8 sm:py-8">
         <div className="mx-auto max-w-5xl space-y-6">
           {/* Page Header */}
-          <div className="flex flex-wrap items-end justify-between gap-4">
+          <motion.div
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.22 }}
+            className="flex flex-wrap items-end justify-between gap-4"
+          >
             <div>
               <h1 className="font-serif text-2xl font-medium tracking-tight text-[var(--text-primary)] sm:text-[28px]">
                 Document Library
@@ -261,24 +272,26 @@ export default function DocumentsPage() {
             {counts.ready > 0 && (
               <Link
                 href="/chat"
-                className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 text-xs font-medium text-[var(--accent-text)] transition-all hover:bg-[var(--accent)] hover:text-white active:scale-[0.98]"
               >
                 <MessageSquareText className="h-3.5 w-3.5" />
                 Chat with {counts.ready} ready {counts.ready === 1 ? 'doc' : 'docs'}
               </Link>
             )}
-          </div>
+          </motion.div>
 
           <AiStatusBanner status={aiStatus} />
 
-          {/* Drag-and-Drop Upload Zone */}
-          <div
+          {/* Animated Drag-and-Drop Upload Zone */}
+          <motion.div
+            animate={{ scale: dragging ? 1.01 : 1 }}
+            transition={{ type: 'spring', stiffness: 400, damping: 28 }}
             onDragOver={handleDragOver}
             onDragLeave={handleDragLeave}
             onDrop={handleDrop}
             className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-9 text-center transition-colors ${
               dragging
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)]/70'
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)]/80 shadow-sm'
                 : 'border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60'
             }`}
           >
@@ -291,20 +304,26 @@ export default function DocumentsPage() {
               className="hidden"
             />
 
-            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--accent)] ring-1 ring-[var(--border-default)]">
+            <motion.span
+              animate={{ y: dragging ? -4 : 0 }}
+              transition={{ type: 'spring', stiffness: 360, damping: 20 }}
+              className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--accent)] ring-1 ring-[var(--border-default)]"
+            >
               {uploading ? (
                 <Loader2 className="h-5 w-5 animate-spin" />
               ) : (
                 <CloudUpload className="h-5 w-5" />
               )}
-            </span>
+            </motion.span>
 
             <p className="mt-3.5 text-sm font-semibold text-[var(--text-primary)]">
               {uploadsDisabled
                 ? 'Uploads are disabled until AI keys are configured'
                 : uploading
                   ? 'Uploading document…'
-                  : 'Drag and drop a file here, or browse'}
+                  : dragging
+                    ? 'Drop your file to start indexing'
+                    : 'Drag and drop a file here, or browse'}
             </p>
             <p className="mt-1 text-xs text-[var(--text-muted)]">
               Private per-user workspace indexing with verifiable page and section citations
@@ -321,39 +340,45 @@ export default function DocumentsPage() {
               ))}
             </div>
 
-            <button
+            <motion.button
               type="button"
+              whileTap={{ scale: 0.97 }}
               disabled={uploading || uploadsDisabled}
               onClick={() => fileInputRef.current?.click()}
               className="mt-4 inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             >
               {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {uploading ? 'Uploading…' : 'Choose file'}
-            </button>
-          </div>
+            </motion.button>
+          </motion.div>
 
           {/* Error Alert */}
-          {error && (
-            <div
-              role="alert"
-              className="flex items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
-            >
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{error}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setError('')}
-                aria-label="Dismiss error"
-                className="rounded-md p-1 text-red-600 hover:bg-red-100"
+          <AnimatePresence>
+            {error && (
+              <motion.div
+                initial={{ opacity: 0, y: -6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -6 }}
+                role="alert"
+                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
               >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setError('')}
+                  aria-label="Dismiss error"
+                  className="rounded-md p-1 text-red-600 hover:bg-red-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
 
-          {/* Search & Filter Toolbar */}
+          {/* Search & Spring-Animated Status Filter Toolbar */}
           {documents.length > 0 && (
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="relative flex-1 sm:max-w-xs">
@@ -364,7 +389,7 @@ export default function DocumentsPage() {
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search documents…"
                   aria-label="Search documents"
-                  className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] pr-3 pl-9 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-border)]"
+                  className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] pr-3 pl-9 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-border)]"
                 />
               </div>
 
@@ -382,13 +407,22 @@ export default function DocumentsPage() {
                       role="tab"
                       aria-selected={active}
                       onClick={() => setStatusFilter(tab.id)}
-                      className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`relative shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                         active
-                          ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-default)]'
+                          ? 'text-[var(--text-primary)]'
                           : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                       }`}
                     >
-                      {tab.label} ({tab.count})
+                      {active && (
+                        <motion.span
+                          layoutId="doc-filter-pill"
+                          transition={{ type: 'spring', stiffness: 450, damping: 34 }}
+                          className="absolute inset-0 rounded-md bg-[var(--bg-subtle)] shadow-2xs ring-1 ring-[var(--border-default)]"
+                        />
+                      )}
+                      <span className="relative z-10">
+                        {tab.label} ({tab.count})
+                      </span>
                     </button>
                   );
                 })}
@@ -437,107 +471,114 @@ export default function DocumentsPage() {
               </div>
             ) : (
               <ul className="divide-y divide-[var(--border-subtle)]">
-                {filteredDocuments.map((doc) => (
-                  <li
-                    key={doc.id}
-                    className="p-4 transition-colors hover:bg-[#fcfbfa] sm:p-5"
-                  >
-                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span
-                            className="max-w-full truncate text-[14.5px] font-semibold text-[var(--text-primary)]"
-                            title={doc.filename}
-                          >
-                            {doc.filename}
-                          </span>
-                          <FileTypeBadge filename={doc.filename} />
-                          <StatusBadge status={doc.status} />
-                          <span className="text-xs text-[var(--text-muted)]">
-                            {doc.pages !== null
-                              ? `${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'} · `
-                              : ''}
-                            Uploaded {formatDocDate(doc.createdAt)}
-                          </span>
+                <AnimatePresence initial={false}>
+                  {filteredDocuments.map((doc) => (
+                    <motion.li
+                      key={doc.id}
+                      layout
+                      initial={{ opacity: 0, y: 6 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, height: 0 }}
+                      transition={{ duration: 0.18 }}
+                      className="p-4 transition-colors hover:bg-[#fcfbfa] sm:p-5"
+                    >
+                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className="max-w-full truncate text-[14.5px] font-semibold text-[var(--text-primary)]"
+                              title={doc.filename}
+                            >
+                              {doc.filename}
+                            </span>
+                            <FileTypeBadge filename={doc.filename} />
+                            <StatusBadge status={doc.status} />
+                            <span className="text-xs text-[var(--text-muted)]">
+                              {doc.pages !== null
+                                ? `${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'} · `
+                                : ''}
+                              Uploaded {formatDocDate(doc.createdAt)}
+                            </span>
+                          </div>
+
+                          {doc.status === 'ready' && doc.summary && (
+                            <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+                              {doc.summary}
+                            </p>
+                          )}
+
+                          {doc.status === 'processing' && (
+                            <p className="mt-2 text-[13px] text-[var(--text-muted)]">
+                              Extracting layout, chunking sections, and generating embeddings…
+                            </p>
+                          )}
+
+                          {doc.status === 'failed' && doc.error && (
+                            <p className="mt-2 text-[13px] text-[var(--status-failed-text)]">
+                              {doc.error}
+                            </p>
+                          )}
                         </div>
 
-                        {doc.status === 'ready' && doc.summary && (
-                          <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
-                            {doc.summary}
-                          </p>
-                        )}
+                        <div className="flex shrink-0 flex-wrap items-center gap-2">
+                          {doc.status === 'ready' && (
+                            <>
+                              <Link
+                                href={`/chat?doc=${encodeURIComponent(doc.id)}`}
+                                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-xs font-medium text-[var(--accent-text)] transition-all hover:bg-[var(--accent)] hover:text-white active:scale-[0.97]"
+                              >
+                                <MessageSquareText className="h-3.5 w-3.5" />
+                                Ask in Chat
+                              </Link>
+                              <button
+                                type="button"
+                                disabled={uploading || uploadsDisabled}
+                                onClick={() => fileInputRef.current?.click()}
+                                title="Upload a newer version with the same filename to replace"
+                                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                              >
+                                <RefreshCw className="h-3 w-3" />
+                                Replace
+                              </button>
+                            </>
+                          )}
 
-                        {doc.status === 'processing' && (
-                          <p className="mt-2 text-[13px] text-[var(--text-muted)]">
-                            Extracting layout, chunking sections, and generating embeddings…
-                          </p>
-                        )}
-
-                        {doc.status === 'failed' && doc.error && (
-                          <p className="mt-2 text-[13px] text-[var(--status-failed-text)]">
-                            {doc.error}
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="flex shrink-0 flex-wrap items-center gap-2">
-                        {doc.status === 'ready' && (
-                          <>
-                            <Link
-                              href={`/chat?doc=${encodeURIComponent(doc.id)}`}
-                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)] hover:text-white"
-                            >
-                              <MessageSquareText className="h-3.5 w-3.5" />
-                              Ask in Chat
-                            </Link>
+                          {doc.status === 'failed' && (
                             <button
                               type="button"
-                              disabled={uploading || uploadsDisabled}
-                              onClick={() => fileInputRef.current?.click()}
-                              title="Upload a newer version with the same filename to replace"
-                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                              onClick={() => void handleRetry(doc)}
+                              disabled={retryingId === doc.id || uploadsDisabled}
+                              title={
+                                uploadsDisabled
+                                  ? 'Configure AI keys first'
+                                  : 'Retry processing this document'
+                              }
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
                             >
-                              <RefreshCw className="h-3 w-3" />
-                              Replace
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              {retryingId === doc.id ? 'Retrying…' : 'Retry'}
                             </button>
-                          </>
-                        )}
+                          )}
 
-                        {doc.status === 'failed' && (
                           <button
                             type="button"
-                            onClick={() => void handleRetry(doc)}
-                            disabled={retryingId === doc.id || uploadsDisabled}
-                            title={
-                              uploadsDisabled
-                                ? 'Configure AI keys first'
-                                : 'Retry processing this document'
-                            }
-                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                            onClick={() => setPendingDelete(doc)}
+                            disabled={deletingId === doc.id}
+                            aria-label={`Delete ${doc.filename}`}
+                            title={`Delete ${doc.filename}`}
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--status-failed-border)] hover:bg-[var(--status-failed-bg)] hover:text-[var(--status-failed-text)] disabled:opacity-50"
                           >
-                            <RotateCcw className="h-3.5 w-3.5" />
-                            {retryingId === doc.id ? 'Retrying…' : 'Retry'}
+                            {deletingId === doc.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="h-4 w-4" />
+                            )}
                           </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => setPendingDelete(doc)}
-                          disabled={deletingId === doc.id}
-                          aria-label={`Delete ${doc.filename}`}
-                          title={`Delete ${doc.filename}`}
-                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--status-failed-border)] hover:bg-[var(--status-failed-bg)] hover:text-[var(--status-failed-text)] disabled:opacity-50"
-                        >
-                          {deletingId === doc.id ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Trash2 className="h-4 w-4" />
-                          )}
-                        </button>
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))}
+                    </motion.li>
+                  ))}
+                </AnimatePresence>
               </ul>
             )}
           </section>

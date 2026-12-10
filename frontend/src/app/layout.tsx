@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { Inter, Newsreader, JetBrains_Mono } from 'next/font/google';
+import { MotionRoot } from '@/components/MotionRoot';
 import { ToastProvider } from '@/components/ToastProvider';
 import './globals.css';
 
@@ -45,7 +46,9 @@ export default function RootLayout({
         className="min-h-screen bg-[var(--bg-canvas)] font-sans text-[var(--text-primary)] antialiased selection:bg-[#CCFBF1] selection:text-[#0F766E]"
         suppressHydrationWarning
       >
-        <ToastProvider>{children}</ToastProvider>
+        <MotionRoot>
+          <ToastProvider>{children}</ToastProvider>
+        </MotionRoot>
       </body>
     </html>
   );

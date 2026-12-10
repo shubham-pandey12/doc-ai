@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   FileText,
   LogOut,
@@ -10,11 +11,14 @@ import {
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
+  Search,
   Upload,
   X,
 } from 'lucide-react';
 import { BrandMark } from '@/components/BrandMark';
+import { CommandPalette } from '@/components/CommandPalette';
 import { apiFetch } from '@/lib/api';
+import type { DocumentItem } from '@/lib/types';
 
 interface WorkspaceShellProps {
   email: string;
@@ -24,6 +28,7 @@ interface WorkspaceShellProps {
   mobileHeaderTitle?: string;
   mobileHeaderRight?: ReactNode;
   docCount?: number;
+  documents?: DocumentItem[];
 }
 
 export function WorkspaceShell({
@@ -34,21 +39,28 @@ export function WorkspaceShell({
   mobileHeaderTitle,
   mobileHeaderRight,
   docCount,
+  documents,
 }: WorkspaceShellProps) {
   const pathname = usePathname();
   const router = useRouter();
   const [loggingOut, setLoggingOut] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
     setMobileMenuOpen(false);
   }, [pathname]);
 
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
   useEffect(() => {
-    if (!mobileMenuOpen) return;
     function onKey(e: KeyboardEvent) {
-      if (e.key === 'Escape') setMobileMenuOpen(false);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (e.key === 'Escape' && mobileMenuOpen) {
+        setMobileMenuOpen(false);
+      }
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -106,8 +118,8 @@ export function WorkspaceShell({
         )}
       </div>
 
-      {/* Primary Upload Shortcut */}
-      <div className="px-3 pb-3">
+      {/* Primary Upload + Quick Jump (Ctrl+K) */}
+      <div className="space-y-2 px-3 pb-3">
         {onUploadClick ? (
           <button
             type="button"
@@ -115,7 +127,7 @@ export function WorkspaceShell({
               setMobileMenuOpen(false);
               onUploadClick();
             }}
-            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] shadow-2xs transition-colors hover:border-[var(--border-strong)] hover:bg-[#fcfbfa]"
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] shadow-2xs transition-all hover:border-[var(--border-strong)] hover:bg-[#fcfbfa] active:scale-[0.98]"
           >
             <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
             Upload Document
@@ -123,15 +135,32 @@ export function WorkspaceShell({
         ) : (
           <Link
             href="/documents"
-            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] shadow-2xs transition-colors hover:border-[var(--border-strong)] hover:bg-[#fcfbfa]"
+            className="flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-[13px] font-medium text-[var(--text-primary)] shadow-2xs transition-all hover:border-[var(--border-strong)] hover:bg-[#fcfbfa] active:scale-[0.98]"
           >
             <Upload className="h-3.5 w-3.5 text-[var(--accent)]" />
             Upload Document
           </Link>
         )}
+
+        <button
+          type="button"
+          onClick={() => {
+            setMobileMenuOpen(false);
+            setPaletteOpen(true);
+          }}
+          className="flex h-8 w-full items-center justify-between rounded-lg border border-transparent bg-[var(--bg-hover)]/65 px-2.5 text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--border-default)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            Quick jump…
+          </span>
+          <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+            Ctrl K
+          </kbd>
+        </button>
       </div>
 
-      {/* Main Nav */}
+      {/* Main Nav with shared-element spring pill */}
       <nav aria-label="Workspace navigation" className="space-y-1 px-3">
         {navItems.map((item) => {
           const active = pathname === item.href;
@@ -140,13 +169,20 @@ export function WorkspaceShell({
             <Link
               key={item.href}
               href={item.href}
-              className={`flex h-9 items-center justify-between rounded-lg px-3 text-[13.5px] font-medium transition-colors ${
+              className={`relative flex h-9 items-center justify-between rounded-lg px-3 text-[13.5px] font-medium transition-colors ${
                 active
-                  ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
+                  ? 'text-[var(--text-primary)]'
                   : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <span className="flex items-center gap-2.5">
+              {active && (
+                <motion.span
+                  layoutId={isMobile ? 'mobile-nav-pill' : 'desktop-nav-pill'}
+                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  className="absolute inset-0 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xs"
+                />
+              )}
+              <span className="relative z-10 flex items-center gap-2.5">
                 <Icon
                   className={`h-4 w-4 ${
                     active ? 'text-[var(--accent)]' : 'text-[var(--text-muted)]'
@@ -155,7 +191,7 @@ export function WorkspaceShell({
                 {item.label}
               </span>
               {typeof item.badge === 'number' && (
-                <span className="rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                <span className="relative z-10 rounded-full bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
                   {item.badge}
                 </span>
               )}
@@ -164,7 +200,7 @@ export function WorkspaceShell({
         })}
       </nav>
 
-      {/* Optional contextual section (e.g., Active Context document checkboxes in Chat) */}
+      {/* Optional contextual section */}
       <div className="vl-scroll mt-4 flex-1 overflow-y-auto px-3 pb-3">
         {sidebarExtra}
       </div>
@@ -198,72 +234,98 @@ export function WorkspaceShell({
   return (
     <div className="flex h-screen w-full overflow-hidden bg-[var(--bg-canvas)]">
       {/* Desktop Left Sidebar */}
-      {!sidebarCollapsed ? (
-        <aside className="hidden w-64 shrink-0 border-r border-[var(--border-default)] lg:block">
-          {sidebarContent(false)}
-        </aside>
-      ) : (
-        <aside className="hidden w-14 shrink-0 flex-col items-center justify-between border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] py-3 lg:flex">
-          <div className="flex flex-col items-center gap-2">
+      <motion.aside
+        animate={{ width: sidebarCollapsed ? 56 : 256 }}
+        transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+        className="hidden shrink-0 overflow-hidden border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] lg:block"
+      >
+        {!sidebarCollapsed ? (
+          <div className="h-full w-64">{sidebarContent(false)}</div>
+        ) : (
+          <div className="flex h-full w-14 flex-col items-center justify-between py-3">
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed(false)}
+                aria-label="Expand sidebar"
+                title="Expand sidebar"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <PanelLeftOpen className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaletteOpen(true)}
+                aria-label="Quick command palette (Ctrl+K)"
+                title="Quick jump (Ctrl+K)"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Search className="h-4 w-4" />
+              </button>
+              {navItems.map((item) => {
+                const active = pathname === item.href;
+                const Icon = item.icon;
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    title={item.label}
+                    aria-label={item.label}
+                    className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
+                      active
+                        ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    <Icon className="h-4 w-4" />
+                  </Link>
+                );
+              })}
+            </div>
             <button
               type="button"
-              onClick={() => setSidebarCollapsed(false)}
-              aria-label="Expand sidebar"
-              title="Expand sidebar"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              title={`Sign out (${email})`}
+              aria-label="Sign out"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <PanelLeftOpen className="h-4 w-4" />
+              <LogOut className="h-4 w-4" />
             </button>
-            {navItems.map((item) => {
-              const active = pathname === item.href;
-              const Icon = item.icon;
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  title={item.label}
-                  aria-label={item.label}
-                  className={`flex h-9 w-9 items-center justify-center rounded-lg transition-colors ${
-                    active
-                      ? 'border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--accent)] shadow-2xs'
-                      : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  <Icon className="h-4 w-4" />
-                </Link>
-              );
-            })}
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            disabled={loggingOut}
-            title={`Sign out (${email})`}
-            aria-label="Sign out"
-            className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <LogOut className="h-4 w-4" />
-          </button>
-        </aside>
-      )}
+        )}
+      </motion.aside>
 
       {/* Mobile Slide-Over Sidebar Drawer */}
-      {mobileMenuOpen && (
-        <div
-          className="fixed inset-0 z-40 flex lg:hidden"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Navigation menu"
-        >
-          <div
-            className="fixed inset-0 bg-[#1c1917]/40 backdrop-blur-[1px]"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-          <div className="relative z-10 h-full w-72 max-w-[85vw] border-r border-[var(--border-default)] shadow-xl">
-            {sidebarContent(true)}
-          </div>
-        </div>
-      )}
+      <AnimatePresence>
+        {mobileMenuOpen && (
+          <motion.div
+            key="mobile-nav-overlay"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-40 flex lg:hidden"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Navigation menu"
+          >
+            <div
+              className="fixed inset-0 bg-[#1c1917]/40 backdrop-blur-[2px]"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+            <motion.div
+              initial={{ x: '-100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '-100%' }}
+              transition={{ type: 'spring', stiffness: 360, damping: 34 }}
+              className="relative z-10 h-full w-72 max-w-[85vw] border-r border-[var(--border-default)] shadow-xl"
+            >
+              {sidebarContent(true)}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -290,6 +352,14 @@ export function WorkspaceShell({
         {/* Page Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">{children}</div>
       </div>
+
+      {/* Global Command Palette (Ctrl+K) */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        documents={documents}
+        onUploadClick={onUploadClick}
+      />
     </div>
   );
 }

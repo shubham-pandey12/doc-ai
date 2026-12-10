@@ -3,6 +3,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { AnimatePresence, motion } from 'framer-motion';
 import {
   BookOpen,
   ChevronDown,
@@ -125,7 +126,12 @@ export function AuthForm({ mode }: AuthFormProps) {
           <BrandMark href="/" />
         </div>
 
-        <div className="w-full max-w-md">
+        <motion.div
+          initial={{ opacity: 0, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.28, ease: 'easeOut' }}
+          className="w-full max-w-md"
+        >
           <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 shadow-xs sm:p-8">
             <h1 className="font-serif text-2xl font-medium tracking-tight text-[var(--text-primary)]">
               {heading}
@@ -254,36 +260,46 @@ export function AuthForm({ mode }: AuthFormProps) {
                 )}
               </button>
 
-              {devOpen && (
-                <div className="mt-3 border-t border-amber-200/80 pt-3">
-                  <dl className="grid grid-cols-1 gap-2 text-amber-950 sm:grid-cols-2">
-                    <div>
-                      <dt className="text-[11px] text-amber-800">Email</dt>
-                      <dd className="truncate font-mono text-xs">{devCredentials.email}</dd>
-                    </div>
-                    <div>
-                      <dt className="text-[11px] text-amber-800">Password</dt>
-                      <dd className="font-mono text-xs">{devCredentials.password}</dd>
-                    </div>
-                  </dl>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEmail(devCredentials.email);
-                      setPassword(devCredentials.password);
-                    }}
-                    className="mt-3 h-8 w-full rounded-lg border border-amber-300 bg-white px-3 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-50"
+              <AnimatePresence initial={false}>
+                {devOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: 'auto' }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.18 }}
+                    className="overflow-hidden"
                   >
-                    Fill in credentials
-                  </button>
-                  <p className="mt-2 text-[11px] text-amber-800">
-                    Shown only in local development.
-                  </p>
-                </div>
-              )}
+                    <div className="mt-3 border-t border-amber-200/80 pt-3">
+                      <dl className="grid grid-cols-1 gap-2 text-amber-950 sm:grid-cols-2">
+                        <div>
+                          <dt className="text-[11px] text-amber-800">Email</dt>
+                          <dd className="truncate font-mono text-xs">{devCredentials.email}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-[11px] text-amber-800">Password</dt>
+                          <dd className="font-mono text-xs">{devCredentials.password}</dd>
+                        </div>
+                      </dl>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEmail(devCredentials.email);
+                          setPassword(devCredentials.password);
+                        }}
+                        className="mt-3 h-8 w-full rounded-lg border border-amber-300 bg-white px-3 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-50 active:scale-[0.98]"
+                      >
+                        Fill in credentials
+                      </button>
+                      <p className="mt-2 text-[11px] text-amber-800">
+                        Shown only in local development.
+                      </p>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </div>
           )}
-        </div>
+        </motion.div>
       </main>
     </div>
   );
