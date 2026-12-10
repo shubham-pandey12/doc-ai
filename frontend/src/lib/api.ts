@@ -17,11 +17,19 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     ...init?.headers,
   };
 
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-    credentials: 'include',
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      ...init,
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach the server. Please check that the backend is running and try again.',
+      0,
+    );
+  }
 
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
