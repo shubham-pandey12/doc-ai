@@ -20,7 +20,8 @@ No Docker or external database is required: data lives in `data/` (SQLite with `
 
 ```bash
 npm run build               # Compiles backend TypeScript and Next.js production bundle
-npm run eval                # Runs end-to-end RAG & isolation evaluation (requires app running)
+npm test                    # 29 unit + end-to-end tests, offline (no API keys or quota)
+npm run eval                # Live RAG evaluation against the real AI providers (requires app running)
 ```
 
 ---
@@ -41,7 +42,7 @@ Designed with **Google Stitch MCP** (`projects/10326272347858608033`, Concept B 
 
 ### Backend (Express + TypeScript + SQLite)
 - **Durable Ingestion Queue:** SQLite-backed worker with exponential backoff retries, layout-aware PDF extraction (preserving headings and repeating table headers across row-group chunks), and Gemini embeddings.
-- **Hybrid Retrieval & Grounding Guard:** Per-user partitioned `sqlite-vec` KNN + `FTS5` BM25 fused via RRF, optional LLM rerank, confidence gate, untrusted `<evidence>` prompting, and server-side grounding guard verifying citations and numbers.
+- **Hybrid Retrieval & Grounding Guard:** Per-user partitioned `sqlite-vec` KNN + `FTS5` BM25 fused via RRF, a **local cross-encoder reranker** (no API calls) as the relevance gate, **at most one streamed LLM call per question**, untrusted `<evidence>` prompting, and server-side grounding guard verifying citations and numbers.
 - **Privacy, Replacement & Deletion:** Strict `user_id` scoping across DB, vector index, keyword index, and filesystem; atomic same-filename replacement; permanent deletion with saved chat citation scrubbing.
 
 ---
@@ -51,7 +52,7 @@ Designed with **Google Stitch MCP** (`projects/10326272347858608033`, Concept B 
 These constraints reflect the current backend architecture and are intentionally not faked in the UI:
 
 - **Single Conversation Thread:** Backend stores one chronological chat history per user (`GET/DELETE /api/chat/history`). Multi-conversation threads are a planned improvement.
-- **Non-Streaming Responses:** `POST /api/chat` returns the complete grounded answer after retrieval, reranking, generation, and grounding guard finish.
+- **Draft-then-verified streaming:** answers stream as a draft; the grounding guard runs on the complete text and the verified final answer replaces the draft (sentence-level streaming verification is a possible improvement).
 - **Binary Processing Status:** Ingestion reports `processing`, `ready`, or `failed` without percentage progress.
 - **Atomic Replace (No Version Rollback):** Re-uploading the same filename replaces the previous version immediately without keeping historical snapshots.
 - **No OCR / DOCX Support:** Scanned image-only PDFs are detected and rejected with a clear message; only PDF, TXT, and Markdown are supported.

@@ -20,10 +20,24 @@ const envSchema = z.object({
   GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-3.7-flash,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
+  /** Fallback gate, used only when the reranker is unavailable: minimum cosine similarity. */
   MIN_SCORE: z.coerce.number().min(0).max(1).default(0.3),
   NODE_ENV: z.string().optional().default('development'),
   DATA_DIR: z.string().optional().default(''),
-  RERANK: z.enum(['auto', 'always', 'off']).optional().default('auto'),
+  /** Local cross-encoder reranker (no API calls). 'off' falls back to fused search order. */
+  RERANKER: z.enum(['local', 'off']).optional().default('local'),
+  RERANKER_MODEL: z.string().optional().default('Xenova/ms-marco-MiniLM-L-6-v2'),
+  /**
+   * Reranker logit a passage needs to reach the answer model. Calibrated on eval/questions.json:
+   * answerable questions score >= -4.5, unrelated ones <= -8.8.
+   */
+  MIN_RERANK_SCORE: z.coerce.number().default(-6),
+  /** Where the reranker model is cached (default: <DATA_DIR>/models). */
+  MODELS_DIR: z.string().optional().default(''),
+  /** Per-document summaries cost one LLM call per upload. */
+  SUMMARIES: z.enum(['on', 'off']).optional().default('off'),
+  /** Test-only: deterministic fake embeddings and answers, so the suite runs offline. Ignored unless NODE_ENV=test. */
+  AI_FAKE: z.enum(['0', '1']).optional().default('0'),
   DEV_ADMIN_EMAIL: z.string().trim().optional().default(''),
   DEV_ADMIN_PASSWORD: z.string().optional().default(''),
 });
@@ -40,11 +54,18 @@ if (!parsed.success) {
 
 export const config = parsed.data;
 
+/** Offline test mode: fake AI providers. Can never be enabled outside NODE_ENV=test. */
+export const fakeAi = config.NODE_ENV === 'test' && config.AI_FAKE === '1';
+
 // Gemini is required (embeddings). Answers use Claude if ANTHROPIC_API_KEY is set, else Gemini.
 export const aiStatus = {
-  embeddings: Boolean(config.GEMINI_API_KEY),
-  answers: Boolean(config.ANTHROPIC_API_KEY || config.GEMINI_API_KEY),
-  answerProvider: config.ANTHROPIC_API_KEY ? 'anthropic' : config.GEMINI_API_KEY ? 'gemini' : null,
+  embeddings: fakeAi || Boolean(config.GEMINI_API_KEY),
+  answers: fakeAi || Boolean(config.ANTHROPIC_API_KEY || config.GEMINI_API_KEY),
+  answerProvider: (fakeAi ? 'fake' : config.ANTHROPIC_API_KEY ? 'anthropic' : config.GEMINI_API_KEY ? 'gemini' : null) as
+    | 'fake'
+    | 'anthropic'
+    | 'gemini'
+    | null,
 };
 
 export function missingAiKeys(): string[] {

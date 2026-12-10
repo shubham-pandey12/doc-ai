@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { config } from '../config.js';
 import { EMBED_SPACE, db, withTransaction } from '../db.js';
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { embedTexts } from './embed.js';
@@ -85,8 +86,11 @@ export async function processDocument(docId: string): Promise<void> {
   );
 
   // Summary is best-effort: it runs after the job is done, outside the worker slot (and has its own timeout).
-  const excerpt = chunks.slice(0, 8).map((c) => c.text).join('\n\n');
-  void summariseDocument(excerpt).then((summary) => {
-    if (summary) db.prepare("UPDATE documents SET summary = ? WHERE id = ? AND status = 'ready'").run(summary, docId);
-  });
+  // Off by default (SUMMARIES=off): it would cost one LLM call per upload.
+  if (config.SUMMARIES === 'on') {
+    const excerpt = chunks.slice(0, 8).map((c) => c.text).join('\n\n');
+    void summariseDocument(excerpt).then((summary) => {
+      if (summary) db.prepare("UPDATE documents SET summary = ? WHERE id = ? AND status = 'ready'").run(summary, docId);
+    });
+  }
 }

@@ -11,8 +11,9 @@ upload ─► validate ─► store file ─► documents row (queued)
                           │
           one transaction: chunks + FTS5 keyword index + sqlite-vec vector index ─► ready
 
-question ─► condense follow-up ─► vector KNN (40) + BM25 (40) ─► RRF fusion ─► dedupe / per-doc cap
-        ─► LLM rerank (when needed) ─► confidence gate ─► grounded answer ─► grounding guard ─► sources
+question ─► embed (1 request; + context query for follow-ups) ─► vector KNN + BM25 per query ─► RRF fusion
+        ─► dedupe / per-doc cap ─► local cross-encoder rerank (ms, no API) ─► relevance gate
+        ─► ONE streamed LLM call ─► grounding guard ─► final answer + sources
 ```
 
 ## Requirements → solution
@@ -35,7 +36,8 @@ question ─► condense follow-up ─► vector KNN (40) + BM25 (40) ─► RRF
   - **FTS5** — BM25 keyword index (porter stemming)
   No Docker, no external database: `npm install && npm run dev`.
 - **Embeddings**: Gemini `gemini-embedding-001`, 1536 dims (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`)
-- **LLM** (rerank, answers, summaries, query rewrite): Gemini `gemini-3.8-flash` with fallbacks, or Claude if `ANTHROPIC_API_KEY` is set
+- **Reranker**: local cross-encoder `Xenova/ms-marco-MiniLM-L-6-v2` (ONNX, 8-bit, ~23 MB) via `@huggingface/transformers`, in-process; downloaded once and cached
+- **LLM** (answers only; summaries optional): Gemini `gemini-3.8-flash` with fallbacks, or Claude if `ANTHROPIC_API_KEY` is set. **At most one LLM call per question.**
 
 ## Data model
 
@@ -68,18 +70,27 @@ A trigger on `chunks` deletes the matching `chunks_vec` and `chunks_fts` rows, s
 5. **Embed** the chunk with its context (`Document: file / Section: path`) in batches capped at 100 items and 40k characters.
 6. **Index** chunks, FTS and vectors in **one transaction**, after re-checking the document wasn't deleted or replaced meanwhile. Then summarise (best-effort).
 
-## Question flow
+## Question flow (at most one LLM call)
 
-1. **Condense**: with history, the follow-up is rewritten into a standalone search query (8s timeout; falls back to the raw question).
-2. **Hybrid search**: vector KNN (k=40, user partition) and BM25 (k=40, quoted terms, so user text can't inject FTS syntax).
-3. **Fuse** with reciprocal-rank fusion (k=60), filter to ready documents in the current embedding space (and the user's document selection).
-4. **Diversify**: drop near-duplicates (overlapping chunks), cap 4 chunks per document, keep 15.
-5. **Rerank** (`RERANK=auto`: only when there are more than 6 candidates): the LLM scores each passage 0–10 as JSON, 12s timeout. On failure, fused order is used.
-6. **Gate**: with rerank, passages scoring < 5 are dropped and an empty set means "not found" with no generation call. Without rerank, "not found" when best similarity < `MIN_SCORE` and no keyword match.
-7. **Answer**: passages go in an `<evidence>` block marked untrusted, HTML-escaped so a document can't close the tag, with file/section/page/type attributes. Gemini runs at temperature 0. Every LLM call has a timeout that also cancels pending retries.
-8. **Grounding guard** (line by line, sentence by sentence): citations must point to real passages, and every number must appear (compared by value) in a cited passage's text, section, file name or page; otherwise the sentence is removed. Uncited sentences are removed except list lead-ins and notes saying what is missing; lead-ins left empty are removed too. No surviving citations → "not found" with the closest matches shown.
+1. **Queries**: the question; for follow-ups (starts with "and/what about…", uses "it/that/they…", or ≤ 5 words with history) also "previous question + question". No LLM rewrite: both are embedded in **one** request, and query embeddings are cached (LRU, 500).
+2. **Hybrid search** per query: vector KNN (k=30, user partition) and BM25 (k=30, every term quoted so user text can't inject FTS syntax).
+3. **Fuse** all lists with reciprocal-rank fusion (k=60); keep only ready documents in the current embedding space, within the user's document selection (validated as owned).
+4. **Diversify**: drop near-duplicates (overlapping chunks), cap 4 chunks per document, keep 20.
+5. **Rerank locally**: a cross-encoder scores each (question, section + passage) pair in ~20–150 ms on CPU. No API cost or rate limit. It loads in the background at startup; if it is unavailable or slower than 4 s, fused order and the similarity gate (`MIN_SCORE`, or a keyword hit) are used.
+6. **Gate**: passages scoring below `MIN_RERANK_SCORE` (−6) are dropped. If none remain, the reply is "not found" with the closest matches and **no LLM call is made**. Calibration on `eval/questions.json`: answerable questions score ≥ −4.5, unrelated ones ≤ −8.8.
+7. **Answer (the one LLM call)**: up to 6 passages in an `<evidence>` block marked untrusted, XML-escaped (tags and quotes) with file/section/page/type attributes; temperature 0, minimal thinking. Streamed to the browser as a *draft*.
+8. **Grounding guard** on the complete text (line by line, sentence by sentence): citations must point to real passages, and every number must appear (compared by value) in a cited passage's text, section, file name or page; otherwise the sentence is removed. Uncited sentences are removed except list lead-ins and notes saying what is missing. No surviving citations → "not found". The **final** event replaces the draft, so only verified text is kept and saved.
 
-## Evaluation
+**Streaming API** — `POST /api/chat/stream` returns Server-Sent Events: `delta` (draft text), then `final` (grounded message) or `error` (nothing saved). Errors before the stream starts are JSON with a status. Closing the connection cancels the LLM call; a cancelled or failed turn is never saved. One question in flight per user (409 otherwise). `POST /api/chat` returns the same final message as JSON.
+
+**Failure handling** — errors are typed and shown honestly: provider quota used up → 429 "usage limit reached"; overloaded on every model → 503 "busy"; no answer in 45 s → 504; anything else → 502. Policy: a 429 moves straight to the next fallback model (quotas are per model), a 5xx retries once after 600 ms, other 4xx stop. Never a hopeless retry loop, and no model switch once text has been streamed.
+
+**Latency budget** (typical): embed 0.3–0.9 s · search + rerank 0.05–0.2 s · first answer token ~1 s after that · full answer 2–4 s. Questions that fail the gate return in under a second with no LLM cost.
+
+## Tests and evaluation
+
+`npm test` (no API keys or quota needed) runs 29 tests: unit tests for the grounding guard, FTS query safety, follow-up detection, chunking and escaping, plus an end-to-end suite that boots the real backend on a throwaway database with deterministic fake AI providers (`NODE_ENV=test`, `AI_FAKE=1`, impossible to enable otherwise) and the real reranker: auth, validation, grounded answers, refusals without an LLM call, streaming, cancellation, per-user concurrency, document scoping, versioning, deletion, upload validation and cross-user privacy.
+
 
 `npm run eval` (with the app running) creates two throwaway users and checks:
 fact + correct-file citation for answerable questions, refusal for unanswerable ones, version replacement, deletion, and cross-user isolation. Results are written to `eval/results/latest.json`. Questions live in `eval/questions.json`.
@@ -104,7 +115,7 @@ GET  /api/health
 
 ## Scale path
 
-sqlite-vec does exact (brute-force) KNN within a user's partition — fast to ~100k chunks per user. Beyond that: Postgres + pgvector (HNSW) or Qdrant with the same `user_id` filter, Postgres full-text or OpenSearch for BM25, object storage for files, and the worker moved to its own process on a real queue. The retrieval code already separates search, fusion, rerank and gate, so each piece is swappable.
+sqlite-vec does exact (brute-force) KNN within a user's partition — fast to ~100k chunks per user. Beyond that: Postgres + pgvector (HNSW) or Qdrant with the same `user_id` filter, Postgres full-text or OpenSearch for BM25, object storage for files, and the worker moved to its own process on a real queue. The retrieval code already separates search, fusion, rerank and gate, so each piece is swappable; the reranker can move to a GPU service or a hosted rerank API behind the same `rerankScores()` function.
 
 ## Risks
 

@@ -1,5 +1,6 @@
 import { GoogleGenAI } from '@google/genai';
-import { config } from '../config.js';
+import crypto from 'node:crypto';
+import { config, fakeAi } from '../config.js';
 import { UserFacingError } from './extract.js';
 
 const BATCH_SIZE = 100;
@@ -84,7 +85,23 @@ function planBatches(texts: string[]): string[][] {
   return batches;
 }
 
+/**
+ * Test-only embeddings: hashed bag of word stems, L2-normalised. Similar wording gives similar
+ * vectors, so retrieval behaves sensibly offline. Never used outside NODE_ENV=test.
+ */
+function fakeEmbedding(text: string): Float32Array {
+  const vec = new Float32Array(config.GEMINI_EMBEDDING_DIM);
+  for (const word of text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    const stem = word.slice(0, 6);
+    const h = crypto.createHash('md5').update(stem).digest();
+    vec[h.readUInt32LE(0) % vec.length]! += 1;
+  }
+  const norm = Math.hypot(...vec) || 1;
+  return vec.map((v) => v / norm);
+}
+
 export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
+  if (fakeAi) return texts.map(fakeEmbedding);
   const ai = getClient();
   const vectors: Float32Array[] = [];
   for (const batch of planBatches(texts)) {
@@ -95,7 +112,33 @@ export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
   return vectors;
 }
 
+/** Small LRU so retried or repeated questions don't pay for (or spend quota on) re-embedding. */
+const QUERY_CACHE_SIZE = 500;
+const queryCache = new Map<string, Float32Array>();
+
+/** Embeds several search queries in a single request, serving repeats from the cache. */
+export async function embedQueries(texts: string[]): Promise<Float32Array[]> {
+  const keys = texts.map((t) => `${config.GEMINI_EMBEDDING_MODEL}:${config.GEMINI_EMBEDDING_DIM}:${t}`);
+  const missing = [...new Set(keys.filter((k) => !queryCache.has(k)))];
+  if (missing.length > 0) {
+    const missingTexts = missing.map((k) => texts[keys.indexOf(k)]!);
+    const vectors = fakeAi
+      ? missingTexts.map(fakeEmbedding)
+      : (await embedBatch(getClient(), missingTexts, 'RETRIEVAL_QUERY')).map((v) => new Float32Array(v));
+    missing.forEach((k, i) => {
+      queryCache.set(k, vectors[i]!);
+      if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value!);
+    });
+  }
+  return keys.map((k) => {
+    const v = queryCache.get(k)!;
+    // Refresh recency.
+    queryCache.delete(k);
+    queryCache.set(k, v);
+    return v;
+  });
+}
+
 export async function embedQuery(text: string): Promise<Float32Array> {
-  const [vec] = await embedBatch(getClient(), [text], 'RETRIEVAL_QUERY');
-  return new Float32Array(vec!);
+  return (await embedQueries([text]))[0]!;
 }

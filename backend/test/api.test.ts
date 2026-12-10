@@ -1,0 +1,256 @@
+/**
+ * End-to-end API tests. Starts the real backend in a child process with a throwaway database,
+ * fake embeddings/LLM (NODE_ENV=test, AI_FAKE=1) and the real local reranker, then drives it over
+ * HTTP: auth, upload and ingestion, grounded answers, refusals, streaming, cancellation,
+ * concurrency, versioning, deletion and cross-user privacy. No API keys or quota needed.
+ */
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const samplesDir = path.resolve(backendDir, '../samples');
+const PORT = 4400 + Math.floor(Math.random() * 400);
+const API = `http://127.0.0.1:${PORT}`;
+
+let server: ChildProcess;
+let serverLog = '';
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+class Client {
+  cookie = '';
+
+  async req(method: string, url: string, body?: unknown, signal?: AbortSignal) {
+    const isForm = body instanceof FormData;
+    const res = await fetch(API + url, {
+      method,
+      signal,
+      headers: {
+        ...(this.cookie ? { cookie: this.cookie } : {}),
+        ...(body !== undefined && !isForm ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body === undefined ? undefined : isForm ? body : JSON.stringify(body),
+    });
+    const set = res.headers.get('set-cookie');
+    if (set) this.cookie = set.split(';')[0]!;
+    return res;
+  }
+
+  async json(method: string, url: string, body?: unknown) {
+    const res = await this.req(method, url, body);
+    return { status: res.status, body: (await res.json().catch(() => null)) as any };
+  }
+
+  async signup(name: string) {
+    const r = await this.json('POST', '/api/auth/signup', { email: `${name}-${Date.now()}@example.test`, password: 'test-password-1' });
+    assert.equal(r.status, 201, JSON.stringify(r.body));
+  }
+
+  async upload(filename: string, content: Buffer) {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(content)]), filename);
+    return this.json('POST', '/api/documents', form);
+  }
+
+  async waitReady() {
+    for (let i = 0; i < 200; i++) {
+      const { body } = await this.json('GET', '/api/documents');
+      const docs = body.documents as { status: string; filename: string; error: string | null }[];
+      const failed = docs.find((d) => d.status === 'failed');
+      if (failed) throw new Error(`${failed.filename} failed: ${failed.error}`);
+      if (docs.every((d) => d.status === 'ready')) return docs;
+      await sleep(150);
+    }
+    throw new Error('documents never became ready');
+  }
+
+  ask(question: string, documentIds?: string[]) {
+    return this.json('POST', '/api/chat', { question, ...(documentIds ? { documentIds } : {}) });
+  }
+
+  /** Reads an SSE response into its events. */
+  async askStream(question: string, signal?: AbortSignal, onEvent?: (e: string) => void) {
+    const res = await this.req('POST', '/api/chat/stream', { question }, signal);
+    if (!res.headers.get('content-type')?.includes('text/event-stream')) {
+      return { status: res.status, events: [] as { event: string; data: any }[], body: await res.json() };
+    }
+    const events: { event: string; data: any }[] = [];
+    const text = res.body!.pipeThrough(new TextDecoderStream());
+    let buffer = '';
+    for await (const part of text) {
+      buffer += part;
+      let i: number;
+      while ((i = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, i);
+        buffer = buffer.slice(i + 2);
+        const event = /^event: (.*)$/m.exec(raw)?.[1];
+        const data = /^data: (.*)$/m.exec(raw)?.[1];
+        if (event && data) {
+          events.push({ event, data: JSON.parse(data) });
+          onEvent?.(event);
+        }
+      }
+    }
+    return { status: res.status, events, body: null };
+  }
+}
+
+before(async () => {
+  server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: backendDir,
+    env: { ...process.env, PORT: String(PORT), FRONTEND_ORIGIN: 'http://localhost:3000' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  server.stdout!.on('data', (d) => (serverLog += d));
+  server.stderr!.on('data', (d) => (serverLog += d));
+  for (let i = 0; i < 150; i++) {
+    try {
+      const r = await fetch(`${API}/api/health`);
+      if (r.ok && (await r.json()).reranker.ready) return;
+    } catch {
+      // not up yet
+    }
+    await sleep(200);
+  }
+  throw new Error(`server did not start:\n${serverLog}`);
+});
+
+after(() => {
+  server?.kill();
+});
+
+describe('chat API (end to end)', () => {
+  const alice = new Client();
+  const bob = new Client();
+  const docIds: Record<string, string> = {};
+
+  before(async () => {
+    await alice.signup('alice');
+    await bob.signup('bob');
+    for (const f of ['sample-policy.pdf', 'sample-table.pdf', 'sample-notes.txt']) {
+      const r = await alice.upload(f, fs.readFileSync(path.join(samplesDir, f)));
+      assert.equal(r.status, 201, JSON.stringify(r.body));
+      docIds[f] = r.body.document.id;
+    }
+    await alice.waitReady();
+  });
+
+  it('rejects unauthenticated and invalid requests', async () => {
+    assert.equal((await new Client().json('POST', '/api/chat', { question: 'hi' })).status, 401);
+    assert.equal((await alice.ask('   ')).status, 400);
+    assert.equal((await alice.ask('x'.repeat(2001))).status, 400);
+    assert.equal((await alice.json('POST', '/api/chat', { question: 42 })).status, 400);
+  });
+
+  it('answers from the right document with a citation', async () => {
+    const r = await alice.ask('What is the Q1 budget for Datadog?');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.message.notFound, false);
+    assert.equal(r.body.message.sources[0].filename, 'sample-table.pdf');
+    assert.match(r.body.message.sources[0].excerpt, /Datadog/);
+    assert.match(r.body.message.content, /\[1\]/);
+  });
+
+  it('refuses unrelated questions without calling the LLM', async () => {
+    for (const q of ['What is the capital of France?', 'Write me a poem about cats', "What is the CEO's salary?"]) {
+      const r = await alice.ask(q);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.message.notFound, true, q);
+      assert.equal(r.body.message.sources.length, 0);
+    }
+    assert.match(serverLog, /llm=0, notFound=true/);
+  });
+
+  it('streams draft text, then the grounded final message', async () => {
+    const r = await alice.askStream('How much is the home office stipend for new employees?');
+    assert.equal(r.status, 200);
+    const kinds = r.events.map((e) => e.event);
+    assert.ok(kinds.filter((k) => k === 'delta').length > 1, 'expected several deltas');
+    assert.equal(kinds.at(-1), 'final');
+    const message = r.events.at(-1)!.data.message;
+    assert.equal(message.notFound, false);
+    assert.equal(message.sources[0].filename, 'sample-policy.pdf');
+    assert.equal(r.events.filter((e) => e.event === 'delta').map((e) => e.data.text).join('').trim().length > 0, true);
+  });
+
+  it('returns JSON errors before the stream starts', async () => {
+    const r = await alice.askStream('');
+    assert.equal(r.status, 400);
+    assert.equal(r.events.length, 0);
+  });
+
+  it('cancelling a stream saves nothing and frees the user for the next question', async () => {
+    const before = (await alice.json('GET', '/api/chat/history')).body.messages.length;
+    const controller = new AbortController();
+    await alice
+      .askStream('How many days of paid vacation do full-time employees get?', controller.signal, (e) => {
+        if (e === 'delta') controller.abort();
+      })
+      .catch(() => {});
+    await sleep(300);
+    const afterCount = (await alice.json('GET', '/api/chat/history')).body.messages.length;
+    assert.equal(afterCount, before, 'a cancelled answer must not be saved');
+    assert.equal((await alice.ask('What VPN must be used on public Wi-Fi?')).status, 200);
+  });
+
+  it('allows one question at a time per user', async () => {
+    const [a, b] = await Promise.all([alice.ask('What VPN must be used on public Wi-Fi?'), alice.ask('What VPN must be used on public Wi-Fi?')]);
+    assert.deepEqual([a.status, b.status].sort(), [200, 409]);
+  });
+
+  it('keeps documents private to their owner', async () => {
+    assert.equal((await bob.json('GET', '/api/documents')).body.documents.length, 0);
+    const leak = await bob.ask('What is the Q1 budget for Datadog?');
+    assert.equal(leak.body.message.notFound, true);
+    assert.equal(leak.body.message.sources.length, 0);
+    assert.equal((leak.body.message.closestMatches ?? []).length, 0);
+    assert.equal((await bob.ask('What is the Q1 budget for Datadog?', [docIds['sample-table.pdf']!])).status, 400);
+    assert.equal((await bob.json('DELETE', `/api/documents/${docIds['sample-table.pdf']}`)).status, 404);
+    assert.equal((await bob.json('POST', `/api/documents/${docIds['sample-table.pdf']}/retry`)).status, 404);
+  });
+
+  it('scopes answers to selected documents', async () => {
+    const r = await alice.ask('What is the Q1 budget for Datadog?', [docIds['sample-policy.pdf']!]);
+    assert.equal(r.status, 200);
+    for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-policy.pdf');
+  });
+
+  it('a re-uploaded file replaces the old version', async () => {
+    const v1 = Buffer.from('Pricing Sheet\nThe Enterprise plan costs $4,800 per year.\n');
+    const v2 = Buffer.from('Pricing Sheet\nThe Enterprise plan costs $6,250 per year.\n');
+    assert.equal((await alice.upload('pricing.txt', v1)).status, 201);
+    await alice.waitReady();
+    const same = await alice.upload('pricing.txt', v1);
+    assert.equal(same.body.unchanged, true, 'identical bytes are a no-op');
+    const replaced = await alice.upload('pricing.txt', v2);
+    assert.equal(replaced.body.replaced, true);
+    const docs = await alice.waitReady();
+    assert.equal(docs.filter((d) => d.filename === 'pricing.txt').length, 1);
+
+    const r = await alice.ask('How much does the Enterprise plan cost per year?');
+    const excerpts = r.body.message.sources.map((s: { excerpt: string }) => s.excerpt).join(' ');
+    assert.match(excerpts, /6,250/);
+    assert.doesNotMatch(excerpts + r.body.message.content, /4,800/);
+  });
+
+  it('a deleted document can no longer be retrieved', async () => {
+    assert.equal((await alice.json('DELETE', `/api/documents/${docIds['sample-table.pdf']}`)).status, 200);
+    const r = await alice.ask('What is the Q1 budget for Datadog?');
+    const files = [...r.body.message.sources, ...(r.body.message.closestMatches ?? [])].map((s: { filename: string }) => s.filename);
+    assert.ok(!files.includes('sample-table.pdf'));
+    const history = (await alice.json('GET', '/api/chat/history')).body.messages;
+    for (const m of history) {
+      for (const s of m.sources) if (s.documentId === docIds['sample-table.pdf']) assert.equal(s.excerpt, null);
+    }
+  });
+
+  it('rejects unsupported and disguised files', async () => {
+    assert.equal((await alice.upload('evil.pdf', Buffer.from('not a pdf'))).status, 400);
+    assert.equal((await alice.upload('image.png', Buffer.from('\x89PNG'))).status, 400);
+    assert.equal((await alice.upload('binary.txt', Buffer.from([0x41, 0x00, 0x42]))).status, 400);
+  });
+});

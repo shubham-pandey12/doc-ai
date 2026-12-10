@@ -2,30 +2,85 @@ import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { aiStatus, config } from './config.js';
 
-let anthropic: Anthropic | null = null;
-let gemini: GoogleGenAI | null = null;
+/**
+ * One place for LLM calls. Callers get a stream of text deltas (or the full text) and, on
+ * failure, an AiServiceError whose `kind` tells the API what to tell the user:
+ *   quota   – the provider's daily/plan quota is used up (retrying now is pointless)
+ *   busy    – rate-limited or overloaded on every model we tried
+ *   timeout – no answer in time
+ *   failed  – anything else
+ *
+ * Failure policy (fail fast, spend no quota on hopeless retries):
+ *   daily quota or per-minute 429 on a model → move to the next model at once (quotas are per model)
+ *   503 overloaded → one short retry on the same model, then the next model
+ *   other 4xx      → stop
+ * A fallback is only possible before any text has been streamed to the user.
+ */
 
-// Gemini 3.x models think before answering, and thinking tokens count toward maxOutputTokens.
-const GEMINI_THINKING_HEADROOM = 2048;
-const ATTEMPTS_PER_MODEL = 2;
+export type AiErrorKind = 'quota' | 'busy' | 'timeout' | 'failed';
+
+export class AiServiceError extends Error {
+  constructor(
+    readonly kind: AiErrorKind,
+    message: string,
+    readonly cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'AiServiceError';
+  }
+}
 
 export interface GenerateTextInput {
   system: string;
   prompt: string;
   maxTokens: number;
-  /** Ask for a JSON response (Gemini enforces it; Claude is instructed by the prompt). */
-  json?: boolean;
-  /** Abort and throw after this many ms. */
+  /** Abort after this many ms (default 45s). Cancels in-flight requests and pending retries. */
   timeoutMs?: number;
+  /** Caller-side cancellation, e.g. the user closed the page. */
+  signal?: AbortSignal;
 }
 
-function isTransient(err: unknown): boolean {
-  const status = (err as { status?: number })?.status;
-  return status === 429 || (typeof status === 'number' && status >= 500);
+const DEFAULT_TIMEOUT_MS = 45_000;
+const OVERLOAD_RETRY_DELAY_MS = 600;
+/**
+ * A model that has sent nothing after this long is treated as stalled and the next model is tried.
+ * (Seen in practice: an overloaded model accepts the request and then never answers.)
+ */
+const FIRST_TOKEN_TIMEOUT_MS = 12_000;
+// Gemini 3.x thinking tokens count toward maxOutputTokens; keep headroom even at MINIMAL.
+const GEMINI_THINKING_HEADROOM = 1024;
+
+let anthropic: Anthropic | null = null;
+let gemini: GoogleGenAI | null = null;
+
+const statusOf = (err: unknown) => (err as { status?: number })?.status;
+const messageOf = (err: unknown) => String((err as { message?: string })?.message ?? err);
+
+/** 429s that won't clear for a long time (daily / plan quota), as opposed to a per-minute burst. */
+function isLongQuota(err: unknown): boolean {
+  if (statusOf(err) !== 429) return false;
+  const msg = messageOf(err);
+  if (/PerDay|per day|billing/i.test(msg)) return true;
+  const delay = msg.match(/"retryDelay":"(\d+)s"/);
+  return Boolean(delay && Number(delay[1]) > 120);
 }
 
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Per-model cooldown (circuit breaker). A model whose quota is used up is skipped until the
+ * provider's retry time (capped at 1h); a stalled or failing model is skipped for a minute. Once
+ * every model is cooling down, calls fail at once instead of waiting on each model again.
+ */
+const STALL_COOLDOWN_MS = 60_000;
+const MAX_QUOTA_COOLDOWN_MS = 60 * 60_000;
+const cooldowns = new Map<string, { until: number; kind: AiErrorKind }>();
+
+function coolDown(model: string, kind: AiErrorKind, ms: number): void {
+  cooldowns.set(model, { until: Date.now() + ms, kind });
+}
+
+function quotaCooldownMs(err: unknown): number {
+  const delay = /"retryDelay":"(\d+)s"/.exec(messageOf(err));
+  return Math.min(MAX_QUOTA_COOLDOWN_MS, delay ? Number(delay[1]) * 1000 : MAX_QUOTA_COOLDOWN_MS);
 }
 
 function geminiModels(): string[] {
@@ -35,85 +90,125 @@ function geminiModels(): string[] {
   return [...new Set(list)];
 }
 
-async function generateWithGemini(
-  { system, prompt, maxTokens, json }: GenerateTextInput,
-  signal: AbortSignal,
-): Promise<string> {
+function abortError(signal: AbortSignal): AiServiceError {
+  const reason: unknown = signal.reason;
+  return reason instanceof AiServiceError ? reason : new AiServiceError('failed', 'Request was cancelled', reason);
+}
+
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    const t = setTimeout(resolve, ms);
+    signal.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t);
+        reject(abortError(signal));
+      },
+      { once: true },
+    );
+  });
+
+async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
   gemini ??= new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
+  let sawQuota = false;
   let lastError: unknown;
 
-  for (const model of geminiModels()) {
-    for (let attempt = 1; attempt <= ATTEMPTS_PER_MODEL; attempt++) {
-      // A timed-out call stops here instead of retrying in the background and burning quota.
-      if (signal.aborted) throw signal.reason;
+  const now = Date.now();
+  const available = geminiModels().filter((m) => (cooldowns.get(m)?.until ?? 0) <= now);
+  if (available.length === 0) {
+    const kinds = geminiModels().map((m) => cooldowns.get(m)!.kind);
+    const kind: AiErrorKind = kinds.includes('quota') ? 'quota' : 'busy';
+    throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
+  }
+
+  for (const model of available) {
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      if (signal.aborted) throw abortError(signal);
+      let emitted = false;
+      // Per-attempt signal: aborted by the caller/overall timeout, or by the first-token timer.
+      const attempt$ = new AbortController();
+      const forward = () => attempt$.abort(signal.reason);
+      signal.addEventListener('abort', forward, { once: true });
+      const stallTimer = setTimeout(
+        () => attempt$.abort(new AiServiceError('busy', `${model} sent nothing for ${FIRST_TOKEN_TIMEOUT_MS / 1000}s`)),
+        FIRST_TOKEN_TIMEOUT_MS,
+      );
       try {
-        const response = await gemini.models.generateContent({
+        const stream = await gemini.models.generateContentStream({
           model,
-          contents: prompt,
+          contents: input.prompt,
           config: {
-            systemInstruction: system,
-            maxOutputTokens: maxTokens + GEMINI_THINKING_HEADROOM,
+            systemInstruction: input.system,
+            maxOutputTokens: input.maxTokens + GEMINI_THINKING_HEADROOM,
             temperature: 0,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            ...(json ? { responseMimeType: 'application/json' } : {}),
-            abortSignal: signal,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            abortSignal: attempt$.signal,
           },
         });
-        const text = (response.text ?? '').trim();
-        if (text) return text;
-        // Empty output (e.g. budget spent on thinking) is a failure, never a silent "not found".
-        lastError = new Error(
-          `Gemini ${model} returned no text (finishReason=${response.candidates?.[0]?.finishReason ?? 'unknown'})`,
-        );
+        for await (const chunk of stream) {
+          const text = chunk.text;
+          if (text) {
+            if (!emitted) clearTimeout(stallTimer);
+            emitted = true;
+            yield text;
+          }
+        }
+        if (emitted) {
+          cooldowns.delete(model);
+          return;
+        }
+        // Empty output (e.g. the budget went to thinking) is a failure, never a silent "not found".
+        lastError = new Error(`Gemini ${model} returned no text`);
         break;
       } catch (err) {
+        if (signal.aborted) throw abortError(signal);
+        // Text already reached the user: switching models now would produce a spliced answer.
+        if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
+        if (attempt$.signal.aborted) {
+          console.warn(`[llm] ${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
+          coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          lastError = attempt$.signal.reason;
+          break;
+        }
         lastError = err;
-        if (signal.aborted || !isTransient(err)) throw signal.aborted ? signal.reason : err;
-        console.warn(
-          `[llm] ${model} attempt ${attempt} failed with ${(err as { status?: number }).status}; ` +
-            (attempt < ATTEMPTS_PER_MODEL ? 'retrying' : 'trying next model'),
-        );
-        if (attempt < ATTEMPTS_PER_MODEL) await sleep(1000);
+        const status = statusOf(err);
+        if (status === 429) {
+          const longQuota = isLongQuota(err);
+          sawQuota ||= longQuota;
+          if (longQuota) coolDown(model, 'quota', quotaCooldownMs(err));
+          console.warn(`[llm] ${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
+          break;
+        }
+        if (typeof status === 'number' && status >= 500) {
+          if (attempt === 1) {
+            console.warn(`[llm] ${model}: ${status}, retrying once`);
+            await sleep(OVERLOAD_RETRY_DELAY_MS, signal);
+            continue;
+          }
+          console.warn(`[llm] ${model}: ${status}, trying next model`);
+          coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          break;
+        }
+        throw new AiServiceError('failed', `Gemini request failed: ${messageOf(err)}`, err);
+      } finally {
+        clearTimeout(stallTimer);
+        signal.removeEventListener('abort', forward);
       }
     }
   }
 
-  throw lastError ?? new Error('No Gemini model available');
+  if (sawQuota) throw new AiServiceError('quota', 'The AI provider quota is used up', lastError);
+  if (lastError instanceof AiServiceError) throw lastError;
+  const status = statusOf(lastError);
+  const busy = status === 429 || (typeof status === 'number' && status >= 500);
+  throw new AiServiceError(busy ? 'busy' : 'failed', messageOf(lastError), lastError);
 }
 
-/** Default ceiling for any LLM call, so a hung request can never block a request or a worker slot. */
-const DEFAULT_TIMEOUT_MS = 60_000;
-
-export async function generateText(input: GenerateTextInput): Promise<string> {
-  const ms = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error(`LLM call timed out after ${ms}ms`)), ms);
+async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
+  anthropic ??= new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, maxRetries: 1 });
+  let emitted = false;
   try {
-    return await Promise.race([
-      generateUnbounded(input, controller.signal),
-      new Promise<never>((_, reject) => controller.signal.addEventListener('abort', () => reject(controller.signal.reason))),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-/** Parses the first JSON object in a model response (tolerates code fences or stray text). */
-export function parseJsonObject<T>(text: string): T | null {
-  const start = text.indexOf('{');
-  const end = text.lastIndexOf('}');
-  if (start < 0 || end <= start) return null;
-  try {
-    return JSON.parse(text.slice(start, end + 1)) as T;
-  } catch {
-    return null;
-  }
-}
-
-async function generateUnbounded(input: GenerateTextInput, signal: AbortSignal): Promise<string> {
-  if (aiStatus.answerProvider === 'anthropic') {
-    anthropic ??= new Anthropic({ apiKey: config.ANTHROPIC_API_KEY });
-    const message = await anthropic.messages.create(
+    const stream = anthropic.messages.stream(
       {
         model: config.ANTHROPIC_MODEL,
         max_tokens: input.maxTokens,
@@ -122,16 +217,76 @@ async function generateUnbounded(input: GenerateTextInput, signal: AbortSignal):
       },
       { signal },
     );
-    const block = message.content.find((b) => b.type === 'text');
-    const text = block && block.type === 'text' ? block.text.trim() : '';
-    // Same rule as Gemini: empty output is a service failure, never a silent "not found".
-    if (!text) throw new Error(`Claude returned no text (stop_reason=${message.stop_reason})`);
-    return text;
+    for await (const event of stream) {
+      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta' && event.delta.text) {
+        emitted = true;
+        yield event.delta.text;
+      }
+    }
+  } catch (err) {
+    if (signal.aborted) throw abortError(signal);
+    const status = statusOf(err);
+    const kind: AiErrorKind =
+      status === 429 ? (isLongQuota(err) ? 'quota' : 'busy') : typeof status === 'number' && status >= 500 ? 'busy' : 'failed';
+    throw new AiServiceError(emitted ? 'failed' : kind, `Claude request failed: ${messageOf(err)}`, err);
   }
+  if (!emitted) throw new AiServiceError('failed', 'Claude returned no text');
+}
 
-  if (aiStatus.answerProvider === 'gemini') {
-    return generateWithGemini(input, signal);
+/**
+ * Test-only provider (NODE_ENV=test with AI_FAKE=1): answers with the first line of the first
+ * passage, cited [1], streamed word by word, or the not-found reply when there is no passage.
+ */
+async function* streamFake(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
+  const passage = /<passage id="1"[^>]*>\n([\s\S]*?)\n<\/passage>/.exec(input.prompt)?.[1];
+  const firstLine = passage?.split('\n').find((l) => l.trim().length > 0);
+  const answer = firstLine ? `${firstLine.replace(/[.\s]+$/, '')} [1].` : "I couldn't find this in your documents.";
+  for (const word of answer.split(/(?<= )/)) {
+    if (signal.aborted) throw abortError(signal);
+    await new Promise((r) => setTimeout(r, 2));
+    yield word;
   }
+}
 
-  throw new Error('No LLM provider configured');
+/** Streams the model's text. Ends with the full text, or throws an AiServiceError. */
+export async function* streamText(input: GenerateTextInput): AsyncGenerator<string> {
+  const controller = new AbortController();
+  const ms = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(
+    () => controller.abort(new AiServiceError('timeout', `The AI provider did not answer within ${ms / 1000}s`)),
+    ms,
+  );
+  const onCallerAbort = () => controller.abort(new AiServiceError('failed', 'Request was cancelled'));
+  if (input.signal?.aborted) onCallerAbort();
+  input.signal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  try {
+    switch (aiStatus.answerProvider) {
+      case 'fake':
+        yield* streamFake(input, controller.signal);
+        return;
+      case 'anthropic':
+        yield* streamAnthropic(input, controller.signal);
+        return;
+      case 'gemini':
+        yield* streamGemini(input, controller.signal);
+        return;
+      default:
+        throw new AiServiceError('failed', 'No LLM provider configured');
+    }
+  } catch (err) {
+    if (err instanceof AiServiceError) throw err;
+    if (controller.signal.aborted) throw abortError(controller.signal);
+    throw new AiServiceError('failed', messageOf(err), err);
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+/** Convenience wrapper: the whole response as one string. */
+export async function generateText(input: GenerateTextInput): Promise<string> {
+  let text = '';
+  for await (const delta of streamText(input)) text += delta;
+  return text.trim();
 }

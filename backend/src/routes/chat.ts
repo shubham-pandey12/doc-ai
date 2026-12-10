@@ -3,14 +3,11 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod';
 import { requireAuth } from '../auth.js';
 import { NOT_FOUND_MESSAGE, generateGroundedAnswer, type HistoryTurn } from '../chat/answer.js';
-import {
-  parseCitationsJson,
-  type CitationSource,
-  type StoredCitationsPayload,
-} from '../chat/citations.js';
-import { condenseQuestion, retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
+import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
+import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
-import { db } from '../db.js';
+import { db, withTransaction } from '../db.js';
+import { AiServiceError } from '../llm.js';
 
 const router = Router();
 
@@ -20,7 +17,7 @@ const chatBodySchema = z.object({
     .trim()
     .min(1, 'Question cannot be empty')
     .max(2000, 'Question must be at most 2000 characters'),
-  documentIds: z.array(z.string().min(1)).optional(),
+  documentIds: z.array(z.string().min(1).max(100)).max(200).optional(),
 });
 
 interface MessageRow {
@@ -31,122 +28,254 @@ interface MessageRow {
   created_at: number;
 }
 
+export interface AssistantMessage {
+  id: string;
+  role: 'assistant';
+  content: string;
+  sources: CitationSource[];
+  notFound: boolean;
+  closestMatches?: CitationSource[];
+  createdAt: number;
+}
+
+/** User-facing failure: an HTTP status plus a message that says what actually went wrong. */
+class ChatError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+  }
+}
+
+function errorKind(err: unknown): 'quota' | 'busy' | 'timeout' | 'failed' {
+  if (err instanceof AiServiceError) return err.kind;
+  // Embedding (Gemini) errors arrive as raw API errors.
+  const status = (err as { status?: number })?.status;
+  if (status === 429) return /PerDay|per day|billing/i.test(String((err as Error)?.message)) ? 'quota' : 'busy';
+  if (typeof status === 'number' && status >= 500) return 'busy';
+  return 'failed';
+}
+
+function toChatError(err: unknown): ChatError {
+  if (err instanceof ChatError) return err;
+  switch (errorKind(err)) {
+    case 'quota':
+      return new ChatError(
+        429,
+        "The AI provider's usage limit has been reached. Try again later, or enable billing on the API key.",
+        'ai_quota',
+      );
+    case 'busy':
+      return new ChatError(503, 'The AI service is busy right now. Please try again in a moment.', 'ai_busy');
+    case 'timeout':
+      return new ChatError(504, 'The AI service took too long to respond. Please try again.', 'ai_timeout');
+    default:
+      return new ChatError(502, 'The AI service is unavailable, please try again.', 'ai_failed');
+  }
+}
+
+const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
+  n: idx + 1,
+  documentId: p.documentId,
+  filename: p.filename,
+  page: p.pageStart,
+  pageEnd: p.pageEnd,
+  section: p.headingPath || undefined,
+  excerpt: p.text,
+  // Relevance as 0..1 (sigmoid of the reranker logit), or cosine similarity without a reranker.
+  ...(p.relevance != null
+    ? { score: Number((1 / (1 + Math.exp(-p.relevance))).toFixed(3)) }
+    : p.similarity != null
+      ? { score: Number(p.similarity.toFixed(3)) }
+      : {}),
+});
+
+/** One question in flight per user: protects the AI quota from double-submits and parallel tabs. */
+const inFlight = new Set<string>();
+
+function recentHistory(userId: string): HistoryTurn[] {
+  const rows = db
+    .prepare('SELECT role, content FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
+    .all(userId) as unknown as HistoryTurn[];
+  return rows.reverse();
+}
+
+function ownedDocumentIds(userId: string, ids: string[] | undefined): string[] | undefined {
+  if (!ids || ids.length === 0) return undefined;
+  const unique = [...new Set(ids)];
+  const owned = db
+    .prepare(
+      `SELECT id FROM documents WHERE user_id = ? AND status = 'ready' AND id IN (${unique.map(() => '?').join(',')})`,
+    )
+    .all(userId, ...unique) as { id: string }[];
+  if (owned.length === 0) {
+    throw new ChatError(400, 'None of the selected documents are available. Refresh and try again.', 'bad_selection');
+  }
+  return owned.map((r) => r.id);
+}
+
+/**
+ * Answers one question: retrieval (no LLM) → at most one LLM call → grounding guard → persisted.
+ * Nothing is saved if the call fails or is cancelled, so a retry starts from a clean history.
+ */
+async function answerTurn(
+  userId: string,
+  question: string,
+  documentIds: string[] | undefined,
+  options: { onDelta?: (text: string) => void; signal?: AbortSignal },
+): Promise<AssistantMessage> {
+  const started = Date.now();
+  const history = recentHistory(userId);
+  const scope = ownedDocumentIds(userId, documentIds);
+
+  const retrieval = await retrievePassages(userId, question, { documentIds: scope, history });
+
+  let content = NOT_FOUND_MESSAGE;
+  let sources: CitationSource[] = [];
+  let notFound = true;
+  if (!retrieval.notFound) {
+    const answer = await generateGroundedAnswer(question, retrieval.passages, history, options);
+    ({ content, sources, notFound } = answer);
+  }
+  if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
+
+  const nearest = retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
+  const closestMatches = notFound && nearest.length > 0 ? nearest.map(toSource) : undefined;
+
+  const now = Date.now();
+  const message: AssistantMessage = {
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content,
+    sources,
+    notFound,
+    ...(closestMatches ? { closestMatches } : {}),
+    createdAt: now + 1,
+  };
+  const payload: StoredCitationsPayload = { sources, notFound, ...(closestMatches ? { closestMatches } : {}) };
+
+  withTransaction(() => {
+    const insert = db.prepare(
+      'INSERT INTO messages (id, user_id, role, content, citations_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    );
+    insert.run(crypto.randomUUID(), userId, 'user', question, null, now);
+    insert.run(message.id, userId, 'assistant', content, JSON.stringify(payload), message.createdAt);
+  });
+
+  console.log(
+    `[chat] answered in ${Date.now() - started}ms (llm=${retrieval.notFound ? 0 : 1}, notFound=${notFound}, sources=${sources.length})`,
+  );
+  return message;
+}
+
+/** Validation, AI-key and concurrency checks shared by both endpoints. */
+function prepare(req: Request): { userId: string; question: string; documentIds?: string[] } {
+  const parsed = chatBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    throw new ChatError(400, parsed.error.issues[0]?.message ?? 'Invalid input', 'invalid');
+  }
+  const missing = missingAiKeys();
+  if (missing.length > 0) {
+    throw new ChatError(
+      503,
+      `Chat is disabled: the server is missing ${missing.join(' and ')}. Add ${missing.length > 1 ? 'them' : 'it'} to .env and restart.`,
+      'missing_key',
+    );
+  }
+  const userId = req.userId!;
+  if (inFlight.has(userId)) {
+    throw new ChatError(409, 'Please wait for the current answer to finish.', 'busy_user');
+  }
+  return { userId, ...parsed.data };
+}
+
+function logFailure(err: unknown, e: ChatError): void {
+  if (e.status >= 500 || e.code.startsWith('ai_')) console.error(`[chat] ${e.code}:`, (err as Error)?.message ?? err);
+}
+
 router.use(requireAuth);
 
-router.post('/', async (req: Request, res: Response, next: NextFunction) => {
+/** JSON endpoint: the whole answer in one response (API clients, eval). */
+router.post('/', async (req: Request, res: Response) => {
+  let userId: string | null = null;
   try {
-    const parsed = chatBodySchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input' });
-      return;
-    }
-
-    const missing = missingAiKeys();
-    if (missing.length > 0) {
-      res.status(503).json({
-        error: `Chat is disabled: the server is missing ${missing.join(' and ')}. Add ${missing.length > 1 ? 'them' : 'it'} to .env and restart.`,
-      });
-      return;
-    }
-
-    const userId = req.userId!;
-    const { question, documentIds } = parsed.data;
-
-    // Last 4 messages for conversational context (chronological)
-    const recentRows = db
-      .prepare(
-        `SELECT role, content
-         FROM messages
-         WHERE user_id = ?
-         ORDER BY created_at DESC
-         LIMIT 4`,
-      )
-      .all(userId) as unknown as HistoryTurn[];
-    recentRows.reverse();
-
-    let content: string;
-    let sources: CitationSource[];
-    let notFound: boolean;
-    let closestMatches: CitationSource[] | undefined;
-
-    const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
-      n: idx + 1,
-      documentId: p.documentId,
-      filename: p.filename,
-      page: p.pageStart,
-      pageEnd: p.pageEnd,
-      section: p.headingPath || undefined,
-      excerpt: p.text,
-      ...(p.relevance != null ? { score: p.relevance / 10 } : p.similarity != null ? { score: Number(p.similarity.toFixed(3)) } : {}),
-    });
-
-    try {
-      // Follow-ups ("and in Q2?") are rewritten into a standalone query before searching.
-      const searchQuery = await condenseQuestion(question, recentRows);
-      const retrieval = await retrievePassages(userId, searchQuery, documentIds);
-
-      if (retrieval.notFound) {
-        content = NOT_FOUND_MESSAGE;
-        sources = [];
-        notFound = true;
-      } else {
-        const answer = await generateGroundedAnswer(question, retrieval.passages, recentRows);
-        content = answer.content;
-        sources = answer.sources;
-        notFound = answer.notFound;
-      }
-      if (notFound) {
-        const near = retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
-        closestMatches = near.length > 0 ? near.map(toSource) : undefined;
-      }
-    } catch (aiErr) {
-      console.error('[chat] AI service error:', aiErr);
-      res.status(502).json({ error: 'The AI service is unavailable, please try again.' });
-      return;
-    }
-
-    const now = Date.now();
-    const userMsgId = crypto.randomUUID();
-    const assistantMsgId = crypto.randomUUID();
-    const citationsPayload: StoredCitationsPayload = {
-      sources,
-      notFound,
-      ...(closestMatches ? { closestMatches } : {}),
-    };
-
-    db.exec('BEGIN');
-    try {
-      const insertMsg = db.prepare(
-        `INSERT INTO messages (id, user_id, role, content, citations_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      );
-      insertMsg.run(userMsgId, userId, 'user', question, null, now);
-      insertMsg.run(
-        assistantMsgId,
-        userId,
-        'assistant',
-        content,
-        JSON.stringify(citationsPayload),
-        now + 1,
-      );
-      db.exec('COMMIT');
-    } catch (dbErr) {
-      db.exec('ROLLBACK');
-      throw dbErr;
-    }
-
-    res.json({
-      message: {
-        id: assistantMsgId,
-        role: 'assistant' as const,
-        content,
-        sources,
-        notFound,
-        ...(closestMatches ? { closestMatches } : {}),
-      },
-    });
+    const input = prepare(req);
+    userId = input.userId;
+    inFlight.add(userId);
+    const message = await answerTurn(input.userId, input.question, input.documentIds, {});
+    res.json({ message });
   } catch (err) {
-    next(err);
+    const e = toChatError(err);
+    logFailure(err, e);
+    res.status(e.status).json({ error: e.message, code: e.code });
+  } finally {
+    if (userId) inFlight.delete(userId);
+  }
+});
+
+/**
+ * Streaming endpoint (Server-Sent Events over a POST response):
+ *   event: delta  data: {"text": "..."}            draft text as the model writes it
+ *   event: final  data: {"message": {...}}         grounded answer: replaces the draft
+ *   event: error  data: {"error": "...", "code"}   nothing was saved
+ * Errors before the stream starts (validation, missing key, busy) are plain JSON responses.
+ * Closing the connection cancels the LLM call.
+ */
+router.post('/stream', async (req: Request, res: Response) => {
+  let input: ReturnType<typeof prepare>;
+  try {
+    input = prepare(req);
+  } catch (err) {
+    const e = toChatError(err);
+    res.status(e.status).json({ error: e.message, code: e.code });
+    return;
+  }
+
+  const { userId } = input;
+  inFlight.add(userId);
+  const controller = new AbortController();
+  let finished = false;
+  res.on('close', () => {
+    if (!finished) controller.abort();
+  });
+
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  const writable = () => !res.writableEnded && !res.destroyed;
+  const send = (event: string, data: unknown) => {
+    if (writable()) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+  // Keeps proxies from closing the connection while retrieval runs.
+  const heartbeat = setInterval(() => {
+    if (writable()) res.write(': ping\n\n');
+  }, 15_000);
+
+  try {
+    const message = await answerTurn(userId, input.question, input.documentIds, {
+      signal: controller.signal,
+      onDelta: (text) => send('delta', { text }),
+    });
+    send('final', { message });
+  } catch (err) {
+    if (controller.signal.aborted) {
+      console.log('[chat] client disconnected; answer cancelled and not saved');
+    } else {
+      const e = toChatError(err);
+      logFailure(err, e);
+      send('error', { error: e.message, code: e.code, status: e.status });
+    }
+  } finally {
+    finished = true;
+    clearInterval(heartbeat);
+    inFlight.delete(userId);
+    if (!res.writableEnded) res.end();
   }
 });
 

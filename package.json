@@ -10,7 +10,8 @@
     "dev": "concurrently -n backend,frontend -c blue,green \"npm --workspace=backend run dev\" \"npm --workspace=frontend run dev\"",
     "build": "npm --workspace=backend run build && npm --workspace=frontend run build",
     "samples": "npm --workspace=backend run samples",
-    "eval": "tsx eval/run.ts"
+    "eval": "tsx eval/run.ts",
+    "test": "npm --workspace=backend run test"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"
