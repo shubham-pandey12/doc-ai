@@ -3,6 +3,18 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import {
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  Loader2,
+  Lock,
+  ShieldCheck,
+  Terminal,
+} from 'lucide-react';
+import { BrandMark } from '@/components/BrandMark';
 import { apiFetch } from '@/lib/api';
 import type { User } from '@/lib/useUser';
 
@@ -15,13 +27,30 @@ interface DevCredentials {
   password: string;
 }
 
+const HIGHLIGHTS = [
+  {
+    icon: BookOpen,
+    text: 'Inline source citations with exact passages, section paths, and page numbers',
+  },
+  {
+    icon: Lock,
+    text: 'Strict per-user isolation for uploaded PDFs, Markdown, and text files',
+  },
+  {
+    icon: ShieldCheck,
+    text: 'Honest refusals when your documents do not contain enough evidence',
+  },
+];
+
 export function AuthForm({ mode }: AuthFormProps) {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [devCredentials, setDevCredentials] = useState<DevCredentials | null>(null);
+  const [devOpen, setDevOpen] = useState(true);
 
   const isSignup = mode === 'signup';
 
@@ -31,8 +60,12 @@ export function AuthForm({ mode }: AuthFormProps) {
       .then((data) => setDevCredentials(data.credentials))
       .catch(() => setDevCredentials(null));
   }, [isSignup]);
-  const title = isSignup ? 'Create an account' : 'Sign in';
-  const submitLabel = isSignup ? 'Sign up' : 'Sign in';
+
+  const heading = isSignup ? 'Create your account' : 'Sign in to ViralLens Docs';
+  const subtitle = isSignup
+    ? 'Start uploading private documents and verifying AI answers.'
+    : 'Enter your account credentials to open your workspace.';
+  const submitLabel = isSignup ? 'Create account' : 'Sign in';
   const endpoint = isSignup ? '/api/auth/signup' : '/api/auth/login';
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
@@ -45,7 +78,7 @@ export function AuthForm({ mode }: AuthFormProps) {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      router.replace('/documents');
+      router.replace('/chat');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Something went wrong');
     } finally {
@@ -54,110 +87,204 @@ export function AuthForm({ mode }: AuthFormProps) {
   }
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center p-6">
-      <div className="w-full max-w-sm rounded-xl border border-neutral-200 bg-white p-6 shadow-sm">
-        <h1 className="text-xl font-semibold tracking-tight text-neutral-900">
-          ViralLens Docs
-        </h1>
-        <p className="mt-1 text-sm text-neutral-500">{title}</p>
+    <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] lg:flex-row">
+      {/* Left Brand Panel (Desktop) */}
+      <aside className="hidden w-[44%] flex-col justify-between border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] p-10 xl:p-14 lg:flex">
+        <BrandMark href="/" />
 
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label htmlFor="email" className="block text-sm font-medium text-neutral-700">
-              Email
-            </label>
-            <input
-              id="email"
-              name="email"
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@example.com"
-              className="mt-1 block w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-900 focus:outline-none"
-            />
-          </div>
+        <div className="max-w-md">
+          <h2 className="font-serif text-3xl font-medium leading-tight tracking-tight text-[var(--text-primary)] xl:text-4xl">
+            Answers you can verify, from documents only you can access.
+          </h2>
 
-          <div>
-            <label htmlFor="password" className="block text-sm font-medium text-neutral-700">
-              Password
-            </label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              required
-              minLength={8}
-              maxLength={128}
-              autoComplete={isSignup ? 'new-password' : 'current-password'}
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="At least 8 characters"
-              className="mt-1 block w-full rounded-lg border border-neutral-300 px-3 py-2 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-900 focus:outline-none"
-            />
-          </div>
+          <ul className="mt-8 space-y-4">
+            {HIGHLIGHTS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <li key={item.text} className="flex items-start gap-3">
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent-border)]">
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
+                  <span className="text-sm leading-relaxed text-[var(--text-secondary)]">
+                    {item.text}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
 
-          {error && (
-            <p role="alert" className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-600">
-              {error}
-            </p>
-          )}
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="w-full rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {submitting ? 'Please wait...' : submitLabel}
-          </button>
-        </form>
-
-        <p className="mt-5 text-center text-sm text-neutral-600">
-          {isSignup ? (
-            <>
-              Already have an account?{' '}
-              <Link href="/login" className="font-medium text-neutral-900 underline">
-                Sign in
-              </Link>
-            </>
-          ) : (
-            <>
-              Don&apos;t have an account?{' '}
-              <Link href="/signup" className="font-medium text-neutral-900 underline">
-                Sign up
-              </Link>
-            </>
-          )}
+        <p className="text-xs text-[var(--text-muted)]">
+          Private document intelligence · Verifiable source citations
         </p>
+      </aside>
 
-        {devCredentials && (
-          <div className="mt-5 rounded-lg border border-dashed border-amber-300 bg-amber-50 px-4 py-3 text-sm">
-            <p className="font-medium text-amber-900">Development login</p>
-            <dl className="mt-2 space-y-1.5 text-amber-900">
+      {/* Right Form Column */}
+      <main className="flex flex-1 flex-col items-center justify-center px-5 py-10 sm:px-8">
+        <div className="mb-8 lg:hidden">
+          <BrandMark href="/" />
+        </div>
+
+        <div className="w-full max-w-md">
+          <div className="rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-6 shadow-xs sm:p-8">
+            <h1 className="font-serif text-2xl font-medium tracking-tight text-[var(--text-primary)]">
+              {heading}
+            </h1>
+            <p className="mt-1.5 text-sm text-[var(--text-secondary)]">{subtitle}</p>
+
+            <form onSubmit={handleSubmit} className="mt-6 space-y-4">
               <div>
-                <dt className="text-xs text-amber-700">Email</dt>
-                <dd className="font-mono text-xs">{devCredentials.email}</dd>
+                <label
+                  htmlFor="email"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Email address
+                </label>
+                <input
+                  id="email"
+                  name="email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@organization.com"
+                  className="mt-1.5 block h-10 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-border)]"
+                />
               </div>
+
               <div>
-                <dt className="text-xs text-amber-700">Password</dt>
-                <dd className="font-mono text-xs">{devCredentials.password}</dd>
+                <label
+                  htmlFor="password"
+                  className="block text-[13px] font-medium text-[var(--text-primary)]"
+                >
+                  Password
+                </label>
+                <div className="relative mt-1.5">
+                  <input
+                    id="password"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    maxLength={128}
+                    autoComplete={isSignup ? 'new-password' : 'current-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={isSignup ? 'At least 8 characters' : 'Enter your password'}
+                    className="block h-10 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] pr-10 pl-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-border)]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute top-1/2 right-1.5 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded-md text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+                  >
+                    {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
+                {isSignup && (
+                  <p className="mt-1 text-xs text-[var(--text-muted)]">
+                    Must be between 8 and 128 characters.
+                  </p>
+                )}
               </div>
-            </dl>
-            <button
-              type="button"
-              onClick={() => {
-                setEmail(devCredentials.email);
-                setPassword(devCredentials.password);
-              }}
-              className="mt-3 w-full rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
-            >
-              Fill in
-            </button>
-            <p className="mt-2 text-xs text-amber-700">Shown only in development.</p>
+
+              {error && (
+                <p
+                  role="alert"
+                  className="rounded-lg border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-3.5 py-2.5 text-sm text-[var(--status-failed-text)]"
+                >
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
+                {submitting ? 'Please wait…' : submitLabel}
+              </button>
+            </form>
+
+            <div className="mt-6 border-t border-[var(--border-subtle)] pt-5 text-center text-sm text-[var(--text-secondary)]">
+              {isSignup ? (
+                <>
+                  Already have an account?{' '}
+                  <Link
+                    href="/login"
+                    className="font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Sign in
+                  </Link>
+                </>
+              ) : (
+                <>
+                  Don&apos;t have an account?{' '}
+                  <Link
+                    href="/signup"
+                    className="font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Create one
+                  </Link>
+                </>
+              )}
+            </div>
           </div>
-        )}
-      </div>
-    </main>
+
+          {/* Development Login Helper (dev mode only) */}
+          {devCredentials && (
+            <div className="mt-4 rounded-xl border border-dashed border-[var(--status-processing-border)] bg-[var(--status-processing-bg)]/80 px-4 py-3 text-sm">
+              <button
+                type="button"
+                onClick={() => setDevOpen((v) => !v)}
+                aria-expanded={devOpen}
+                className="flex w-full items-center justify-between text-left font-medium text-amber-950"
+              >
+                <span className="inline-flex items-center gap-2 text-[13px]">
+                  <Terminal className="h-3.5 w-3.5 text-amber-700" />
+                  Development login
+                </span>
+                {devOpen ? (
+                  <ChevronUp className="h-4 w-4 text-amber-700" />
+                ) : (
+                  <ChevronDown className="h-4 w-4 text-amber-700" />
+                )}
+              </button>
+
+              {devOpen && (
+                <div className="mt-3 border-t border-amber-200/80 pt-3">
+                  <dl className="grid grid-cols-1 gap-2 text-amber-950 sm:grid-cols-2">
+                    <div>
+                      <dt className="text-[11px] text-amber-800">Email</dt>
+                      <dd className="truncate font-mono text-xs">{devCredentials.email}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[11px] text-amber-800">Password</dt>
+                      <dd className="font-mono text-xs">{devCredentials.password}</dd>
+                    </div>
+                  </dl>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEmail(devCredentials.email);
+                      setPassword(devCredentials.password);
+                    }}
+                    className="mt-3 h-8 w-full rounded-lg border border-amber-300 bg-white px-3 text-xs font-medium text-amber-950 transition-colors hover:bg-amber-50"
+                  >
+                    Fill in credentials
+                  </button>
+                  <p className="mt-2 text-[11px] text-amber-800">
+                    Shown only in local development.
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
   );
 }
