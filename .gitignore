@@ -7,3 +7,4 @@ data/
 *.log
 frontend/next-env.d.ts
 *.tsbuildinfo
+eval/results/

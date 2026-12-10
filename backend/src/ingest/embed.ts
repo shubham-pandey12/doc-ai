@@ -4,6 +4,8 @@ import { UserFacingError } from './extract.js';
 
 const BATCH_SIZE = 100;
 const MAX_RETRIES = 3;
+/** Per-request ceiling: a hung embedding call fails (and is retried) instead of blocking a worker slot. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
@@ -32,11 +34,21 @@ async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType):
   let attempt = 0;
   while (true) {
     try {
-      const response = await ai.models.embedContent({
-        model: config.GEMINI_EMBEDDING_MODEL,
-        contents: input,
-        config: { taskType, outputDimensionality: config.GEMINI_EMBEDDING_DIM },
-      });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+      let response;
+      try {
+        response = await ai.models.embedContent({
+          model: config.GEMINI_EMBEDDING_MODEL,
+          contents: input,
+          config: { taskType, outputDimensionality: config.GEMINI_EMBEDDING_DIM, abortSignal: controller.signal },
+        });
+      } catch (err) {
+        if (controller.signal.aborted) throw Object.assign(new Error('Embedding request timed out'), { status: 504 });
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
       const vectors = (response.embeddings ?? []).map((e) => e.values ?? []);
       if (vectors.length !== input.length || vectors.some((v) => v.length === 0)) {
         throw new Error(`Gemini returned ${vectors.length} embeddings for ${input.length} inputs`);
@@ -52,18 +64,35 @@ async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType):
   }
 }
 
-export async function embedTexts(texts: string[]): Promise<Buffer[]> {
-  const ai = getClient();
-  const buffers: Buffer[] = [];
+const BATCH_MAX_CHARS = 40_000;
 
-  for (let i = 0; i < texts.length; i += BATCH_SIZE) {
-    const vectors = await embedBatch(ai, texts.slice(i, i + BATCH_SIZE), 'RETRIEVAL_DOCUMENT');
-    for (const vec of vectors) {
-      buffers.push(Buffer.from(new Float32Array(vec).buffer));
+/** Batches are capped by item count AND total characters to stay under request limits. */
+function planBatches(texts: string[]): string[][] {
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let chars = 0;
+  for (const text of texts) {
+    if (current.length > 0 && (current.length >= BATCH_SIZE || chars + text.length > BATCH_MAX_CHARS)) {
+      batches.push(current);
+      current = [];
+      chars = 0;
+    }
+    current.push(text);
+    chars += text.length;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
+  const ai = getClient();
+  const vectors: Float32Array[] = [];
+  for (const batch of planBatches(texts)) {
+    for (const vec of await embedBatch(ai, batch, 'RETRIEVAL_DOCUMENT')) {
+      vectors.push(new Float32Array(vec));
     }
   }
-
-  return buffers;
+  return vectors;
 }
 
 export async function embedQuery(text: string): Promise<Float32Array> {

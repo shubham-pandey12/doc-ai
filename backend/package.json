@@ -20,6 +20,7 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.5.0",
     "pdfjs-dist": "^6.5.438",
+    "sqlite-vec": "^0.1.9",
     "zod": "^3.24.2"
   },
   "devDependencies": {

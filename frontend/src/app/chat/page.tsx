@@ -20,6 +20,8 @@ interface CitationSource {
   documentId: string;
   filename: string;
   page: number | null;
+  pageEnd?: number | null;
+  section?: string;
   excerpt: string | null;
   deleted?: boolean;
   score?: number;
@@ -143,7 +145,8 @@ function AssistantMessageCard({ message }: { message: ChatMessage }) {
                         [{src.n}]
                       </span>
                       {src.filename}
-                      {src.page !== null ? ` · page ${src.page}` : ''}
+                      {src.section ? ` · ${src.section}` : ''}
+                    {src.page != null ? (src.pageEnd != null && src.pageEnd !== src.page ? ` · pages ${src.page}–${src.pageEnd}` : ` · page ${src.page}`) : ''}
                     </span>
                     <span className="shrink-0 text-[11px] text-neutral-500">
                       {src.deleted ? 'Deleted' : isExpanded ? 'Hide' : 'Excerpt'}
@@ -189,7 +192,8 @@ function AssistantMessageCard({ message }: { message: ChatMessage }) {
                 >
                   <div className="font-medium text-neutral-800">
                     {m.filename}
-                    {m.page !== null ? ` · page ${m.page}` : ''}
+                    {m.section ? ` · ${m.section}` : ''}
+                    {m.page != null ? (m.pageEnd != null && m.pageEnd !== m.page ? ` · pages ${m.page}–${m.pageEnd}` : ` · page ${m.page}`) : ''}
                     {typeof m.score === 'number' ? ` (score ${m.score.toFixed(2)})` : ''}
                   </div>
                   {m.deleted || m.excerpt === null ? (

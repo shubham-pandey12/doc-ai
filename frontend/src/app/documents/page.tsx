@@ -209,7 +209,7 @@ export default function DocumentsPage() {
             Your documents
           </h1>
           <p className="mt-1 text-sm text-neutral-500">
-            Upload PDF or TXT files (max 25 MB). Re-uploading a filename replaces the previous version.
+            Upload PDF, TXT or Markdown files (max 25 MB). Re-uploading a filename replaces the previous version.
           </p>
         </div>
 
@@ -228,7 +228,7 @@ export default function DocumentsPage() {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".pdf,.txt"
+            accept=".pdf,.txt,.md"
             onChange={handleFileChange}
             disabled={uploading || uploadsDisabled}
             className="hidden"
@@ -238,7 +238,7 @@ export default function DocumentsPage() {
               ? 'Uploads are disabled until the AI keys are configured'
               : uploading
                 ? 'Uploading document…'
-                : 'Drag and drop a PDF or TXT file here'}
+                : 'Drag and drop a PDF, TXT or Markdown file here'}
           </p>
           <p className="mt-1 text-xs text-neutral-500">or</p>
           <button

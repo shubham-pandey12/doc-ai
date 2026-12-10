@@ -5,6 +5,8 @@ export interface CitationSource {
   documentId: string;
   filename: string;
   page: number | null;
+  pageEnd?: number | null;
+  section?: string;
   excerpt: string | null;
   deleted?: boolean;
   score?: number;

@@ -8,7 +8,7 @@ import {
   type CitationSource,
   type StoredCitationsPayload,
 } from '../chat/citations.js';
-import { retrievePassages } from '../chat/retrieve.js';
+import { condenseQuestion, retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
 import { db } from '../db.js';
 
@@ -64,47 +64,40 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       .all(userId) as unknown as HistoryTurn[];
     recentRows.reverse();
 
-    const prevUserMessage = [...recentRows].reverse().find((m) => m.role === 'user');
-    const queryText = prevUserMessage ? `${prevUserMessage.content}\n${question}` : question;
-
     let content: string;
     let sources: CitationSource[];
     let notFound: boolean;
     let closestMatches: CitationSource[] | undefined;
 
-    try {
-      const retrieval = await retrievePassages(userId, queryText, documentIds);
+    const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
+      n: idx + 1,
+      documentId: p.documentId,
+      filename: p.filename,
+      page: p.pageStart,
+      pageEnd: p.pageEnd,
+      section: p.headingPath || undefined,
+      excerpt: p.text,
+      ...(p.relevance != null ? { score: p.relevance / 10 } : p.similarity != null ? { score: Number(p.similarity.toFixed(3)) } : {}),
+    });
 
-      if (retrieval.belowThreshold) {
+    try {
+      // Follow-ups ("and in Q2?") are rewritten into a standalone query before searching.
+      const searchQuery = await condenseQuestion(question, recentRows);
+      const retrieval = await retrievePassages(userId, searchQuery, documentIds);
+
+      if (retrieval.notFound) {
         content = NOT_FOUND_MESSAGE;
         sources = [];
         notFound = true;
-        closestMatches =
-          retrieval.closestMatches.length > 0
-            ? retrieval.closestMatches.map((p, idx) => ({
-                n: idx + 1,
-                documentId: p.documentId,
-                filename: p.filename,
-                page: p.page,
-                excerpt: p.text,
-                score: Number(p.score.toFixed(3)),
-              }))
-            : undefined;
       } else {
-        const answer = await generateGroundedAnswer(question, retrieval.top, recentRows);
+        const answer = await generateGroundedAnswer(question, retrieval.passages, recentRows);
         content = answer.content;
         sources = answer.sources;
         notFound = answer.notFound;
-        if (notFound && retrieval.closestMatches.length > 0) {
-          closestMatches = retrieval.closestMatches.map((p, idx) => ({
-            n: idx + 1,
-            documentId: p.documentId,
-            filename: p.filename,
-            page: p.page,
-            excerpt: p.text,
-            score: Number(p.score.toFixed(3)),
-          }));
-        }
+      }
+      if (notFound) {
+        const near = retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
+        closestMatches = near.length > 0 ? near.map(toSource) : undefined;
       }
     } catch (aiErr) {
       console.error('[chat] AI service error:', aiErr);

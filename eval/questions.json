@@ -1,0 +1,15 @@
+{
+  "documents": ["samples/sample-policy.pdf", "samples/sample-table.pdf", "samples/sample-notes.txt"],
+  "cases": [
+    { "q": "What is the Q1 budget for Datadog?", "expect": ["14,300"], "file": "sample-table.pdf" },
+    { "q": "Which vendor services are still under review?", "expect": ["Cloudflare"], "file": "sample-table.pdf" },
+    { "q": "How much is the home office stipend for new employees?", "expect": ["1,200"], "file": "sample-policy.pdf" },
+    { "q": "How many days of paid vacation do full-time employees get?", "expect": ["20"], "file": "sample-policy.pdf" },
+    { "q": "What VPN must be used on public Wi-Fi?", "expect": ["WireGuard"], "file": "sample-policy.pdf" },
+    { "q": "Who is responsible for verifying cross-user isolation tests?", "expect": ["Alex"], "file": "sample-notes.txt" },
+    { "q": "Which file formats were deferred to v2?", "expect": ["DOCX"], "file": "sample-notes.txt" },
+    { "q": "What is the CEO's salary?", "refuse": true },
+    { "q": "What is the capital of France?", "refuse": true },
+    { "q": "What did the board decide about the 2027 office relocation?", "refuse": true }
+  ]
+}

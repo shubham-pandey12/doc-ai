@@ -1,125 +1,92 @@
-import crypto from 'node:crypto';
 import path from 'node:path';
-import { db } from '../db.js';
-import { chunkPages } from './chunk.js';
+import { EMBED_SPACE, db, withTransaction } from '../db.js';
+import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { embedTexts } from './embed.js';
 import { UserFacingError, extractDocument } from './extract.js';
 import { summariseDocument } from './summarise.js';
 
-interface DocumentLookup {
+interface DocumentRow {
   id: string;
+  user_id: string;
   filename: string;
   stored_path: string;
 }
 
-function documentStillExists(docId: string, userId: string): boolean {
-  const row = db
-    .prepare('SELECT id FROM documents WHERE id = ? AND user_id = ?')
-    .get(docId, userId);
-  return Boolean(row);
-}
+const stillProcessing = (docId: string) =>
+  Boolean(db.prepare("SELECT 1 FROM documents WHERE id = ? AND status = 'processing'").get(docId));
 
-export async function processDocument(docId: string, userId: string): Promise<void> {
-  const totalStart = Date.now();
+const toBlob = (vec: Float32Array) => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+
+/**
+ * Extract → chunk → embed → index one claimed document. Throws on failure; the worker decides
+ * whether to retry. All index writes happen in one transaction so a document is never half-searchable.
+ */
+export async function processDocument(docId: string): Promise<void> {
   const doc = db
-    .prepare('SELECT id, filename, stored_path FROM documents WHERE id = ? AND user_id = ?')
-    .get(docId, userId) as DocumentLookup | undefined;
-
+    .prepare('SELECT id, user_id, filename, stored_path FROM documents WHERE id = ?')
+    .get(docId) as DocumentRow | undefined;
   if (!doc) return;
 
-  try {
-    const ext = path.extname(doc.stored_path).toLowerCase() === '.pdf' ? '.pdf' : '.txt';
-
-    const tExtract = Date.now();
-    const { pages } = await extractDocument(doc.stored_path, ext);
-    const extractMs = Date.now() - tExtract;
-
-    const tChunk = Date.now();
-    const chunks = chunkPages(pages);
-    const chunkMs = Date.now() - tChunk;
-
-    if (chunks.length === 0) {
-      throw new UserFacingError('No readable text could be extracted from this document.');
-    }
-
-    const tEmbed = Date.now();
-    const embeddings = await embedTexts(chunks.map((c) => c.text));
-    const embedMs = Date.now() - tEmbed;
-
-    if (!documentStillExists(docId, userId)) {
-      console.log(`[ingest] doc=${docId} deleted/replaced before store; stopping.`);
-      return;
-    }
-
-    const tStore = Date.now();
-    db.exec('BEGIN');
-    try {
-      const insertChunk = db.prepare(
-        `INSERT INTO chunks (id, document_id, user_id, idx, page, text, embedding)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-
-      for (let i = 0; i < chunks.length; i++) {
-        const chunk = chunks[i]!;
-        const embedding = embeddings[i]!;
-        insertChunk.run(
-          crypto.randomUUID(),
-          docId,
-          userId,
-          i,
-          chunk.page,
-          chunk.text,
-          embedding,
-        );
-      }
-
-      db.prepare(
-        `UPDATE documents
-         SET status = 'ready', pages = ?, error = NULL
-         WHERE id = ? AND user_id = ?`,
-      ).run(pages.length, docId, userId);
-
-      db.exec('COMMIT');
-    } catch (dbErr) {
-      db.exec('ROLLBACK');
-      throw dbErr;
-    }
-    const storeMs = Date.now() - tStore;
-
-    const tSummarise = Date.now();
-    const fullText = pages.map((p) => p.text).join('\n\n');
-    const summary = await summariseDocument(fullText);
-    if (summary && documentStillExists(docId, userId)) {
-      db.prepare('UPDATE documents SET summary = ? WHERE id = ? AND user_id = ?').run(
-        summary,
-        docId,
-        userId,
-      );
-    }
-    const summariseMs = Date.now() - tSummarise;
-
-    console.log(
-      `[ingest] doc=${docId} (${doc.filename}) ready: pages=${pages.length} chunks=${chunks.length} ` +
-        `extract=${extractMs}ms chunk=${chunkMs}ms embed=${embedMs}ms store=${storeMs}ms summarise=${summariseMs}ms total=${Date.now() - totalStart}ms`,
-    );
-  } catch (err) {
-    const userMessage =
-      err instanceof UserFacingError
-        ? err.message
-        : 'Failed to process document. Please try again.';
-
-    if (!(err instanceof UserFacingError)) {
-      console.error(`[ingest] doc=${docId} (${doc.filename}) failed:`, err);
-    } else {
-      console.warn(`[ingest] doc=${docId} (${doc.filename}) failed: ${userMessage}`);
-    }
-
-    if (documentStillExists(docId, userId)) {
-      db.prepare(
-        `UPDATE documents
-         SET status = 'failed', error = ?
-         WHERE id = ? AND user_id = ?`,
-      ).run(userMessage, docId, userId);
-    }
+  const t0 = Date.now();
+  const ext = path.extname(doc.stored_path).toLowerCase() === '.pdf' ? '.pdf' : '.txt';
+  const extracted = await extractDocument(doc.stored_path, ext);
+  const chunks = chunkDocument(extracted.lines);
+  if (chunks.length === 0) {
+    throw new UserFacingError('No readable text could be extracted from this document.');
   }
+  const t1 = Date.now();
+
+  const vectors = await embedTexts(chunks.map((c) => contextualText(doc.filename, c)));
+  const t2 = Date.now();
+
+  // The user may have deleted or replaced the document while we were embedding.
+  if (!stillProcessing(docId)) return;
+
+  withTransaction(() => {
+    db.prepare('DELETE FROM chunks WHERE document_id = ?').run(docId);
+    const insertChunk = db.prepare(
+      `INSERT INTO chunks (document_id, user_id, idx, kind, heading_path, page_start, page_end, text)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertFts = db.prepare(
+      'INSERT INTO chunks_fts (rowid, text, heading_path, filename, user_id) VALUES (?, ?, ?, ?, ?)',
+    );
+    // sqlite-vec requires integer rowids; node:sqlite binds plain numbers as REAL, so use BigInt.
+    const insertVec = db.prepare('INSERT INTO chunks_vec (rowid, user_id, embedding) VALUES (?, ?, ?)');
+
+    chunks.forEach((chunk, i) => {
+      const rowid = BigInt(
+        insertChunk.run(
+          docId,
+          doc.user_id,
+          chunk.idx,
+          chunk.kind,
+          chunk.headingPath,
+          chunk.pageStart,
+          chunk.pageEnd,
+          chunk.text,
+        ).lastInsertRowid,
+      );
+      insertFts.run(rowid, chunk.text, chunk.headingPath, doc.filename, doc.user_id);
+      insertVec.run(rowid, doc.user_id, toBlob(vectors[i]!));
+    });
+
+    db.prepare(
+      `UPDATE documents
+       SET status = 'ready', pages = ?, error = NULL, chunker_version = ?, embed_space = ?, updated_at = ?
+       WHERE id = ?`,
+    ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), docId);
+  });
+  const t3 = Date.now();
+
+  console.log(
+    `[ingest] ${doc.filename} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
+      `(tables=${chunks.filter((c) => c.kind === 'table').length}) extract+chunk=${t1 - t0}ms embed=${t2 - t1}ms index=${t3 - t2}ms`,
+  );
+
+  // Summary is best-effort: it runs after the job is done, outside the worker slot (and has its own timeout).
+  const excerpt = chunks.slice(0, 8).map((c) => c.text).join('\n\n');
+  void summariseDocument(excerpt).then((summary) => {
+    if (summary) db.prepare("UPDATE documents SET summary = ? WHERE id = ? AND status = 'ready'").run(summary, docId);
+  });
 }

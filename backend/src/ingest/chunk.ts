@@ -1,129 +1,174 @@
-import type { ExtractedPage } from './extract.js';
+import type { ExtractedLine } from './extract.js';
 
-export interface TextChunk {
+/** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
+export const CHUNKER_VERSION = 2;
+
+export interface Chunk {
+  idx: number;
+  kind: 'prose' | 'table';
+  headingPath: string;
+  pageStart: number;
+  pageEnd: number;
+  text: string;
+}
+
+const TARGET_CHARS = 1200;
+const MAX_CHARS = 1800;
+/** Sections shorter than this are merged into the next; larger ones keep their own heading path. */
+const MIN_CHARS = 150;
+const OVERLAP_CHARS = 200;
+const MIN_CONTENT_CHARS = 20;
+
+interface Line {
   page: number;
   text: string;
 }
 
-const TARGET_CHUNK_SIZE = 800;
-const OVERLAP_SIZE = 150;
-const MIN_NON_WS_CHARS = 20;
-
-function splitLongLine(line: string, maxLen: number): string[] {
-  if (line.length <= maxLen) return [line];
-
-  const parts: string[] = [];
-  let remaining = line;
-
+function splitLongLine(line: Line, maxLen: number): Line[] {
+  if (line.text.length <= maxLen) return [line];
+  const parts: Line[] = [];
+  let remaining = line.text;
   while (remaining.length > maxLen) {
     const slice = remaining.slice(0, maxLen);
-    // Prefer splitting at a sentence boundary, then at a space
-    const sentenceEnd = Math.max(
-      slice.lastIndexOf('. '),
-      slice.lastIndexOf('? '),
-      slice.lastIndexOf('! '),
-    );
-    let splitAt = sentenceEnd > maxLen * 0.4 ? sentenceEnd + 1 : slice.lastIndexOf(' ');
-    if (splitAt <= 0) {
-      splitAt = maxLen;
-    }
-    const piece = remaining.slice(0, splitAt).trim();
-    if (piece) parts.push(piece);
-    remaining = remaining.slice(splitAt).trim();
+    const sentenceEnd = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('? '), slice.lastIndexOf('! '));
+    let at = sentenceEnd > maxLen * 0.4 ? sentenceEnd + 1 : slice.lastIndexOf(' ');
+    if (at <= 0) at = maxLen;
+    parts.push({ page: line.page, text: remaining.slice(0, at).trim() });
+    remaining = remaining.slice(at).trim();
   }
-
-  if (remaining) parts.push(remaining);
+  if (remaining) parts.push({ page: line.page, text: remaining });
   return parts;
 }
 
-function nonWhitespaceLength(text: string): number {
-  return text.replace(/\s/g, '').length;
-}
+const contentLength = (text: string) => text.replace(/\s/g, '').length;
 
-export function chunkPages(pages: ExtractedPage[]): TextChunk[] {
-  const chunks: TextChunk[] = [];
+export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
+  const chunks: Chunk[] = [];
+  const stack: { level: number; text: string }[] = [];
 
-  for (const { page, text } of pages) {
-    const rawLines = text.split('\n');
-    const lines: string[] = [];
-    for (const rawLine of rawLines) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      if (trimmed.length > TARGET_CHUNK_SIZE) {
-        lines.push(...splitLongLine(trimmed, TARGET_CHUNK_SIZE));
-      } else {
-        lines.push(trimmed);
-      }
-    }
+  let prose: Line[] = [];
+  let prosePath = '';
+  let table: Line[] = [];
 
-    if (lines.length === 0) continue;
+  const currentPath = () => stack.map((h) => h.text).join(' › ');
 
-    // Identify table headers: first line containing " | " after a non-table line
-    const tableHeaderForLine: (string | null)[] = new Array(lines.length).fill(null);
-    let activeTableHeader: string | null = null;
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (line.includes(' | ')) {
-        if (activeTableHeader === null) {
-          activeTableHeader = line;
-        }
-        tableHeaderForLine[i] = activeTableHeader;
-      } else {
-        activeTableHeader = null;
-      }
-    }
+  const emit = (kind: Chunk['kind'], headingPath: string, body: Line[]) => {
+    const text = body.map((l) => l.text).join('\n').trim();
+    if (contentLength(text) < MIN_CONTENT_CHARS) return;
+    chunks.push({
+      idx: chunks.length,
+      kind,
+      headingPath,
+      pageStart: Math.min(...body.map((l) => l.page)),
+      pageEnd: Math.max(...body.map((l) => l.page)),
+      text,
+    });
+  };
 
+  const flushProse = () => {
+    if (prose.length === 0) return;
+    const lines = prose.flatMap((l) => splitLongLine(l, MAX_CHARS));
     let start = 0;
     while (start < lines.length) {
-      const currentLines: string[] = [];
-      let currentLen = 0;
-
-      // If this chunk starts mid-table, prepend that table's header line
-      const neededHeader = tableHeaderForLine[start];
-      if (neededHeader && lines[start] !== neededHeader) {
-        currentLines.push(neededHeader);
-        currentLen = neededHeader.length;
-      }
-
       let end = start;
-      let addedFromLines = 0;
-
-      while (end < lines.length) {
-        const nextLine = lines[end]!;
-        const addedLen = currentLines.length === 0 ? nextLine.length : nextLine.length + 1;
-        if (addedFromLines > 0 && currentLen + addedLen > TARGET_CHUNK_SIZE) {
-          break;
-        }
-        currentLines.push(nextLine);
-        currentLen += addedLen;
+      let len = 0;
+      while (end < lines.length && (end === start || len + lines[end]!.text.length + 1 <= TARGET_CHARS)) {
+        len += lines[end]!.text.length + 1;
         end++;
-        addedFromLines++;
       }
-
-      const chunkText = currentLines.join('\n').trim();
-      if (nonWhitespaceLength(chunkText) >= MIN_NON_WS_CHARS) {
-        chunks.push({ page, text: chunkText });
-      }
-
+      emit('prose', prosePath, lines.slice(start, end));
       if (end >= lines.length) break;
-
-      // Walk backwards from `end` to build ~OVERLAP_SIZE overlap from whole lines
-      let overlapLen = 0;
-      let nextStart = end;
-      while (nextStart > start + 1) {
-        const candidate = lines[nextStart - 1]!;
-        const candidateLen = overlapLen === 0 ? candidate.length : candidate.length + 1;
-        if (overlapLen > 0 && overlapLen + candidateLen > OVERLAP_SIZE) {
-          break;
-        }
-        overlapLen += candidateLen;
-        nextStart--;
-        if (overlapLen >= OVERLAP_SIZE) break;
+      // Overlap a few whole lines so a sentence split across chunks stays retrievable.
+      let back = end;
+      let overlap = 0;
+      while (back > start + 1 && overlap + lines[back - 1]!.text.length <= OVERLAP_CHARS) {
+        overlap += lines[back - 1]!.text.length + 1;
+        back--;
       }
-
-      start = nextStart > start ? nextStart : end;
+      start = back;
     }
+    prose = [];
+  };
+
+  const flushTable = () => {
+    if (table.length === 0) return;
+    // A caption line may precede the first row; fold it into the header.
+    const firstRow = table.findIndex((l) => l.text.includes(' | '));
+    if (firstRow > 0) {
+      const caption = table.slice(0, firstRow).map((l) => l.text).join(' ');
+      table = table.slice(firstRow);
+      table[0] = { page: table[0]!.page, text: `${caption}\n${table[0]!.text}` };
+    }
+    // The first row of a table block is its header; repeat it in every chunk so rows keep their meaning.
+    const [header, ...rows] = table;
+    const path = currentPath();
+    if (rows.length === 0) {
+      emit('table', path, [header!]);
+    } else {
+      let group: Line[] = [];
+      let len = header!.text.length;
+      for (const row of rows) {
+        if (group.length > 0 && len + row.text.length + 1 > TARGET_CHARS) {
+          emit('table', path, [header!, ...group]);
+          group = [];
+          len = header!.text.length;
+        }
+        group.push(row);
+        len += row.text.length + 1;
+      }
+      emit('table', path, [header!, ...group]);
+    }
+    table = [];
+  };
+
+  for (const line of lines) {
+    if (line.kind === 'table') {
+      if (prose.length > 0 && table.length === 0) {
+        // A short prose line right before a table is usually its caption: keep it with the table.
+        const last = prose[prose.length - 1]!;
+        if (last.text.length <= 120 && /:$|table/i.test(last.text)) {
+          prose.pop();
+          flushProse();
+          table.push({ page: last.page, text: last.text });
+        } else {
+          flushProse();
+        }
+      }
+      table.push({ page: line.page, text: line.text });
+      continue;
+    }
+
+    if (table.length > 0) flushTable();
+
+    if (line.kind === 'heading') {
+      const level = line.level ?? 1;
+      const proseLen = prose.reduce((n, l) => n + l.text.length, 0);
+      const merging = prose.length > 0 && proseLen < MIN_CHARS;
+      if (merging) {
+        // Tiny section: merge it with the next one instead of emitting a fragment.
+        prose.push({ page: line.page, text: line.text });
+      } else {
+        flushProse();
+      }
+      while (stack.length > 0 && stack[stack.length - 1]!.level >= level) stack.pop();
+      // A merged chunk spans sibling sections, so it belongs to their shared parent.
+      if (merging) prosePath = currentPath();
+      stack.push({ level, text: line.text });
+      if (prose.length === 0) prosePath = currentPath();
+      continue;
+    }
+
+    if (prose.length === 0) prosePath = currentPath();
+    prose.push({ page: line.page, text: line.text });
   }
 
+  if (table.length > 0) flushTable();
+  flushProse();
   return chunks;
+}
+
+/** Text that is embedded and keyword-indexed: the chunk plus where it sits in the document. */
+export function contextualText(filename: string, chunk: Pick<Chunk, 'headingPath' | 'text'>): string {
+  const head = chunk.headingPath ? `Document: ${filename}\nSection: ${chunk.headingPath}` : `Document: ${filename}`;
+  return `${head}\n\n${chunk.text}`;
 }

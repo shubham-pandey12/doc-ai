@@ -16,10 +16,14 @@ const envSchema = z.object({
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_EMBEDDING_MODEL: z.string().optional().default('gemini-embedding-001'),
   GEMINI_EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
+  GEMINI_CHAT_MODEL: z.string().optional().default('gemini-3.8-flash'),
+  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-3.7-flash,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
   MIN_SCORE: z.coerce.number().min(0).max(1).default(0.3),
   NODE_ENV: z.string().optional().default('development'),
+  DATA_DIR: z.string().optional().default(''),
+  RERANK: z.enum(['auto', 'always', 'off']).optional().default('auto'),
   DEV_ADMIN_EMAIL: z.string().trim().optional().default(''),
   DEV_ADMIN_PASSWORD: z.string().optional().default(''),
 });
@@ -36,16 +40,15 @@ if (!parsed.success) {
 
 export const config = parsed.data;
 
+// Gemini is required (embeddings). Answers use Claude if ANTHROPIC_API_KEY is set, else Gemini.
 export const aiStatus = {
   embeddings: Boolean(config.GEMINI_API_KEY),
-  answers: Boolean(config.ANTHROPIC_API_KEY),
+  answers: Boolean(config.ANTHROPIC_API_KEY || config.GEMINI_API_KEY),
+  answerProvider: config.ANTHROPIC_API_KEY ? 'anthropic' : config.GEMINI_API_KEY ? 'gemini' : null,
 };
 
 export function missingAiKeys(): string[] {
-  const missing: string[] = [];
-  if (!aiStatus.embeddings) missing.push('GEMINI_API_KEY');
-  if (!aiStatus.answers) missing.push('ANTHROPIC_API_KEY');
-  return missing;
+  return aiStatus.embeddings ? [] : ['GEMINI_API_KEY'];
 }
 
 // The dev admin account exists only outside production and only when both values are set.

@@ -2,14 +2,15 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { aiStatus, config, missingAiKeys } from './config.js';
-import { db, markInterruptedProcessing } from './db.js';
+import { db } from './db.js';
 import { seedDevAdmin } from './devAdmin.js';
+import { startWorker } from './ingest/worker.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
 
-markInterruptedProcessing();
 seedDevAdmin();
+startWorker();
 
 const app = express();
 
@@ -46,6 +47,10 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 app.listen(config.PORT, () => {
   console.log(`Backend listening on http://localhost:${config.PORT}`);
+  if (aiStatus.answerProvider) {
+    const model = aiStatus.answerProvider === 'anthropic' ? config.ANTHROPIC_MODEL : config.GEMINI_CHAT_MODEL;
+    console.log(`[config] Answers and summaries use ${aiStatus.answerProvider} (${model})`);
+  }
   const missing = missingAiKeys();
   if (missing.length > 0) {
     console.warn(
