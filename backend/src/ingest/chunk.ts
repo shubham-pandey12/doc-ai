@@ -58,21 +58,46 @@ export function chunkPages(pages: ExtractedPage[]): TextChunk[] {
 
     if (lines.length === 0) continue;
 
+    // Identify table headers: first line containing " | " after a non-table line
+    const tableHeaderForLine: (string | null)[] = new Array(lines.length).fill(null);
+    let activeTableHeader: string | null = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.includes(' | ')) {
+        if (activeTableHeader === null) {
+          activeTableHeader = line;
+        }
+        tableHeaderForLine[i] = activeTableHeader;
+      } else {
+        activeTableHeader = null;
+      }
+    }
+
     let start = 0;
     while (start < lines.length) {
       const currentLines: string[] = [];
       let currentLen = 0;
+
+      // If this chunk starts mid-table, prepend that table's header line
+      const neededHeader = tableHeaderForLine[start];
+      if (neededHeader && lines[start] !== neededHeader) {
+        currentLines.push(neededHeader);
+        currentLen = neededHeader.length;
+      }
+
       let end = start;
+      let addedFromLines = 0;
 
       while (end < lines.length) {
         const nextLine = lines[end]!;
         const addedLen = currentLines.length === 0 ? nextLine.length : nextLine.length + 1;
-        if (currentLines.length > 0 && currentLen + addedLen > TARGET_CHUNK_SIZE) {
+        if (addedFromLines > 0 && currentLen + addedLen > TARGET_CHUNK_SIZE) {
           break;
         }
         currentLines.push(nextLine);
         currentLen += addedLen;
         end++;
+        addedFromLines++;
       }
 
       const chunkText = currentLines.join('\n').trim();
