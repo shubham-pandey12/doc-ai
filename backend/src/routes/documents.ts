@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { requireAuth } from '../auth.js';
+import { scrubDocumentCitations } from '../chat/citations.js';
 import { UPLOADS_DIR, db } from '../db.js';
 import { processDocument } from '../ingest/process.js';
 
@@ -142,6 +143,7 @@ router.post(
         if (existing) {
           oldStoredPath = existing.stored_path;
           db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
+          scrubDocumentCitations(userId, existing.id);
         }
 
         db.prepare(
@@ -201,7 +203,15 @@ router.delete('/:id', async (req: Request, res: Response, next: NextFunction) =>
       return;
     }
 
-    db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
+    db.exec('BEGIN');
+    try {
+      db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
+      scrubDocumentCitations(userId, existing.id);
+      db.exec('COMMIT');
+    } catch (dbErr) {
+      db.exec('ROLLBACK');
+      throw dbErr;
+    }
     await fs.promises.unlink(existing.stored_path).catch(() => {});
 
     res.json({ ok: true });

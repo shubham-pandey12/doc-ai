@@ -16,6 +16,7 @@ const envSchema = z.object({
   OPENAI_API_KEY: z.string().optional().default(''),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
+  MIN_SCORE: z.coerce.number().min(0).max(1).default(0.3),
 });
 
 const parsed = envSchema.safeParse(process.env);

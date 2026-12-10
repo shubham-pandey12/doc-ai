@@ -4,6 +4,7 @@ import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import { db, markInterruptedProcessing } from './db.js';
 import authRouter from './routes/auth.js';
+import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
 
 markInterruptedProcessing();
@@ -21,6 +22,7 @@ app.use(cookieParser());
 
 app.use('/api/auth', authRouter);
 app.use('/api/documents', documentsRouter);
+app.use('/api/chat', chatRouter);
 
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
