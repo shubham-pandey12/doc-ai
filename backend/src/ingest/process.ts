@@ -4,7 +4,6 @@ import { EMBED_SPACE, db, withTransaction } from '../db.js';
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { embedTexts } from './embed.js';
 import { UserFacingError, extractDocument } from './extract.js';
-import { summariseDocument } from './summarise.js';
 
 interface DocumentRow {
   id: string;
@@ -17,6 +16,33 @@ const stillProcessing = (docId: string) =>
   Boolean(db.prepare("SELECT 1 FROM documents WHERE id = ? AND status = 'processing'").get(docId));
 
 const toBlob = (vec: Float32Array) => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+
+/**
+ * Vectors from this document's current index, by embedded text. Re-indexing (a chunker upgrade, a
+ * resumed job) only embeds chunks whose text changed. Scoped to the one document, so nothing
+ * outlives it when it is deleted.
+ */
+function previousVectors(docId: string, filename: string): Map<string, Float32Array> {
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.heading_path, c.text FROM chunks c JOIN documents d ON d.id = c.document_id
+       WHERE c.document_id = ? AND d.embed_space = ?`,
+    )
+    .all(docId, EMBED_SPACE) as { id: number; heading_path: string; text: string }[];
+  const out = new Map<string, Float32Array>();
+  if (rows.length === 0) return out;
+  const vecs = db
+    .prepare(`SELECT rowid, embedding FROM chunks_vec WHERE rowid IN (${rows.map(() => '?').join(',')})`)
+    .all(...rows.map((r) => BigInt(r.id))) as { rowid: number; embedding: Uint8Array }[];
+  const byId = new Map(vecs.map((v) => [Number(v.rowid), v.embedding]));
+  for (const r of rows) {
+    const blob = byId.get(r.id);
+    if (!blob) continue;
+    const copy = new Uint8Array(blob); // detach from SQLite's buffer
+    out.set(contextualText(filename, { headingPath: r.heading_path, text: r.text }), new Float32Array(copy.buffer));
+  }
+  return out;
+}
 
 /**
  * Extract → chunk → embed → index one claimed document. Throws on failure; the worker decides
@@ -37,10 +63,16 @@ export async function processDocument(docId: string): Promise<void> {
   }
   const t1 = Date.now();
 
-  const vectors = await embedTexts(chunks.map((c) => contextualText(doc.filename, c)));
+  const texts = chunks.map((c) => contextualText(doc.filename, c));
+  const known = previousVectors(docId, doc.filename);
+  const missing = [...new Set(texts.filter((t) => !known.has(t)))];
+  const fresh = missing.length > 0 ? await embedTexts(missing) : [];
+  missing.forEach((t, i) => known.set(t, fresh[i]!));
+  const vectors = texts.map((t) => known.get(t)!);
   const t2 = Date.now();
 
   // The user may have deleted or replaced the document while we were embedding.
+  // (Enrichment runs later in the background: the document is searchable as soon as it is indexed.)
   if (!stillProcessing(docId)) return;
 
   withTransaction(() => {
@@ -74,23 +106,15 @@ export async function processDocument(docId: string): Promise<void> {
 
     db.prepare(
       `UPDATE documents
-       SET status = 'ready', pages = ?, error = NULL, chunker_version = ?, embed_space = ?, updated_at = ?
+       SET status = 'ready', pages = ?, error = NULL, chunker_version = ?, embed_space = ?, updated_at = ?,
+           enrichment = ?, enrich_attempts = 0, next_enrich_at = 0, doc_type = NULL, summary = NULL
        WHERE id = ?`,
-    ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), docId);
+    ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), config.ENRICHMENT === 'on' ? 'pending' : 'none', docId);
   });
   const t3 = Date.now();
 
   console.log(
     `[ingest] ${doc.filename} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
-      `(tables=${chunks.filter((c) => c.kind === 'table').length}) extract+chunk=${t1 - t0}ms embed=${t2 - t1}ms index=${t3 - t2}ms`,
+      `(tables=${chunks.filter((c) => c.kind === 'table').length}) extract+chunk=${t1 - t0}ms embed=${t2 - t1}ms (${missing.length} new, ${texts.length - missing.length} reused) index=${t3 - t2}ms`,
   );
-
-  // Summary is best-effort: it runs after the job is done, outside the worker slot (and has its own timeout).
-  // Off by default (SUMMARIES=off): it would cost one LLM call per upload.
-  if (config.SUMMARIES === 'on') {
-    const excerpt = chunks.slice(0, 8).map((c) => c.text).join('\n\n');
-    void summariseDocument(excerpt).then((summary) => {
-      if (summary) db.prepare("UPDATE documents SET summary = ? WHERE id = ? AND status = 'ready'").run(summary, docId);
-    });
-  }
 }

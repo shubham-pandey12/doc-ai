@@ -1,0 +1,111 @@
+/**
+ * Question intent, decided before any search or LLM call. It is deliberately rule-based: it runs in
+ * microseconds, never costs an API call, and is predictable (each rule is tested). It only decides
+ * HOW a question is handled, never WHAT the answer is, so a wrong guess degrades gracefully:
+ * anything not clearly recognised is a normal lookup.
+ *
+ *   chat      greetings / thanks          → short reply, no search, no LLM
+ *   meta      about the user's library    → answered from the database, no LLM
+ *   wholedoc  summary / overview          → the document's opening sections, not a search
+ *   compare   two or more things          → one search per part, more passages
+ *   lookup    everything else             → hybrid search + rerank
+ */
+
+export type IntentKind = 'chat' | 'meta' | 'wholedoc' | 'compare' | 'lookup';
+
+export interface Intent {
+  kind: IntentKind;
+  /** Extra search queries (one per compared item). */
+  parts?: string[];
+  /** Documents named in the question ("summarise the contract.pdf"), by filename. */
+  namedDocuments?: string[];
+}
+
+const CHAT =
+  /^(?:hi|hii+|hello|hey|yo|hiya|good (?:morning|afternoon|evening)|thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheers|ok(?:ay)?|cool|great|nice|perfect|got it|bye|goodbye|see you)(?:\s+(?:there|again|bot|claude))?[\s!.?,:)]*$/i;
+
+const LIBRARY_WORD = /\b(?:documents?|docs?|files?|uploads?|pdfs?|library)\b/i;
+/** Words that can appear in a library question without asking about content. */
+const META_FILLER = new Set(
+  (
+    'what which list show me my all the do does did i have are is there uploaded upload documents document docs doc ' +
+    'files file uploads pdfs pdf library how many of in can you see available currently current now so far a any ' +
+    'tell give names name count number please have been ive i\'ve we our'
+  ).split(' '),
+);
+
+/** Asks for the gist of a document wherever the words appear ("summarise the contract", "key points of X"). */
+const WHOLE_DOC =
+  /\b(?:summari[sz]e|summary|summari[sz]ation|overview|tl;?dr|gist|outline|key (?:points|takeaways)|main (?:points|ideas|topics))\b/i;
+/**
+ * "What is X about?" / "What does X cover?" only when nothing follows: "What does the policy say
+ * about personal devices?" is a specific question, not a request for a summary.
+ */
+const WHOLE_DOC_ABOUT = [
+  /^(?:so\s+)?what(?:'s| is| are) (?:this|that|the|my|these)\b[\w .'-]{0,50}? about\s*[?.!]*$/i,
+  /^(?:so\s+)?what (?:does|do) (?:this|that|the|my|these)\b[\w .'-]{0,50}? (?:say|cover|contain|include)\s*[?.!]*$/i,
+];
+/** "Tell me about the contract" asks for a summary only when the thing named is a document. */
+const TELL_ME_ABOUT = /^(?:can you |please )?tell me (?:about|what'?s in) (?:this|that|the|my|these) ([\w .'-]{1,40}?)\s*[?.!]*$/i;
+const DOC_NOUN =
+  /\b(?:document|doc|file|pdf|report|contract|agreement|policy|resume|cv|runbook|notes|paper|article|book|manual|guide|handbook|presentation|deck|spec|proposal|invoice|statement|letter|memo|minutes|transcript|plan)s?\b/i;
+
+const COMPARE = /\b(?:compare|comparison|comparing|difference(?:s)? between|differ(?:s|ence)?|versus|vs\.?|contrast)\b/i;
+
+function words(text: string): string[] {
+  return text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
+}
+
+/** Filenames whose distinctive name words appear in the question ("the contract" → sample-contract.txt). */
+function namedDocuments(question: string, filenames: string[]): string[] {
+  const q = new Set(words(question));
+  return filenames.filter((f) => {
+    const stem = f.replace(/\.[a-z0-9]+$/i, '');
+    if (question.toLowerCase().includes(stem.toLowerCase())) return true;
+    const parts = words(stem.replace(/[_-]+/g, ' ')).filter((w) => w.length > 3 && !['sample', 'final', 'copy', 'draft', 'document'].includes(w));
+    return parts.length > 0 && parts.some((w) => q.has(w));
+  });
+}
+
+function compareParts(question: string): string[] {
+  const body = question
+    .replace(COMPARE, ' ')
+    .replace(/\b(?:the|between|of|for|and the)\b/gi, ' ')
+    .replace(/[?.!]/g, ' ')
+    .replace(/^\s*(?:what(?:'s| is| are)?|how (?:much|many|do|does)|which|is|are)\b/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const parts = body
+    .split(/\s*(?:,|\band\b|\bvs\.?|\bversus\b|\bor\b|\bwith\b|\bto\b)\s*/i)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 1);
+  if (parts.length < 2) return [];
+  // "Compare the AWS and GitHub budgets": words after the last item apply to every item.
+  const tail = parts[parts.length - 1]!.split(/\s+/).slice(1).join(' ');
+  return parts.map((p, i) => (i < parts.length - 1 && tail ? `${p} ${tail}` : p)).slice(0, 4);
+}
+
+export function classifyIntent(question: string, filenames: string[] = []): Intent {
+  const q = question.trim();
+  if (CHAT.test(q)) return { kind: 'chat' };
+
+  const w = words(q);
+  if (LIBRARY_WORD.test(q) && w.every((x) => META_FILLER.has(x))) return { kind: 'meta' };
+
+  const named = namedDocuments(q, filenames);
+  const tell = TELL_ME_ABOUT.exec(q);
+  if (
+    WHOLE_DOC.test(q) ||
+    WHOLE_DOC_ABOUT.some((r) => r.test(q)) ||
+    (tell && (DOC_NOUN.test(tell[1]!) || named.length > 0))
+  ) return { kind: 'wholedoc', namedDocuments: named };
+
+  if (COMPARE.test(q)) {
+    const parts = compareParts(q);
+    if (parts.length >= 2) return { kind: 'compare', parts, namedDocuments: named };
+  }
+  return { kind: 'lookup', namedDocuments: named };
+}
+
+export const CHAT_REPLY =
+  'Hi! Ask me anything about your documents — for example a figure, a date, a name or a summary — and I will answer with sources.';

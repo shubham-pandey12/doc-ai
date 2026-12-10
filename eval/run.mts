@@ -9,6 +9,9 @@
  *   - privacy: a second user can neither see, query nor delete the first user's documents
  *
  * Uses two throwaway accounts. EVAL_DELAY_MS paces chat calls (Gemini free tier is ~5/min/model).
+ * EVAL_TYPES=paraphrase,refuse limits the run to some question types: the full set needs ~60 LLM
+ * calls, more than a free-tier key allows per day. For retrieval-only metrics without LLM calls,
+ * use npm run eval:retrieval.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -19,6 +22,8 @@ const API = process.env.EVAL_API_URL ?? 'http://localhost:4000';
 const DELAY_MS = Number(process.env.EVAL_DELAY_MS ?? 13000);
 
 interface Case {
+  type?: string;
+  history?: string[];
   q: string;
   expect?: string[];
   file?: string;
@@ -56,7 +61,7 @@ class Client {
 
   async upload(filename: string, content: Buffer) {
     const form = new FormData();
-    form.append('file', new Blob([content]), filename);
+    form.append('file', new Blob([new Uint8Array(content)]), filename);
     const r = await this.req('POST', '/api/documents', form);
     if (r.status >= 300) throw new Error(`upload ${filename} failed: ${r.status} ${JSON.stringify(r.json)}`);
     return r.json.document.id as string;
@@ -79,7 +84,8 @@ class Client {
       await sleep(DELAY_MS);
       const r = await this.req('POST', '/api/chat', { question });
       if (r.status === 200) return r.json.message;
-      if (r.status !== 502) throw new Error(`chat ${r.status}: ${JSON.stringify(r.json)}`);
+      if (r.status === 429) throw new Error(`AI quota used up — stopping (${r.json?.error})`);
+      if (r.status !== 502 && r.status !== 503 && r.status !== 504) throw new Error(`chat ${r.status}: ${JSON.stringify(r.json)}`);
       console.log('   (AI service busy, retrying)');
       await sleep(30_000);
     }
@@ -111,15 +117,23 @@ async function main() {
   }
   await alice.waitReady();
 
-  console.log('\n-- Answers and refusals');
-  for (const c of spec.cases) {
+  const types = process.env.EVAL_TYPES?.split(',').map((t) => t.trim()).filter(Boolean);
+  const cases = spec.cases.filter((c) => !types || types.includes(c.type ?? ''));
+
+  console.log(`\n-- Answers and refusals (${cases.length} questions)`);
+  for (const c of cases) {
+    // Follow-ups need their conversation first (each turn is a real question).
+    for (const h of c.history ?? []) await alice.ask(h);
     const m = await alice.ask(c.q);
+    const label = `${c.type ?? 'answer'}: ${c.q}`;
     if (c.refuse) {
-      record(`refuse: ${c.q}`, m.notFound, `answered: ${m.content.slice(0, 160)}`);
+      record(label, m.notFound, `answered: ${m.content.slice(0, 160)}`);
+    } else if (c.type === 'chat') {
+      record(label, !m.notFound && m.sources.length === 0, m.content.slice(0, 160));
     } else {
       const hasFact = (c.expect ?? []).every((e) => m.content.toLowerCase().includes(e.toLowerCase()));
       const cited = !c.file || m.sources.some((s) => s.filename === c.file);
-      record(`answer: ${c.q}`, !m.notFound && hasFact && cited, `notFound=${m.notFound} cited=${m.sources.map((s) => s.filename)} answer=${m.content.slice(0, 160)}`);
+      record(label, !m.notFound && hasFact && cited, `notFound=${m.notFound} cited=${m.sources.map((s) => s.filename)} answer=${m.content.slice(0, 160)}`);
     }
   }
 
@@ -145,6 +159,17 @@ async function main() {
   await alice.req('DELETE', `/api/documents/${ids['sample-table.pdf']}`);
   const gone = await alice.ask('What is the Q1 budget for Datadog?');
   record('deleted document is not retrievable', !gone.content.includes('14,300') && !gone.sources.some((s) => s.filename === 'sample-table.pdf'), gone.content);
+
+  const byType = new Map<string, { pass: number; total: number }>();
+  for (const r of results) {
+    const t = r.name.includes(':') ? r.name.split(':')[0]! : 'other';
+    const row = byType.get(t) ?? { pass: 0, total: 0 };
+    row.total++;
+    if (r.pass) row.pass++;
+    byType.set(t, row);
+  }
+  console.log('\nby type:');
+  for (const [t, r] of byType) console.log(`  ${t.padEnd(12)} ${r.pass}/${r.total}`);
 
   const passed = results.filter((r) => r.pass).length;
   console.log(`\n${passed}/${results.length} checks passed`);

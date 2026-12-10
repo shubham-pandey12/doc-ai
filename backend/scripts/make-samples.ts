@@ -229,11 +229,65 @@ async function createSampleNotes(): Promise<void> {
   await fs.promises.writeFile(path.join(SAMPLES_DIR, 'sample-notes.txt'), content, 'utf8');
 }
 
+/**
+ * A fictional resume with a typical layout: a short Education section followed by other headings,
+ * and two-column lines ("Company | City", "Role | Dates") above bullet points. Used to test that
+ * chunking keeps short sections' headings and keeps job headers with their bullets.
+ */
+async function createSampleResume(): Promise<void> {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const page = pdf.addPage([612, 792]);
+  let y = 750;
+  const text = (t: string, x: number, size = 10, f = font) => page.drawText(t, { x, y, size, font: f, color: rgb(0.1, 0.1, 0.1) });
+  const row = (left: string, right: string, f = font) => {
+    text(left, 50, 10, f);
+    text(right, 420, 10, font);
+    y -= 15;
+  };
+  const heading = (t: string) => {
+    y -= 8;
+    text(t, 50, 13, bold);
+    y -= 18;
+  };
+  const bullet = (t: string) => {
+    for (const [i, line] of wrapText(t, 95).entries()) {
+      text((i === 0 ? '- ' : '  ') + line, 60);
+      y -= 14;
+    }
+  };
+
+  text('Jordan Rivera', 50, 18, bold);
+  y -= 22;
+  row('Email: jordan.rivera@example.test', 'Portfolio: jordanrivera.example');
+  heading('Education');
+  row('Northfield Institute of Technology', 'Austin, TX', bold);
+  row('Bachelor of Science - Computer Engineering; GPA: 3.7', 'Aug 2016 - May 2020');
+  heading('Skills Summary');
+  bullet('Languages: Go, Python, TypeScript, SQL');
+  bullet('Infrastructure: Kubernetes, Terraform, AWS, PostgreSQL, Redis');
+  heading('Work Experience');
+  row('Harborline Logistics', 'Denver, CO', bold);
+  row('Senior Backend Engineer', 'Jun 2022 - Present');
+  bullet('Led the migration of the shipment tracking service from a monolith to 6 Go microservices, cutting p95 latency from 900 ms to 180 ms.');
+  bullet('Mentored 4 junior engineers and ran the weekly architecture review.');
+  row('Quillstone Analytics', 'Remote', bold);
+  row('Software Engineer', 'Jul 2020 - May 2022');
+  bullet('Built the billing pipeline in Python that processed 2 million invoices per month.');
+  heading('Certifications');
+  bullet('AWS Certified Solutions Architect - Associate (2023)');
+
+  const bytes = await pdf.save();
+  await fs.promises.writeFile(path.join(SAMPLES_DIR, 'sample-resume.pdf'), bytes);
+}
+
 async function main(): Promise<void> {
   await fs.promises.mkdir(SAMPLES_DIR, { recursive: true });
   await createSamplePolicy();
   await createSampleTable();
   await createSampleNotes();
+  await createSampleResume();
   console.log(`Generated sample documents in ${SAMPLES_DIR}`);
 }
 

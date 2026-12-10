@@ -3,6 +3,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod';
 import { requireAuth } from '../auth.js';
 import { NOT_FOUND_MESSAGE, generateGroundedAnswer, type HistoryTurn } from '../chat/answer.js';
+import { CHAT_REPLY, classifyIntent } from '../chat/intent.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
 import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
@@ -116,8 +117,42 @@ function ownedDocumentIds(userId: string, ids: string[] | undefined): string[] |
   return owned.map((r) => r.id);
 }
 
+interface LibraryRow {
+  filename: string;
+  status: 'queued' | 'processing' | 'ready' | 'failed';
+  pages: number | null;
+  doc_type: string | null;
+  summary: string | null;
+}
+
+/** "What documents do I have?" is answered from the database: exact, instant, no LLM. */
+function describeLibrary(userId: string): string {
+  const docs = db
+    .prepare('SELECT filename, status, pages, doc_type, summary FROM documents WHERE user_id = ? ORDER BY filename COLLATE NOCASE')
+    .all(userId) as unknown as LibraryRow[];
+  if (docs.length === 0) return 'You have no documents yet. Upload a PDF or text file to start asking questions.';
+  const ready = docs.filter((d) => d.status === 'ready');
+  const lines = docs.map((d) => {
+    const facts = [d.doc_type, d.pages ? `${d.pages} page${d.pages === 1 ? '' : 's'}` : null]
+      .filter(Boolean)
+      .join(', ');
+    const state =
+      d.status === 'ready' ? '' : d.status === 'failed' ? ' — could not be processed' : ' — still processing';
+    const summary = d.status === 'ready' && d.summary ? `\n  ${d.summary}` : '';
+    return `- **${d.filename}**${facts ? ` (${facts})` : ''}${state}${summary}`;
+  });
+  return `You have ${docs.length} document${docs.length === 1 ? '' : 's'} (${ready.length} ready to search):\n\n${lines.join('\n')}`;
+}
+
+function readyFilenames(userId: string): string[] {
+  return (
+    db.prepare("SELECT filename FROM documents WHERE user_id = ? AND status = 'ready'").all(userId) as { filename: string }[]
+  ).map((r) => r.filename);
+}
+
 /**
- * Answers one question: retrieval (no LLM) → at most one LLM call → grounding guard → persisted.
+ * Answers one question: intent → retrieval (no LLM) → at most one LLM call → grounding guard → persisted.
+ * Greetings and library questions need no search and no LLM.
  * Nothing is saved if the call fails or is cancelled, so a retry starts from a clean history.
  */
 async function answerTurn(
@@ -130,18 +165,32 @@ async function answerTurn(
   const history = recentHistory(userId);
   const scope = ownedDocumentIds(userId, documentIds);
 
-  const retrieval = await retrievePassages(userId, question, { documentIds: scope, history });
+  const intent = classifyIntent(question, readyFilenames(userId));
 
   let content = NOT_FOUND_MESSAGE;
   let sources: CitationSource[] = [];
   let notFound = true;
-  if (!retrieval.notFound) {
-    const answer = await generateGroundedAnswer(question, retrieval.passages, history, options);
-    ({ content, sources, notFound } = answer);
+  let llmCalls = 0;
+  let retrieval: Awaited<ReturnType<typeof retrievePassages>> | null = null;
+
+  if (intent.kind === 'chat' || intent.kind === 'meta') {
+    content = intent.kind === 'chat' ? CHAT_REPLY : describeLibrary(userId);
+    notFound = false;
+    options.onDelta?.(content);
+  } else {
+    retrieval = await retrievePassages(userId, question, { documentIds: scope, history, intent });
+    if (!retrieval.notFound) {
+      llmCalls = 1;
+      const answer = await generateGroundedAnswer(question, retrieval.passages, history, {
+        ...options,
+        mode: intent.kind === 'wholedoc' ? 'summary' : 'answer',
+      });
+      ({ content, sources, notFound } = answer);
+    }
   }
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
 
-  const nearest = retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
+  const nearest = !retrieval ? [] : retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
   const closestMatches = notFound && nearest.length > 0 ? nearest.map(toSource) : undefined;
 
   const now = Date.now();
@@ -165,7 +214,8 @@ async function answerTurn(
   });
 
   console.log(
-    `[chat] answered in ${Date.now() - started}ms (llm=${retrieval.notFound ? 0 : 1}, notFound=${notFound}, sources=${sources.length})`,
+    `[chat] answered in ${Date.now() - started}ms (llm=${llmCalls}, notFound=${notFound}, sources=${sources.length}, ` +
+      `intent=${intent.kind}, confidence=${retrieval?.confidence ?? '-'})`,
   );
   return message;
 }

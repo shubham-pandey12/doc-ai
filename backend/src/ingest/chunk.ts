@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 2;
+export const CHUNKER_VERSION = 3;
 
 export interface Chunk {
   idx: number;
@@ -18,6 +18,12 @@ const MAX_CHARS = 1800;
 const MIN_CHARS = 150;
 const OVERLAP_CHARS = 200;
 const MIN_CONTENT_CHARS = 20;
+/**
+ * A "table" this small is a layout row, not a table: two-column lines such as
+ * "Company | City" / "Role | Dates" in CVs, letterheads, invoices and forms. It stays with the prose
+ * around it, so a header line is never cut off from the text it introduces.
+ */
+const MIN_TABLE_LINES = 3;
 
 interface Line {
   page: number;
@@ -92,6 +98,19 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
 
   const flushTable = () => {
     if (table.length === 0) return;
+    if (table.length < MIN_TABLE_LINES) {
+      if (prose.length === 0) prosePath = currentPath();
+      prose.push(...table);
+      table = [];
+      return;
+    }
+    // A real table: a short prose line right before it is usually its caption.
+    const last = prose[prose.length - 1];
+    if (last && last.text.length <= 120 && /:$|table/i.test(last.text)) {
+      prose.pop();
+      table.unshift(last);
+    }
+    flushProse();
     // A caption line may precede the first row; fold it into the header.
     const firstRow = table.findIndex((l) => l.text.includes(' | '));
     if (firstRow > 0) {
@@ -123,17 +142,7 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
 
   for (const line of lines) {
     if (line.kind === 'table') {
-      if (prose.length > 0 && table.length === 0) {
-        // A short prose line right before a table is usually its caption: keep it with the table.
-        const last = prose[prose.length - 1]!;
-        if (last.text.length <= 120 && /:$|table/i.test(last.text)) {
-          prose.pop();
-          flushProse();
-          table.push({ page: last.page, text: last.text });
-        } else {
-          flushProse();
-        }
-      }
+      // Whether this is a real table or a layout row is decided when the block ends.
       table.push({ page: line.page, text: line.text });
       continue;
     }
@@ -145,7 +154,13 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
       const proseLen = prose.reduce((n, l) => n + l.text.length, 0);
       const merging = prose.length > 0 && proseLen < MIN_CHARS;
       if (merging) {
-        // Tiny section: merge it with the next one instead of emitting a fragment.
+        // Tiny section: merge it with the next one instead of emitting a fragment. The chunk then
+        // belongs to the shared parent, so each merged section keeps its own heading in the text
+        // ("Education", "Fees", "Term") — otherwise that word would be lost from the index.
+        const own = stack[stack.length - 1];
+        if (own && prosePath === currentPath() && prose[0]!.text !== own.text) {
+          prose.unshift({ page: prose[0]!.page, text: own.text });
+        }
         prose.push({ page: line.page, text: line.text });
       } else {
         flushProse();

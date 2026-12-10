@@ -1,0 +1,26 @@
+# Payments API — On-Call Runbook
+
+Owner: Platform Reliability team. Escalation contact: Priya Nair (Engineering Manager). Last reviewed: April 3, 2026.
+
+## Service Overview
+The Payments API handles checkout, refunds and payout scheduling. It runs as 8 pods on the prod-west Kubernetes cluster behind the internal gateway. Its database is a PostgreSQL 16 primary with two read replicas.
+
+## Alerts and Thresholds
+- PaymentsHighErrorRate fires when the 5xx error rate is above 2% for 5 minutes.
+- PaymentsLatencyP99 fires when p99 latency is above 1,500 ms for 10 minutes.
+- PaymentsQueueBacklog fires when more than 10,000 payout jobs are waiting.
+
+## Incident Response
+1. Acknowledge the page in PagerDuty within 5 minutes.
+2. Open an incident channel named #inc-payments-<date> and post the alert link.
+3. If the error rate is above 10%, declare a SEV-1 and page the Engineering Manager.
+4. Post a status update in the channel every 30 minutes until resolved.
+
+## Rollback Procedure
+Roll back with `deployctl rollback payments-api --to previous`. A rollback takes about 4 minutes. Do not roll back database migrations without approval from the database on-call engineer.
+
+## Restarting the Service
+Restart pods one at a time with `kubectl rollout restart deployment/payments-api -n payments`. Never scale below 4 pods during business hours (8 AM to 8 PM Pacific).
+
+## Postmortems
+Every SEV-1 and SEV-2 incident needs a written postmortem within 5 business days, reviewed in the Thursday reliability meeting.

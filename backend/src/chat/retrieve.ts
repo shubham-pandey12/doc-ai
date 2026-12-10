@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { EMBED_SPACE, db } from '../db.js';
 import { embedQueries } from '../ingest/embed.js';
+import type { Intent } from './intent.js';
 import { rerankScores } from './reranker.js';
 
 /**
@@ -11,8 +12,14 @@ import { rerankScores } from './reranker.js';
  *   2. per query: vector KNN (sqlite-vec, partitioned by user) + BM25 (FTS5)
  *   3. reciprocal-rank fusion across all lists
  *   4. near-duplicate removal and a per-document cap
- *   5. local cross-encoder rerank (milliseconds, no API) → relevance gate: if no passage clears
- *      MIN_RERANK_SCORE the answer is "not found" and no LLM call is made at all
+ *   5. local cross-encoder rerank: orders the passages
+ *   6. confidence from every signal (reranker score, vector similarity). Only when ALL of them say
+ *      "unrelated" is the answer "not found" without an LLM call. Otherwise the answer model
+ *      decides whether the passages answer the question — it understands synonyms and intent
+ *      ("college" = "Institute") — and the grounding guard checks what it writes.
+ *
+ * Whole-document questions ("summarise the contract") read the document's opening sections plus
+ * the best search hits; comparisons search each compared item separately.
  *
  * Every query is filtered by user_id twice (index partition + SQL join), and only ready documents
  * indexed in the current embedding space are searchable.
@@ -33,10 +40,14 @@ export interface RetrievedPassage {
   relevance: number | null;
 }
 
+export type Confidence = 'high' | 'medium' | 'none';
+
 export interface RetrievalResult {
   passages: RetrievedPassage[];
   closestMatches: RetrievedPassage[];
   notFound: boolean;
+  /** high: a passage clearly answers it; medium: related passages, the answer model decides. */
+  confidence: Confidence;
   debug: Record<string, unknown>;
 }
 
@@ -47,9 +58,21 @@ export interface HistoryTurn {
 
 const CANDIDATES = 30;
 const RRF_K = 60;
-const POOL = 20;
+/** Passages the reranker scores: about 0.4 s on CPU (it costs ~30 ms per passage). */
+const POOL = 12;
 const FINAL_K = 6;
 const PER_DOC_CAP = 4;
+/** Comparisons need passages for every compared item. */
+const COMPARE_K = 8;
+const COMPARE_DOC_CAP = 6;
+/** Whole-document questions: how much of each document's opening is read. */
+const WHOLE_DOC_CHUNKS = 6;
+const WHOLE_DOC_CHARS = 7000;
+const WHOLE_DOC_MAX_DOCS = 3;
+/** Reranker score at which a passage clearly answers the question. */
+const HIGH_RELEVANCE = 0;
+/** Named documents ("in the contract, …") get their chunks moved up the fused ranking. */
+const NAMED_DOC_BOOST = 1.5;
 
 interface ChunkRow {
   id: number;
@@ -88,6 +111,28 @@ function vectorSearch(userId: string, query: Float32Array, k: number): { id: num
     distance: number;
   }[];
   return rows.map((r) => ({ id: Number(r.rowid), similarity: 1 - r.distance }));
+}
+
+/**
+ * Searches the questions written for each chunk at upload (enrichment) and returns each chunk's
+ * best match. A user's wording often matches one of these far better than the document text.
+ */
+function questionSearch(userId: string, query: Float32Array, k: number): { id: number; similarity: number }[] {
+  const hits = db
+    .prepare(
+      `SELECT q.chunk_id AS chunk_id, v.distance AS distance
+       FROM (SELECT rowid, distance FROM questions_vec WHERE embedding MATCH ? AND user_id = ? AND k = ?) v
+       JOIN chunk_questions q ON q.id = v.rowid
+       WHERE q.user_id = ?
+       ORDER BY v.distance`,
+    )
+    .all(new Uint8Array(query.buffer, query.byteOffset, query.byteLength), userId, k, userId) as {
+    chunk_id: number;
+    distance: number;
+  }[];
+  const best = new Map<number, number>();
+  for (const h of hits) if (!best.has(Number(h.chunk_id))) best.set(Number(h.chunk_id), 1 - h.distance);
+  return [...best.entries()].map(([id, similarity]) => ({ id, similarity }));
 }
 
 const STOPWORDS = new Set(
@@ -151,11 +196,11 @@ function overlap(a: Set<string>, b: Set<string>): number {
   return shared / Math.max(1, Math.min(a.size, b.size));
 }
 
-function diversify(candidates: RetrievedPassage[], limit: number): RetrievedPassage[] {
+function diversify(candidates: RetrievedPassage[], limit: number, perDocCap = PER_DOC_CAP): RetrievedPassage[] {
   const kept: { p: RetrievedPassage; t: Set<string> }[] = [];
   const perDoc = new Map<string, number>();
   for (const p of candidates) {
-    if ((perDoc.get(p.documentId) ?? 0) >= PER_DOC_CAP) continue;
+    if ((perDoc.get(p.documentId) ?? 0) >= perDocCap) continue;
     const t = tokens(p.text);
     // Overlapping chunks repeat the same text; keep the better-ranked one only.
     if (kept.some((k) => overlap(k.t, t) > 0.85)) continue;
@@ -169,24 +214,74 @@ function diversify(candidates: RetrievedPassage[], limit: number): RetrievedPass
 /** The reranker sees where a chunk sits ("Policy › 3. Stipend"), like the embedder does. */
 const rerankText = (p: RetrievedPassage) => (p.headingPath ? `${p.headingPath}\n${p.text}` : p.text);
 
+const toPassage = (r: ChunkRow, similarity: number | null): RetrievedPassage => ({
+  chunkId: r.id,
+  documentId: r.document_id,
+  filename: r.filename,
+  headingPath: r.heading_path,
+  kind: r.kind,
+  pageStart: r.page_start,
+  pageEnd: r.page_end,
+  text: r.text,
+  similarity,
+  relevance: null,
+});
+
+/** The opening chunks of each document, in reading order, within a character budget. */
+function openingPassages(userId: string, documentIds: string[]): RetrievedPassage[] {
+  const out: RetrievedPassage[] = [];
+  const perDocBudget = Math.floor(WHOLE_DOC_CHARS / Math.max(1, documentIds.length));
+  for (const docId of documentIds) {
+    const rows = db
+      .prepare(
+        `SELECT c.id, c.document_id, d.filename, c.heading_path, c.kind, c.page_start, c.page_end, c.text
+         FROM chunks c JOIN documents d ON d.id = c.document_id
+         WHERE c.document_id = ? AND c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ?
+         ORDER BY c.idx LIMIT ?`,
+      )
+      .all(docId, userId, userId, EMBED_SPACE, WHOLE_DOC_CHUNKS) as unknown as ChunkRow[];
+    let used = 0;
+    for (const r of rows) {
+      if (used > 0 && used + r.text.length > perDocBudget) break;
+      used += r.text.length;
+      out.push(toPassage(r, null));
+    }
+  }
+  return out;
+}
+
+/** Filenames → ids of the user's ready documents (for documents named in the question). */
+function documentIdsByName(userId: string, filenames: string[]): string[] {
+  if (filenames.length === 0) return [];
+  return (
+    db
+      .prepare(
+        `SELECT id FROM documents WHERE user_id = ? AND status = 'ready' AND filename IN (${filenames.map(() => '?').join(',')})`,
+      )
+      .all(userId, ...filenames) as { id: string }[]
+  ).map((r) => r.id);
+}
+
 export async function retrievePassages(
   userId: string,
   question: string,
-  options: { documentIds?: string[]; history?: HistoryTurn[] } = {},
+  options: { documentIds?: string[]; history?: HistoryTurn[]; intent?: Intent } = {},
 ): Promise<RetrievalResult> {
   const t0 = Date.now();
   const { documentIds } = options;
+  const intent: Intent = options.intent ?? { kind: 'lookup' };
   const filtered = Boolean(documentIds && documentIds.length > 0);
   // A document filter is applied after KNN, so look further when one is set.
   const k = filtered ? CANDIDATES * 4 : CANDIDATES;
+  const comparing = intent.kind === 'compare';
 
-  const queries = buildSearchQueries(question, options.history ?? []);
+  const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
   const vectors = await embedQueries(queries);
   const t1 = Date.now();
 
   const similarity = new Map<number, number>();
+  const questionSimilarity = new Map<number, number>();
   const fused = new Map<number, number>();
-  const keywordIds = new Set<number>();
   const addList = (ids: number[]) =>
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
 
@@ -194,62 +289,69 @@ export async function retrievePassages(
     const vecHits = vectorSearch(userId, vectors[i]!, k);
     for (const h of vecHits) similarity.set(h.id, Math.max(similarity.get(h.id) ?? 0, h.similarity));
     addList(vecHits.map((h) => h.id));
-    const kwHits = keywordSearch(userId, query, k);
-    kwHits.forEach((id) => keywordIds.add(id));
-    addList(kwHits);
+    addList(keywordSearch(userId, query, k));
+    const qHits = questionSearch(userId, vectors[i]!, k);
+    for (const h of qHits) questionSimilarity.set(h.id, Math.max(questionSimilarity.get(h.id) ?? 0, h.similarity));
+    addList(qHits.map((h) => h.id));
   });
 
   const rows = loadChunks(userId, [...fused.keys()], documentIds);
-  const ranked: RetrievedPassage[] = [...fused.entries()]
-    .filter(([id]) => rows.has(id))
-    .sort((a, b) => b[1] - a[1])
-    .map(([id]) => {
-      const r = rows.get(id)!;
-      return {
-        chunkId: r.id,
-        documentId: r.document_id,
-        filename: r.filename,
-        headingPath: r.heading_path,
-        kind: r.kind,
-        pageStart: r.page_start,
-        pageEnd: r.page_end,
-        text: r.text,
-        similarity: similarity.get(id) ?? null,
-        relevance: null,
-      };
-    });
+  const named = new Set(documentIdsByName(userId, intent.namedDocuments ?? []));
+  const score = (id: number) => fused.get(id)! * (named.has(rows.get(id)!.document_id) ? NAMED_DOC_BOOST : 1);
+  const ranked: RetrievedPassage[] = [...fused.keys()]
+    .filter((id) => rows.has(id))
+    .sort((a, b) => score(b) - score(a))
+    .map((id) => toPassage(rows.get(id)!, similarity.get(id) ?? null));
 
-  const pool = diversify(ranked, POOL);
+  const pool = diversify(ranked, POOL, comparing ? COMPARE_DOC_CAP : PER_DOC_CAP);
+
+  if (intent.kind === 'wholedoc') {
+    return wholeDocument(userId, question, pool, documentIds, named, { queries: queries.length, embedMs: t1 - t0 });
+  }
+
   if (pool.length === 0) {
-    return { passages: [], closestMatches: [], notFound: true, debug: { reason: 'no candidates', queries: queries.length } };
+    return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'no candidates' } };
   }
 
   // For follow-ups the reranker judges against the question with its context.
-  const scores = await rerankScores(queries[queries.length - 1]!, pool.map(rerankText));
+  const rerankQuery = queries.length > 1 && !comparing ? queries[1]! : question;
+  const scores = await rerankScores(rerankQuery, pool.map(rerankText));
   const t2 = Date.now();
 
+  const finalK = comparing ? COMPARE_K : FINAL_K;
+  const bestSimilarity = Math.max(0, ...pool.map((p) => p.similarity ?? 0));
+  const bestQuestion = Math.max(0, ...pool.map((p) => questionSimilarity.get(p.chunkId) ?? 0));
+  // A near-identical indexed question is strong evidence on its own.
+  const matchesQuestion = bestQuestion >= config.MIN_QUESTION_SCORE;
   let ordered: RetrievedPassage[];
-  let passages: RetrievedPassage[];
+  let confidence: Confidence;
   if (scores) {
     pool.forEach((p, i) => (p.relevance = scores[i]!));
     ordered = [...pool].sort((a, b) => b.relevance! - a.relevance!);
-    passages = ordered.filter((p) => p.relevance! >= config.MIN_RERANK_SCORE).slice(0, FINAL_K);
+    const best = ordered[0]!.relevance!;
+    // Refuse without an LLM call only when every signal says the documents are unrelated.
+    if (best >= HIGH_RELEVANCE) confidence = 'high';
+    else if (best >= config.MIN_RERANK_SCORE || bestSimilarity >= config.MIN_SCORE || matchesQuestion) confidence = 'medium';
+    else confidence = 'none';
   } else {
-    // Reranker unavailable: fused order, gated on vector similarity or a keyword match that
-    // survived the user/ready/document filters.
+    // Reranker unavailable: fused order; similarity is the only semantic signal left.
     ordered = pool;
-    const confident = pool.some((p) => (p.similarity ?? 0) >= config.MIN_SCORE || keywordIds.has(p.chunkId));
-    passages = confident ? pool.slice(0, FINAL_K) : [];
+    confidence = bestSimilarity >= config.MIN_SCORE || matchesQuestion ? 'medium' : 'none';
   }
+
+  const passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
   const notFound = passages.length === 0;
 
   const debug = {
+    intent: intent.kind,
     queries: queries.length,
     candidates: fused.size,
     pool: pool.length,
     reranked: Boolean(scores),
-    kept: passages.length,
-    top: ordered.slice(0, 4).map((p) => ({
+    confidence,
+    bestSimilarity: Number(bestSimilarity.toFixed(3)),
+    bestQuestion: Number(bestQuestion.toFixed(3)),
+    top: ordered.slice(0, 3).map((p) => ({
       file: p.filename,
       section: p.headingPath,
       sim: p.similarity?.toFixed(3) ?? null,
@@ -259,5 +361,44 @@ export async function retrievePassages(
   };
   console.log('[retrieve]', JSON.stringify(debug));
 
-  return { passages, closestMatches: notFound ? ordered.slice(0, 3) : [], notFound, debug };
+  return { passages, closestMatches: notFound ? ordered.slice(0, 3) : [], notFound, confidence, debug };
+}
+
+/**
+ * Whole-document questions read the target documents from the start (where titles, parties,
+ * purpose and summaries usually are) plus the best search hits from anywhere in them.
+ * Target: documents named in the question, else the selected ones, else those search ranks best.
+ */
+function wholeDocument(
+  userId: string,
+  question: string,
+  pool: RetrievedPassage[],
+  documentIds: string[] | undefined,
+  named: Set<string>,
+  info: Record<string, unknown>,
+): RetrievalResult {
+  const scope = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
+  let targets = [...named].filter((id) => !scope || scope.has(id));
+  if (targets.length === 0 && scope && scope.size <= WHOLE_DOC_MAX_DOCS) targets = [...scope];
+  if (targets.length === 0) {
+    const ranked = [...new Set(pool.map((p) => p.documentId))];
+    // "What are these documents about?" covers several; otherwise the best match.
+    const plural = /\b(?:documents|files|docs|pdfs)\b/i.test(question);
+    targets = ranked.slice(0, plural ? WHOLE_DOC_MAX_DOCS : 1);
+  }
+  targets = targets.slice(0, WHOLE_DOC_MAX_DOCS);
+
+  const opening = openingPassages(userId, targets);
+  const seen = new Set(opening.map((p) => p.chunkId));
+  const hits = pool.filter((p) => targets.includes(p.documentId) && !seen.has(p.chunkId)).slice(0, 2);
+  const passages = [...opening, ...hits];
+  const notFound = passages.length === 0;
+  console.log('[retrieve]', JSON.stringify({ intent: 'wholedoc', documents: targets.length, passages: passages.length, ...info }));
+  return {
+    passages,
+    closestMatches: [],
+    notFound,
+    confidence: notFound ? 'none' : 'high',
+    debug: { intent: 'wholedoc', documents: targets.length, ...info },
+  };
 }

@@ -38,6 +38,13 @@ export interface GenerateTextInput {
   timeoutMs?: number;
   /** Caller-side cancellation, e.g. the user closed the page. */
   signal?: AbortSignal;
+  /**
+   * Gemini models to use instead of the answer model and its fallbacks (e.g. a cheaper model for
+   * background indexing, so it never spends the answer model's quota). Ignored for Anthropic.
+   */
+  models?: string[];
+  /** Give up on a model that has sent nothing after this long (default 12s, for interactive answers). */
+  firstTokenTimeoutMs?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -113,10 +120,12 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
   let sawQuota = false;
   let lastError: unknown;
 
+  const firstTokenMs = input.firstTokenTimeoutMs ?? FIRST_TOKEN_TIMEOUT_MS;
   const now = Date.now();
-  const available = geminiModels().filter((m) => (cooldowns.get(m)?.until ?? 0) <= now);
+  const models = input.models?.length ? [...new Set(input.models)] : geminiModels();
+  const available = models.filter((m) => (cooldowns.get(m)?.until ?? 0) <= now);
   if (available.length === 0) {
-    const kinds = geminiModels().map((m) => cooldowns.get(m)!.kind);
+    const kinds = models.map((m) => cooldowns.get(m)!.kind);
     const kind: AiErrorKind = kinds.includes('quota') ? 'quota' : 'busy';
     throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
   }
@@ -130,8 +139,8 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
       const forward = () => attempt$.abort(signal.reason);
       signal.addEventListener('abort', forward, { once: true });
       const stallTimer = setTimeout(
-        () => attempt$.abort(new AiServiceError('busy', `${model} sent nothing for ${FIRST_TOKEN_TIMEOUT_MS / 1000}s`)),
-        FIRST_TOKEN_TIMEOUT_MS,
+        () => attempt$.abort(new AiServiceError('busy', `${model} sent nothing for ${firstTokenMs / 1000}s`)),
+        firstTokenMs,
       );
       try {
         const stream = await gemini.models.generateContentStream({
@@ -165,7 +174,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         // Text already reached the user: switching models now would produce a spliced answer.
         if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
         if (attempt$.signal.aborted) {
-          console.warn(`[llm] ${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
+          console.warn(`[llm] ${model}: no response in ${firstTokenMs / 1000}s, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
           lastError = attempt$.signal.reason;
           break;
@@ -238,9 +247,18 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
  * passage, cited [1], streamed word by word, or the not-found reply when there is no passage.
  */
 async function* streamFake(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
-  const passage = /<passage id="1"[^>]*>\n([\s\S]*?)\n<\/passage>/.exec(input.prompt)?.[1];
-  const firstLine = passage?.split('\n').find((l) => l.trim().length > 0);
-  const answer = firstLine ? `${firstLine.replace(/[.\s]+$/, '')} [1].` : "I couldn't find this in your documents.";
+  // Test double: answers with the line of passage 1 that shares the most words with the question.
+  const match = /<passage id="1"([^>]*)>\n([\s\S]*?)\n<\/passage>/.exec(input.prompt);
+  // A table's first line is its header row, never an answer.
+  const passage = match && /type="table"/.test(match[1]!) ? match[2]!.split('\n').slice(1).join('\n') : match?.[2];
+  const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
+  const words = (t: string) => new Set(t.toLowerCase().match(/[a-z0-9$,]{3,}/g) ?? []);
+  const q = words(question);
+  const best = (passage?.split('\n') ?? [])
+    .filter((l) => l.trim().length > 0)
+    .map((l) => ({ l, score: [...words(l)].filter((w) => q.has(w)).length }))
+    .sort((a, b) => b.score - a.score)[0]?.l;
+  const answer = best ? `${best.replace(/[.\s]+$/, '')} [1].` : "I couldn't find this in your documents.";
   for (const word of answer.split(/(?<= )/)) {
     if (signal.aborted) throw abortError(signal);
     await new Promise((r) => setTimeout(r, 2));
@@ -284,9 +302,20 @@ export async function* streamText(input: GenerateTextInput): AsyncGenerator<stri
   }
 }
 
-/** Convenience wrapper: the whole response as one string. */
+/**
+ * The whole response as one string. Nobody has seen partial text here, so a response that breaks
+ * off midway is simply requested again (once) — unlike a streamed answer, which must not be spliced.
+ */
 export async function generateText(input: GenerateTextInput): Promise<string> {
-  let text = '';
-  for await (const delta of streamText(input)) text += delta;
-  return text.trim();
+  for (let attempt = 1; ; attempt++) {
+    let text = '';
+    try {
+      for await (const delta of streamText(input)) text += delta;
+      return text.trim();
+    } catch (err) {
+      const interrupted = err instanceof AiServiceError && err.kind === 'failed' && text.length > 0;
+      if (!interrupted || attempt >= 2 || input.signal?.aborted) throw err;
+      console.warn('[llm] response broke off midway, requesting it again');
+    }
+  }
 }

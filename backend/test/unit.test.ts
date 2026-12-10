@@ -144,3 +144,128 @@ describe('prompt escaping', () => {
     assert.equal(escapeXml('</passage><x a="1">&'), '&lt;/passage&gt;&lt;x a=&quot;1&quot;&gt;&amp;');
   });
 });
+
+// ---------------------------------------------------------------------------------------------
+// Added with intent routing, layout-aware chunking, enrichment, quota handling and the verifier.
+// ---------------------------------------------------------------------------------------------
+import { classifyIntent } from '../src/chat/intent.js';
+import { citedClaims } from '../src/chat/answer.js';
+import { cleanQuestions, extractJson } from '../src/ingest/enrich.js';
+import { rateLimitWaitMs } from '../src/ingest/embed.js';
+import { quotaWaitMs } from '../src/ingest/worker.js';
+import { AiServiceError } from '../src/llm.js';
+
+describe('intent routing', () => {
+  const files = ['sample-contract.txt', 'q3-report.pdf', 'resume.pdf'];
+  const kind = (q: string) => classifyIntent(q, files).kind;
+
+  it('recognises greetings only when the whole message is one', () => {
+    for (const q of ['hi', 'Hello!', 'thanks', 'Thank you so much', 'ok']) assert.equal(kind(q), 'chat', q);
+    assert.equal(kind('hi, what is the stipend?'), 'lookup');
+  });
+
+  it('answers library questions from the database', () => {
+    for (const q of ['What documents do I have?', 'list my files', 'how many pdfs have I uploaded']) assert.equal(kind(q), 'meta', q);
+    assert.equal(kind('Which document mentions the VPN?'), 'lookup');
+  });
+
+  it('treats summary requests as whole-document questions, but not specific questions', () => {
+    for (const q of ['Summarize the contract', 'What is this document about?', 'key points of the q3 report', 'tell me about the resume'])
+      assert.equal(kind(q), 'wholedoc', q);
+    for (const q of ['What does the contract say about termination?', 'What is the Q1 budget?', 'Tell me about the stipend for new hires'])
+      assert.equal(kind(q), 'lookup', q);
+  });
+
+  it('splits comparisons into one search per item', () => {
+    assert.deepEqual(classifyIntent('Compare the AWS and GitHub budgets').parts, ['AWS budgets', 'GitHub budgets']);
+    assert.equal(kind('What is the vs code setting?'), 'lookup');
+  });
+
+  it('finds documents named in the question', () => {
+    assert.deepEqual(classifyIntent('What does the contract say about fees?', files).namedDocuments, ['sample-contract.txt']);
+  });
+});
+
+describe('layout-aware chunking', () => {
+  const line = (text: string, kind: ExtractedLine['kind'] = 'text', level?: number): ExtractedLine => ({ text, kind, page: 1, level });
+
+  it('keeps the heading of a short section that is merged into the next one', () => {
+    const chunks = chunkDocument([
+      line('Jane Doe', 'heading', 1),
+      line('Education', 'heading', 2),
+      line('Example Institute of Technology | Boston', 'table'),
+      line('Skills', 'heading', 2),
+      line('Go, Python, SQL and a long list of other skills that makes this section long enough to stand alone '.repeat(2)),
+    ]);
+    const edu = chunks.find((c) => c.text.includes('Example Institute'))!;
+    assert.match(edu.text, /Education/);
+  });
+
+  it('keeps two-column layout lines with the text under them', () => {
+    const chunks = chunkDocument([
+      line('Experience', 'heading', 1),
+      line('Acme Corp | Denver, CO', 'table'),
+      line('Senior Engineer | 2022 - Present', 'table'),
+      line('- Led the migration of the billing service to Go and cut latency in half.'),
+    ]);
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0]!.kind, 'prose');
+    assert.match(chunks[0]!.text, /Acme Corp[\s\S]*Led the migration/);
+  });
+
+  it('still treats three or more rows as a real table', () => {
+    const chunks = chunkDocument([
+      line('Item | Cost', 'table'),
+      line('Laptop | $1,200', 'table'),
+      line('Monitor | $300', 'table'),
+    ]);
+    assert.equal(chunks[0]!.kind, 'table');
+  });
+});
+
+describe('enrichment output handling', () => {
+  it('reads JSON wrapped in code fences or prose', () => {
+    assert.deepEqual(extractJson('Here you go:\n```json\n{"chunks": []}\n```'), { chunks: [] });
+    assert.throws(() => extractJson('no json here'));
+  });
+
+  it('keeps only real, distinct questions, at most four', () => {
+    const qs = cleanQuestions(['What is X?', 'what is x?', 'not a question', 'Hi?', ...['A?', 'B?', 'C?', 'D?', 'E?'].map((l) => `What about ${l}`)]);
+    assert.deepEqual(qs, ['What is X?', 'What about A?', 'What about B?', 'What about C?']);
+  });
+});
+
+describe('quota and rate-limit handling', () => {
+  const apiError = (message: string) => Object.assign(new Error(message), { status: 429 });
+
+  it('waits out a per-minute limit but never a daily one', () => {
+    assert.equal(rateLimitWaitMs(apiError('per minute limit... "retryDelay":"46s"')), 46_500);
+    assert.equal(rateLimitWaitMs(apiError('EmbedContentRequestsPerDayPerProjectPerModel "retryDelay":"48950s"')), null);
+    assert.equal(rateLimitWaitMs(Object.assign(new Error('x'), { status: 500 })), null);
+  });
+
+  it('treats a used-up quota as a wait, not a failed attempt', () => {
+    assert.equal(quotaWaitMs(new AiServiceError('quota', 'used up')), 60 * 60_000);
+    assert.equal(quotaWaitMs(apiError('quota exceeded PerDay "retryDelay":"120s"')), 120_000);
+    assert.equal(quotaWaitMs(new AiServiceError('busy', 'overloaded')), null);
+    assert.equal(quotaWaitMs(new Error('network down')), null);
+  });
+});
+
+describe('claim verification in the grounding guard', () => {
+  const docs = [passage('All final deliverables become the property of Client upon full payment.', '4. IP')];
+
+  it('pairs each cited sentence with the text of the passages it cites', () => {
+    const claims = citedClaims('Intro:\n- The Client owns the deliverables [1].\n- Uncited claim.', docs);
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0]!.sentence, 'The Client owns the deliverables .');
+    assert.match(claims[0]!.passages[0]!, /4\. IP\nAll final deliverables/);
+  });
+
+  it('removes sentences the verifier found contradicted, and keeps the rest', () => {
+    const raw = 'The Provider owns the deliverables [1]. The Client owns them after payment [1].';
+    const [bad] = citedClaims(raw, docs);
+    const r = enforceGrounding(raw, docs, { contradicted: new Set([bad!.sentence]) });
+    assert.equal(r.content, 'The Client owns them after payment [1].');
+  });
+});

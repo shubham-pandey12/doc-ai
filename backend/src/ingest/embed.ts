@@ -1,5 +1,8 @@
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { config, fakeAi } from '../config.js';
 import { UserFacingError } from './extract.js';
 
@@ -8,7 +11,7 @@ const MAX_RETRIES = 3;
 /** Per-request ceiling: a hung embedding call fails (and is retried) instead of blocking a worker slot. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
-type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
+export type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
 let client: GoogleGenAI | null = null;
 
@@ -31,8 +34,70 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType): Promise<number[][]> {
+/**
+ * Rate limits: the free tier allows ~100 embeddings per minute. Background work (indexing) waits
+ * out a per-minute window and carries on, so a long PDF is not failed (and re-embedded from the
+ * start) because it crossed a minute boundary. Interactive questions never wait more than a moment.
+ * A daily quota is never waited for.
+ */
+const MAX_RATE_LIMIT_WAITS = 6;
+const MAX_RATE_LIMIT_WAIT_MS = 70_000;
+const INTERACTIVE_MAX_WAIT_MS = 2_000;
+
+/** How long the provider asks us to wait, or null for a daily quota / no hint. */
+export function rateLimitWaitMs(err: unknown): number | null {
+  if ((err as { status?: number })?.status !== 429) return null;
+  const message = String((err as Error)?.message ?? '');
+  if (/PerDay|per day/i.test(message)) return null;
+  const delay = /"retryDelay":"(\d+(?:\.\d+)?)s"|retry in (\d+(?:\.\d+)?)s/i.exec(message);
+  return delay ? Math.ceil(Number(delay[1] ?? delay[2]) * 1000) + 500 : null;
+}
+
+type CacheDb = { get(key: string): number[] | undefined; set(key: string, v: number[]): void };
+let devCache: CacheDb | null | undefined;
+
+/** EMBED_CACHE_PATH (dev/eval only): content-addressed vectors on disk. */
+function getDevCache(): CacheDb | null {
+  if (devCache !== undefined) return devCache;
+  devCache = null;
+  if (!config.EMBED_CACHE_PATH || config.NODE_ENV === 'production') return null;
+  const file = path.resolve(config.EMBED_CACHE_PATH);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const cdb = new DatabaseSync(file);
+  cdb.exec('CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, vec TEXT NOT NULL)');
+  const get = cdb.prepare('SELECT vec FROM cache WHERE key = ?');
+  const put = cdb.prepare('INSERT OR REPLACE INTO cache (key, vec) VALUES (?, ?)');
+  devCache = {
+    get: (key) => {
+      const row = get.get(key) as { vec: string } | undefined;
+      return row ? (JSON.parse(row.vec) as number[]) : undefined;
+    },
+    set: (key, v) => void put.run(key, JSON.stringify(v)),
+  };
+  return devCache;
+}
+
+async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType, background: boolean): Promise<number[][]> {
+  const cache = getDevCache();
+  if (!cache) return embedBatchRemote(ai, input, taskType, background);
+  const keys = input.map((t) =>
+    crypto.createHash('sha256').update(`${config.GEMINI_EMBEDDING_MODEL}:${config.GEMINI_EMBEDDING_DIM}:${taskType}:${t}`).digest('hex'),
+  );
+  const out = keys.map((k) => cache.get(k));
+  const missing = out.flatMap((v, i) => (v ? [] : [i]));
+  if (missing.length > 0) {
+    const fresh = await embedBatchRemote(ai, missing.map((i) => input[i]!), taskType, background);
+    missing.forEach((i, j) => {
+      out[i] = fresh[j]!;
+      cache.set(keys[i]!, fresh[j]!);
+    });
+  }
+  return out as number[][];
+}
+
+async function embedBatchRemote(ai: GoogleGenAI, input: string[], taskType: TaskType, background: boolean): Promise<number[][]> {
   let attempt = 0;
+  let rateLimitWaits = 0;
   while (true) {
     try {
       const controller = new AbortController();
@@ -56,8 +121,16 @@ async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType):
       }
       return vectors;
     } catch (err) {
+      const wait = rateLimitWaitMs(err);
+      const limit = background ? MAX_RATE_LIMIT_WAIT_MS : INTERACTIVE_MAX_WAIT_MS;
+      if (wait !== null && wait <= limit && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
+        rateLimitWaits++;
+        if (background) console.warn(`[embed] rate limited, waiting ${Math.round(wait / 1000)}s before continuing`);
+        await sleep(wait);
+        continue;
+      }
       attempt++;
-      if (attempt > MAX_RETRIES || !isRetryableError(err)) {
+      if (attempt > MAX_RETRIES || !isRetryableError(err) || (err as { status?: number }).status === 429) {
         throw err;
       }
       await sleep(500 * Math.pow(2, attempt - 1));
@@ -100,12 +173,13 @@ function fakeEmbedding(text: string): Float32Array {
   return vec.map((v) => v / norm);
 }
 
-export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
+/** Embeds texts in batches. Questions written at enrichment use RETRIEVAL_QUERY, like user questions. */
+export async function embedTexts(texts: string[], taskType: TaskType = 'RETRIEVAL_DOCUMENT'): Promise<Float32Array[]> {
   if (fakeAi) return texts.map(fakeEmbedding);
   const ai = getClient();
   const vectors: Float32Array[] = [];
   for (const batch of planBatches(texts)) {
-    for (const vec of await embedBatch(ai, batch, 'RETRIEVAL_DOCUMENT')) {
+    for (const vec of await embedBatch(ai, batch, taskType, true)) {
       vectors.push(new Float32Array(vec));
     }
   }
@@ -124,7 +198,7 @@ export async function embedQueries(texts: string[]): Promise<Float32Array[]> {
     const missingTexts = missing.map((k) => texts[keys.indexOf(k)]!);
     const vectors = fakeAi
       ? missingTexts.map(fakeEmbedding)
-      : (await embedBatch(getClient(), missingTexts, 'RETRIEVAL_QUERY')).map((v) => new Float32Array(v));
+      : (await embedBatch(getClient(), missingTexts, 'RETRIEVAL_QUERY', false)).map((v) => new Float32Array(v));
     missing.forEach((k, i) => {
       queryCache.set(k, vectors[i]!);
       if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value!);

@@ -1,6 +1,8 @@
 import { EMBED_SPACE, db } from '../db.js';
 import { aiStatus } from '../config.js';
+import { AiServiceError } from '../llm.js';
 import { CHUNKER_VERSION } from './chunk.js';
+import { enrichDocument, enrichmentEnabled } from './enrich.js';
 import { UserFacingError } from './extract.js';
 import { processDocument } from './process.js';
 
@@ -17,7 +19,13 @@ const BACKOFF_MS = [5_000, 30_000, 120_000];
 /** A job 'processing' longer than this is assumed lost (hung call, crashed handler) and re-queued. */
 const STALE_MS = 10 * 60_000;
 
+/** Enrichment uses the answer model's quota, so it runs one document at a time, after ingestion. */
+const ENRICH_MAX_ATTEMPTS = 4;
+const ENRICH_BACKOFF_MS = [60_000, 10 * 60_000, 60 * 60_000];
+const ENRICH_LEASE_MS = 10 * 60_000;
+
 let active = 0;
+let enriching = false;
 let timer: NodeJS.Timeout | null = null;
 
 function isTransient(err: unknown): boolean {
@@ -26,6 +34,22 @@ function isTransient(err: unknown): boolean {
   if (typeof status === 'number') return status === 408 || status === 429 || status >= 500;
   // No HTTP status: network errors, timeouts and the like.
   return true;
+}
+
+/** Re-check at least this often while a quota is used up (the provider's hint can be many hours). */
+const QUOTA_RECHECK_MS = 60 * 60_000;
+
+/**
+ * A used-up quota (daily embedding or LLM limit) is not the document's fault: the job waits for it
+ * and does not use up its attempts. Returns how long to wait, or null if this is not a quota error.
+ */
+export function quotaWaitMs(err: unknown): number | null {
+  const isQuota =
+    (err instanceof AiServiceError && err.kind === 'quota') ||
+    ((err as { status?: number })?.status === 429 && /PerDay|per day|quota/i.test(String((err as Error)?.message)));
+  if (!isQuota) return null;
+  const hint = /"retryDelay":"(\d+)s"/.exec(String((err as Error)?.message));
+  return Math.min(QUOTA_RECHECK_MS, hint ? Number(hint[1]) * 1000 : QUOTA_RECHECK_MS);
 }
 
 function claimNext(): { id: string; filename: string; attempts: number } | undefined {
@@ -47,6 +71,14 @@ async function run(job: { id: string; filename: string; attempts: number }): Pro
   try {
     await processDocument(job.id);
   } catch (err) {
+    const quotaWait = quotaWaitMs(err);
+    if (quotaWait !== null) {
+      console.warn(`[worker] ${job.filename}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
+      db.prepare(
+        "UPDATE documents SET status = 'queued', attempts = attempts - 1, next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing'",
+      ).run(Date.now() + quotaWait, job.id);
+      return;
+    }
     const transient = isTransient(err);
     if (transient && job.attempts < MAX_ATTEMPTS) {
       const delay = BACKOFF_MS[Math.min(job.attempts - 1, BACKOFF_MS.length - 1)]!;
@@ -86,15 +118,73 @@ function reapStale(): void {
   }
 }
 
+function claimEnrichment(): { id: string; filename: string; enrich_attempts: number } | undefined {
+  const now = Date.now();
+  return db
+    .prepare(
+      `UPDATE documents
+       SET enrichment = 'running', enrich_attempts = enrich_attempts + 1, next_enrich_at = ?
+       WHERE id = (
+         SELECT id FROM documents
+         WHERE status = 'ready' AND (
+           (enrichment = 'pending' AND next_enrich_at <= ?) OR
+           -- A lease that ran out: the process died or the call hung.
+           (enrichment = 'running' AND next_enrich_at <= ?)
+         )
+         ORDER BY created_at LIMIT 1
+       )
+       RETURNING id, filename, enrich_attempts`,
+    )
+    .get(now + ENRICH_LEASE_MS, now, now) as { id: string; filename: string; enrich_attempts: number } | undefined;
+}
+
+async function runEnrichment(job: { id: string; filename: string; enrich_attempts: number }): Promise<void> {
+  try {
+    const done = await enrichDocument(job.id);
+    if (!done) {
+      // Replaced or re-indexed meanwhile: its new version gets its own enrichment.
+      db.prepare("UPDATE documents SET enrichment = 'pending', next_enrich_at = 0 WHERE id = ? AND enrichment = 'running'").run(job.id);
+    }
+  } catch (err) {
+    const quotaWait = quotaWaitMs(err);
+    if (quotaWait !== null) {
+      console.warn(`[enrich] ${job.filename}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
+      db.prepare(
+        "UPDATE documents SET enrichment = 'pending', enrich_attempts = enrich_attempts - 1, next_enrich_at = ? WHERE id = ? AND enrichment = 'running'",
+      ).run(Date.now() + quotaWait, job.id);
+      return;
+    }
+    const giveUp = job.enrich_attempts >= ENRICH_MAX_ATTEMPTS;
+    const delay = ENRICH_BACKOFF_MS[Math.min(job.enrich_attempts - 1, ENRICH_BACKOFF_MS.length - 1)]!;
+    console.warn(
+      `[enrich] ${job.filename} attempt ${job.enrich_attempts} failed${giveUp ? ', giving up (the document stays searchable)' : `, retrying in ${delay / 60_000} min`}:`,
+      (err as Error).message,
+    );
+    db.prepare(
+      "UPDATE documents SET enrichment = ?, next_enrich_at = ? WHERE id = ? AND enrichment = 'running'",
+    ).run(giveUp ? 'failed' : 'pending', Date.now() + delay, job.id);
+  }
+}
+
 function pump(): void {
   if (!aiStatus.embeddings) return;
   reapStale();
   while (active < CONCURRENCY) {
     const job = claimNext();
-    if (!job) return;
+    if (!job) break;
     active++;
     void run(job).finally(() => {
       active--;
+      pump();
+    });
+  }
+  // Enrichment only when no upload is waiting to be indexed: new documents become searchable first.
+  if (active === 0 && !enriching && enrichmentEnabled() && aiStatus.answers) {
+    const job = claimEnrichment();
+    if (!job) return;
+    enriching = true;
+    void runEnrichment(job).finally(() => {
+      enriching = false;
       pump();
     });
   }
@@ -115,6 +205,12 @@ export function startWorker(): void {
        WHERE status = 'ready' AND (chunker_version IS NOT ? OR embed_space IS NOT ?)`,
     )
     .run(CHUNKER_VERSION, EMBED_SPACE);
+  // Turning enrichment on (or a restart mid-enrichment) queues the documents that lack it.
+  if (enrichmentEnabled()) {
+    db.prepare(
+      "UPDATE documents SET enrichment = 'pending', next_enrich_at = 0 WHERE status = 'ready' AND enrichment IN ('none', 'running')",
+    ).run();
+  }
   if (Number(resumed.changes) + Number(stale.changes) > 0) {
     console.log(`[worker] resumed ${resumed.changes} and re-indexing ${stale.changes} document(s)`);
   }

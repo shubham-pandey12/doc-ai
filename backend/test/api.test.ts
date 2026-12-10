@@ -121,6 +121,8 @@ before(async () => {
 
 after(() => {
   server?.kill();
+  // TEST_VERBOSE=1 prints the server's log (retrieval decisions, LLM calls) for debugging.
+  if (process.env.TEST_VERBOSE === '1') console.log(serverLog);
 });
 
 describe('chat API (end to end)', () => {
@@ -246,6 +248,39 @@ describe('chat API (end to end)', () => {
     for (const m of history) {
       for (const s of m.sources) if (s.documentId === docIds['sample-table.pdf']) assert.equal(s.excerpt, null);
     }
+  });
+
+  it('answers greetings and library questions without search or an LLM call', async () => {
+    const hi = await alice.ask('hello');
+    assert.equal(hi.status, 200);
+    assert.equal(hi.body.message.notFound, false);
+    assert.equal(hi.body.message.sources.length, 0);
+    const lib = await alice.ask('What documents do I have?');
+    assert.match(lib.body.message.content, /sample-policy\.pdf/);
+    assert.match(lib.body.message.content, /sample-notes\.txt/);
+    assert.match(serverLog, /llm=0, notFound=false, sources=0, intent=meta/);
+    // Bob's library is his own.
+    assert.doesNotMatch((await bob.ask('list my files')).body.message.content, /sample-policy/);
+  });
+
+  it('summarises a whole document from its opening sections', async () => {
+    const r = await alice.ask('Summarize the notes');
+    assert.equal(r.status, 200);
+    assert.equal(r.body.message.notFound, false);
+    for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-notes.txt');
+    assert.match(serverLog, /intent=wholedoc/);
+  });
+
+  it('enriches documents in the background and searches their questions', async () => {
+    for (let i = 0; i < 100 && !/\[enrich\] sample-notes\.txt/.test(serverLog); i++) await sleep(100);
+    assert.match(serverLog, /\[enrich\] sample-policy\.pdf: \d+ questions/);
+    assert.match(serverLog, /"bestQuestion":0\.\d+/);
+  });
+
+  it('reports the local models in the health check', async () => {
+    const health = await (await fetch(`${API}/api/health`)).json();
+    assert.equal(health.reranker.ready, true);
+    assert.equal(health.verifier.enabled, true);
   });
 
   it('rejects unsupported and disguised files', async () => {

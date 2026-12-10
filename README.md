@@ -20,7 +20,8 @@ No Docker or external database is required: data lives in `data/` (SQLite with `
 
 ```bash
 npm run build               # Compiles backend TypeScript and Next.js production bundle
-npm test                    # 29 unit + end-to-end tests, offline (no API keys or quota)
+npm test                    # 47 unit + end-to-end tests, offline (no API keys or quota)
+npm run eval:retrieval      # Retrieval/routing metrics per question type over 6 document types (embeddings only)
 npm run eval                # Live RAG evaluation against the real AI providers (requires app running)
 ```
 
@@ -42,7 +43,9 @@ Designed with **Google Stitch MCP** (`projects/10326272347858608033`, Concept B 
 
 ### Backend (Express + TypeScript + SQLite)
 - **Durable Ingestion Queue:** SQLite-backed worker with exponential backoff retries, layout-aware PDF extraction (preserving headings and repeating table headers across row-group chunks), and Gemini embeddings.
-- **Hybrid Retrieval & Grounding Guard:** Per-user partitioned `sqlite-vec` KNN + `FTS5` BM25 fused via RRF, a **local cross-encoder reranker** (no API calls) as the relevance gate, **at most one streamed LLM call per question**, untrusted `<evidence>` prompting, and server-side grounding guard verifying citations and numbers.
+- **Understands the question, not just its words:** rule-based intent routing (greetings and "what documents do I have?" need no LLM; summaries read the document's opening; comparisons search each item), hybrid retrieval (per-user `sqlite-vec` KNN + `FTS5` BM25 + KNN over questions indexed at upload, fused via RRF), a **local reranker** for ordering, and **one streamed LLM call** that decides whether the passages answer the question. Off-topic questions are refused without any LLM call.
+- **Upload-time enrichment:** a cheap LLM (its own quota) writes each document's profile and the questions each chunk answers, in everyday words, so "college" finds "Institute of Technology" in any kind of document.
+- **Grounding:** untrusted `<evidence>` prompting, a guard that verifies citations and numbers, and a local NLI **claim verifier** that removes sentences their source contradicts.
 - **Privacy, Replacement & Deletion:** Strict `user_id` scoping across DB, vector index, keyword index, and filesystem; atomic same-filename replacement; permanent deletion with saved chat citation scrubbing.
 
 ---
@@ -56,7 +59,7 @@ These constraints reflect the current backend architecture and are intentionally
 - **Binary Processing Status:** Ingestion reports `processing`, `ready`, or `failed` without percentage progress.
 - **Atomic Replace (No Version Rollback):** Re-uploading the same filename replaces the previous version immediately without keeping historical snapshots.
 - **No OCR / DOCX Support:** Scanned image-only PDFs are detected and rejected with a clear message; only PDF, TXT, and Markdown are supported.
-- **Upstream Free-Tier Rate Limits:** Gemini free-tier bursts can return transient `503`/`502` responses; the backend retries/falls back and the UI preserves drafts with a one-click `Retry` button.
+- **Free-tier quotas:** about 20 answers per model per day and 1,000 embeddings per day. The backend fails fast with a clear "usage limit" message, uploads wait for the quota instead of failing, and the UI keeps the question with a one-click `Retry`.
 
 ---
 

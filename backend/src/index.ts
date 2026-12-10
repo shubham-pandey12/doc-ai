@@ -6,6 +6,7 @@ import { db } from './db.js';
 import { seedDevAdmin } from './devAdmin.js';
 import { startWorker } from './ingest/worker.js';
 import { rerankerStatus, warmUpReranker } from './chat/reranker.js';
+import { verifierStatus, warmUpVerifier } from './chat/verifier.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
@@ -14,6 +15,7 @@ seedDevAdmin();
 startWorker();
 // Load the local reranker in the background so the first question doesn't wait for it.
 warmUpReranker();
+warmUpVerifier();
 
 const app = express();
 
@@ -33,7 +35,7 @@ app.use('/api/chat', chatRouter);
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
     db.prepare('SELECT 1').get();
-    res.json({ ok: true, db: true, ai: aiStatus, reranker: rerankerStatus(), missingKeys: missingAiKeys() });
+    res.json({ ok: true, db: true, ai: aiStatus, reranker: rerankerStatus(), verifier: verifierStatus(), missingKeys: missingAiKeys() });
   } catch (err) {
     next(err);
   }
