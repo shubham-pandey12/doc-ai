@@ -8,7 +8,7 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from 'react';
-import { useRouter } from 'next/navigation';
+import { AppHeader } from '@/components/AppHeader';
 import { apiFetch } from '@/lib/api';
 import { useUser } from '@/lib/useUser';
 
@@ -55,7 +55,6 @@ function StatusBadge({ status }: { status: DocumentItem['status'] }) {
 }
 
 export default function DocumentsPage() {
-  const router = useRouter();
   const { user, loading: authLoading } = useUser();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -65,7 +64,6 @@ export default function DocumentsPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
-  const [loggingOut, setLoggingOut] = useState(false);
 
   const fetchDocuments = useCallback(async () => {
     try {
@@ -172,15 +170,6 @@ export default function DocumentsPage() {
     }
   }
 
-  async function handleLogout() {
-    setLoggingOut(true);
-    try {
-      await apiFetch<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
-    } finally {
-      router.replace('/login');
-    }
-  }
-
   if (authLoading || !user) {
     return (
       <main className="flex min-h-screen items-center justify-center p-6">
@@ -191,24 +180,7 @@ export default function DocumentsPage() {
 
   return (
     <div className="min-h-screen bg-neutral-50">
-      <header className="border-b border-neutral-200 bg-white">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-4">
-          <span className="text-base font-semibold tracking-tight text-neutral-900">
-            ViralLens Docs
-          </span>
-          <div className="flex items-center gap-4">
-            <span className="text-sm text-neutral-600">{user.email}</span>
-            <button
-              type="button"
-              onClick={handleLogout}
-              disabled={loggingOut}
-              className="rounded-lg border border-neutral-300 px-3 py-1.5 text-sm font-medium text-neutral-700 hover:bg-neutral-100 disabled:opacity-50"
-            >
-              {loggingOut ? 'Logging out...' : 'Logout'}
-            </button>
-          </div>
-        </div>
-      </header>
+      <AppHeader email={user.email} />
 
       <main className="mx-auto max-w-4xl space-y-6 px-6 py-8">
         <div>
