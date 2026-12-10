@@ -1,0 +1,13 @@
+ViralLens Docs — Sprint 14 Meeting Notes
+Date: March 18, 2026
+Attendees: Maya (PM), Devon (Backend), Priya (Frontend), Alex (Security)
+
+Key Decisions:
+1. Launch v1 with PDF and TXT support only; defer DOCX and OCR for scanned PDFs to v2.
+2. Keep retrieval strict: if cosine similarity is below MIN_SCORE, respond "Not found in your documents".
+3. Re-uploading a file with the same filename must replace the previous document atomically so stale answers never appear.
+
+Action Items:
+- Devon: finish position-aware PDF table extraction and chunking tests by Friday.
+- Priya: add drag-and-drop upload with replace confirmation dialog on /documents.
+- Alex: verify cross-user isolation tests for documents and chunks.
