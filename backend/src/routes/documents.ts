@@ -5,6 +5,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { requireAuth } from '../auth.js';
 import { UPLOADS_DIR, db } from '../db.js';
+import { processDocument } from '../ingest/process.js';
 
 const router = Router();
 
@@ -170,6 +171,12 @@ router.post(
           error: null,
           createdAt,
         },
+      });
+
+      setImmediate(() => {
+        void processDocument(docId, userId).catch((bgErr) => {
+          console.error('[ingest] unhandled background error:', bgErr);
+        });
       });
     } catch (err) {
       if (newStoredPath) {
