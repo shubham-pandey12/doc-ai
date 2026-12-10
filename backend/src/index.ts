@@ -3,6 +3,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
 import { db } from './db.js';
+import authRouter from './routes/auth.js';
 
 const app = express();
 
@@ -14,6 +15,8 @@ app.use(
 );
 app.use(express.json());
 app.use(cookieParser());
+
+app.use('/api/auth', authRouter);
 
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
