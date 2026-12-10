@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { apiFetch } from '@/lib/api';
@@ -10,14 +10,27 @@ interface AuthFormProps {
   mode: 'login' | 'signup';
 }
 
+interface DevCredentials {
+  email: string;
+  password: string;
+}
+
 export function AuthForm({ mode }: AuthFormProps) {
   const router = useRouter();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [devCredentials, setDevCredentials] = useState<DevCredentials | null>(null);
 
   const isSignup = mode === 'signup';
+
+  useEffect(() => {
+    if (isSignup) return;
+    apiFetch<{ credentials: DevCredentials | null }>('/api/auth/dev-credentials')
+      .then((data) => setDevCredentials(data.credentials))
+      .catch(() => setDevCredentials(null));
+  }, [isSignup]);
   const title = isSignup ? 'Create an account' : 'Sign in';
   const submitLabel = isSignup ? 'Sign up' : 'Sign in';
   const endpoint = isSignup ? '/api/auth/signup' : '/api/auth/login';
@@ -117,6 +130,33 @@ export function AuthForm({ mode }: AuthFormProps) {
             </>
           )}
         </p>
+
+        {devCredentials && (
+          <div className="mt-5 rounded-lg border border-dashed border-amber-300 bg-amber-50 px-4 py-3 text-sm">
+            <p className="font-medium text-amber-900">Development login</p>
+            <dl className="mt-2 space-y-1.5 text-amber-900">
+              <div>
+                <dt className="text-xs text-amber-700">Email</dt>
+                <dd className="font-mono text-xs">{devCredentials.email}</dd>
+              </div>
+              <div>
+                <dt className="text-xs text-amber-700">Password</dt>
+                <dd className="font-mono text-xs">{devCredentials.password}</dd>
+              </div>
+            </dl>
+            <button
+              type="button"
+              onClick={() => {
+                setEmail(devCredentials.email);
+                setPassword(devCredentials.password);
+              }}
+              className="mt-3 w-full rounded-md border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+            >
+              Fill in
+            </button>
+            <p className="mt-2 text-xs text-amber-700">Shown only in development.</p>
+          </div>
+        )}
       </div>
     </main>
   );

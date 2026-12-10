@@ -9,8 +9,10 @@ import {
   type KeyboardEvent,
 } from 'react';
 import Link from 'next/link';
+import { AiStatusBanner } from '@/components/AiStatusBanner';
 import { AppHeader } from '@/components/AppHeader';
 import { apiFetch } from '@/lib/api';
+import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
 
 interface CitationSource {
@@ -209,6 +211,7 @@ function AssistantMessageCard({ message }: { message: ChatMessage }) {
 
 export default function ChatPage() {
   const { user, loading: authLoading } = useUser();
+  const aiStatus = useAiStatus();
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [readyDocs, setReadyDocs] = useState<DocumentOption[]>([]);
@@ -337,6 +340,9 @@ export default function ChatPage() {
       <AppHeader email={user.email} />
 
       <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-6">
+        <div className="mb-4 empty:hidden">
+          <AiStatusBanner status={aiStatus} />
+        </div>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold tracking-tight text-neutral-900">

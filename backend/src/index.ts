@@ -1,13 +1,15 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
-import { config } from './config.js';
+import { aiStatus, config, missingAiKeys } from './config.js';
 import { db, markInterruptedProcessing } from './db.js';
+import { seedDevAdmin } from './devAdmin.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
 
 markInterruptedProcessing();
+seedDevAdmin();
 
 const app = express();
 
@@ -27,7 +29,7 @@ app.use('/api/chat', chatRouter);
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
     db.prepare('SELECT 1').get();
-    res.json({ ok: true, db: true });
+    res.json({ ok: true, db: true, ai: aiStatus, missingKeys: missingAiKeys() });
   } catch (err) {
     next(err);
   }
@@ -44,4 +46,10 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 app.listen(config.PORT, () => {
   console.log(`Backend listening on http://localhost:${config.PORT}`);
+  const missing = missingAiKeys();
+  if (missing.length > 0) {
+    console.warn(
+      `[config] Missing ${missing.join(', ')} in .env — uploads and chat are disabled until set (restart after editing .env).`,
+    );
+  }
 });

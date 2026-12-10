@@ -6,3 +6,4 @@ dist
 data/
 *.log
 frontend/next-env.d.ts
+*.tsbuildinfo

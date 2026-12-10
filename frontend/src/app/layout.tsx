@@ -12,8 +12,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
-      <body className="min-h-screen bg-neutral-50 text-neutral-900 antialiased">
+    // Browser extensions (e.g. Bitdefender's bis_* attributes) inject attributes before hydration.
+    <html lang="en" suppressHydrationWarning>
+      <body className="min-h-screen bg-neutral-50 text-neutral-900 antialiased" suppressHydrationWarning>
         {children}
       </body>
     </html>

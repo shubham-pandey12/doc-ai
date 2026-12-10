@@ -8,8 +8,10 @@ import {
   type ChangeEvent,
   type DragEvent,
 } from 'react';
+import { AiStatusBanner } from '@/components/AiStatusBanner';
 import { AppHeader } from '@/components/AppHeader';
 import { apiFetch } from '@/lib/api';
+import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
 
 interface DocumentItem {
@@ -56,7 +58,10 @@ function StatusBadge({ status }: { status: DocumentItem['status'] }) {
 
 export default function DocumentsPage() {
   const { user, loading: authLoading } = useUser();
+  const aiStatus = useAiStatus();
+  const uploadsDisabled = aiStatus !== null && !aiStatus.embeddings;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
 
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [docsLoading, setDocsLoading] = useState(true);
@@ -144,9 +149,25 @@ export default function DocumentsPage() {
   function handleDrop(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setDragging(false);
+    if (uploadsDisabled) return;
     const file = e.dataTransfer.files?.[0];
     if (file) {
       void handleFile(file);
+    }
+  }
+
+  async function handleRetry(doc: DocumentItem) {
+    setError('');
+    setRetryingId(doc.id);
+    try {
+      const data = await apiFetch<{ document: DocumentItem }>(`/api/documents/${doc.id}/retry`, {
+        method: 'POST',
+      });
+      setDocuments((prev) => prev.map((d) => (d.id === doc.id ? data.document : d)));
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Retry failed');
+    } finally {
+      setRetryingId(null);
     }
   }
 
@@ -192,6 +213,8 @@ export default function DocumentsPage() {
           </p>
         </div>
 
+        <AiStatusBanner status={aiStatus} />
+
         <div
           onDragOver={handleDragOver}
           onDragLeave={handleDragLeave}
@@ -207,16 +230,20 @@ export default function DocumentsPage() {
             type="file"
             accept=".pdf,.txt"
             onChange={handleFileChange}
-            disabled={uploading}
+            disabled={uploading || uploadsDisabled}
             className="hidden"
           />
           <p className="text-sm font-medium text-neutral-800">
-            {uploading ? 'Uploading document…' : 'Drag and drop a PDF or TXT file here'}
+            {uploadsDisabled
+              ? 'Uploads are disabled until the AI keys are configured'
+              : uploading
+                ? 'Uploading document…'
+                : 'Drag and drop a PDF or TXT file here'}
           </p>
           <p className="mt-1 text-xs text-neutral-500">or</p>
           <button
             type="button"
-            disabled={uploading}
+            disabled={uploading || uploadsDisabled}
             onClick={() => fileInputRef.current?.click()}
             className="mt-3 inline-flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -275,6 +302,18 @@ export default function DocumentsPage() {
                       )}
                     </div>
 
+                    <div className="flex shrink-0 items-center gap-2">
+                    {doc.status === 'failed' && (
+                      <button
+                        type="button"
+                        onClick={() => handleRetry(doc)}
+                        disabled={retryingId === doc.id || uploadsDisabled}
+                        title={uploadsDisabled ? 'Configure the AI keys first' : 'Process this file again'}
+                        className="rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {retryingId === doc.id ? 'Retrying…' : 'Retry'}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleDelete(doc)}
@@ -283,6 +322,7 @@ export default function DocumentsPage() {
                     >
                       {deletingId === doc.id ? 'Deleting…' : 'Delete'}
                     </button>
+                    </div>
                   </div>
                 </li>
               ))}

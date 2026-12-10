@@ -6,9 +6,10 @@ import {
   TOKEN_COOKIE_NAME,
   getClearCookieOptions,
   getCookieOptions,
-  requireAuth,
+  getUserIdFromRequest,
   signToken,
 } from '../auth.js';
+import { devAdmin } from '../config.js';
 import { db } from '../db.js';
 
 const router = Router();
@@ -125,14 +126,22 @@ router.post('/logout', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-router.get('/me', requireAuth, (req: Request, res: Response, next: NextFunction) => {
+router.get('/dev-credentials', (_req: Request, res: Response) => {
+  res.json({ credentials: devAdmin });
+});
+
+// Logged-out is a normal state here, so answer 200 { user: null } instead of 401.
+router.get('/me', (req: Request, res: Response, next: NextFunction) => {
   try {
-    const user = db
-      .prepare('SELECT id, email FROM users WHERE id = ?')
-      .get(req.userId!) as PublicUserRow | undefined;
+    const userId = getUserIdFromRequest(req);
+    const user = userId
+      ? (db.prepare('SELECT id, email FROM users WHERE id = ?').get(userId) as
+          | PublicUserRow
+          | undefined)
+      : undefined;
 
     if (!user) {
-      res.status(401).json({ error: 'Not authenticated' });
+      res.json({ user: null });
       return;
     }
 

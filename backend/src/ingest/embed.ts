@@ -1,21 +1,22 @@
-import OpenAI from 'openai';
+import { GoogleGenAI } from '@google/genai';
 import { config } from '../config.js';
 import { UserFacingError } from './extract.js';
 
-const EMBEDDING_MODEL = 'text-embedding-3-small';
 const BATCH_SIZE = 100;
 const MAX_RETRIES = 3;
 
-let openaiClient: OpenAI | null = null;
+type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
-function getClient(): OpenAI {
-  if (!config.OPENAI_API_KEY) {
-    throw new UserFacingError('Server is missing OPENAI_API_KEY');
+let client: GoogleGenAI | null = null;
+
+function getClient(): GoogleGenAI {
+  if (!config.GEMINI_API_KEY) {
+    throw new UserFacingError('Server is missing GEMINI_API_KEY');
   }
-  if (!openaiClient) {
-    openaiClient = new OpenAI({ apiKey: config.OPENAI_API_KEY });
+  if (!client) {
+    client = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
   }
-  return openaiClient;
+  return client;
 }
 
 function isRetryableError(err: unknown): boolean {
@@ -27,33 +28,36 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function embedBatch(client: OpenAI, input: string[]): Promise<number[][]> {
+async function embedBatch(ai: GoogleGenAI, input: string[], taskType: TaskType): Promise<number[][]> {
   let attempt = 0;
   while (true) {
     try {
-      const response = await client.embeddings.create({
-        model: EMBEDDING_MODEL,
-        input,
+      const response = await ai.models.embedContent({
+        model: config.GEMINI_EMBEDDING_MODEL,
+        contents: input,
+        config: { taskType, outputDimensionality: config.GEMINI_EMBEDDING_DIM },
       });
-      return response.data.map((item) => item.embedding);
+      const vectors = (response.embeddings ?? []).map((e) => e.values ?? []);
+      if (vectors.length !== input.length || vectors.some((v) => v.length === 0)) {
+        throw new Error(`Gemini returned ${vectors.length} embeddings for ${input.length} inputs`);
+      }
+      return vectors;
     } catch (err) {
       attempt++;
       if (attempt > MAX_RETRIES || !isRetryableError(err)) {
         throw err;
       }
-      const delayMs = 500 * Math.pow(2, attempt - 1);
-      await sleep(delayMs);
+      await sleep(500 * Math.pow(2, attempt - 1));
     }
   }
 }
 
 export async function embedTexts(texts: string[]): Promise<Buffer[]> {
-  const client = getClient();
+  const ai = getClient();
   const buffers: Buffer[] = [];
 
   for (let i = 0; i < texts.length; i += BATCH_SIZE) {
-    const batch = texts.slice(i, i + BATCH_SIZE);
-    const vectors = await embedBatch(client, batch);
+    const vectors = await embedBatch(ai, texts.slice(i, i + BATCH_SIZE), 'RETRIEVAL_DOCUMENT');
     for (const vec of vectors) {
       buffers.push(Buffer.from(new Float32Array(vec).buffer));
     }
@@ -63,11 +67,6 @@ export async function embedTexts(texts: string[]): Promise<Buffer[]> {
 }
 
 export async function embedQuery(text: string): Promise<Float32Array> {
-  const client = getClient();
-  const vectors = await embedBatch(client, [text]);
-  const vec = vectors[0];
-  if (!vec) {
-    throw new Error('Empty embedding response');
-  }
-  return new Float32Array(vec);
+  const [vec] = await embedBatch(getClient(), [text], 'RETRIEVAL_QUERY');
+  return new Float32Array(vec!);
 }

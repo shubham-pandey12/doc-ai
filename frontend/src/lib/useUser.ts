@@ -23,11 +23,15 @@ export function useUser(options: UseUserOptions = {}) {
   useEffect(() => {
     let cancelled = false;
 
-    apiFetch<{ user: User }>('/api/auth/me')
+    apiFetch<{ user: User | null }>('/api/auth/me')
       .then((data) => {
         if (cancelled) return;
         setUser(data.user);
         setLoading(false);
+        if (!data.user) {
+          if (redirectToLogin) router.replace('/login');
+          return;
+        }
         if (redirectIfAuthenticated) {
           router.replace(redirectIfAuthenticated);
         }

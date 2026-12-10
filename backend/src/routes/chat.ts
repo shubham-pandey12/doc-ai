@@ -9,6 +9,7 @@ import {
   type StoredCitationsPayload,
 } from '../chat/citations.js';
 import { retrievePassages } from '../chat/retrieve.js';
+import { missingAiKeys } from '../config.js';
 import { db } from '../db.js';
 
 const router = Router();
@@ -37,6 +38,14 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     const parsed = chatBodySchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid input' });
+      return;
+    }
+
+    const missing = missingAiKeys();
+    if (missing.length > 0) {
+      res.status(503).json({
+        error: `Chat is disabled: the server is missing ${missing.join(' and ')}. Add ${missing.length > 1 ? 'them' : 'it'} to .env and restart.`,
+      });
       return;
     }
 

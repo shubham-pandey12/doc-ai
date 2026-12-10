@@ -39,22 +39,26 @@ export function signToken(userId: string): string {
   });
 }
 
-export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+export function getUserIdFromRequest(req: Request): string | null {
   const token = req.cookies?.[TOKEN_COOKIE_NAME];
-  if (typeof token !== 'string' || !token) {
-    res.status(401).json({ error: 'Not authenticated' });
-    return;
-  }
-
+  if (typeof token !== 'string' || !token) return null;
   try {
     const payload = jwt.verify(token, config.JWT_SECRET, { algorithms: ['HS256'] });
     if (typeof payload !== 'object' || payload === null || typeof payload.sub !== 'string') {
-      res.status(401).json({ error: 'Not authenticated' });
-      return;
+      return null;
     }
-    req.userId = payload.sub;
-    next();
+    return payload.sub;
   } catch {
-    res.status(401).json({ error: 'Not authenticated' });
+    return null;
   }
+}
+
+export function requireAuth(req: Request, res: Response, next: NextFunction): void {
+  const userId = getUserIdFromRequest(req);
+  if (!userId) {
+    res.status(401).json({ error: 'Not authenticated' });
+    return;
+  }
+  req.userId = userId;
+  next();
 }

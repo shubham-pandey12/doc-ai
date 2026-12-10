@@ -19,7 +19,7 @@ Users sign up, upload their own documents and chat with them. Answers come **onl
 - **Backend**: Express and TypeScript, port 4000
 - **Database**: SQLite via Node's built-in `node:sqlite` (no native build, no Docker). The file lives at `data/app.db`
 - **Files**: `data/uploads/<userId>/<random-id>.<ext>`
-- **Embeddings**: OpenAI `text-embedding-3-small`
+- **Embeddings**: Google Gemini `gemini-embedding-001` (1536 dimensions). Chunks are embedded as `RETRIEVAL_DOCUMENT` and questions as `RETRIEVAL_QUERY`
 - **Answers**: Claude (Anthropic API)
 - **Run**: `npm install` then `npm run dev`, which starts both apps
 
@@ -50,7 +50,7 @@ Deleting a document cascades to its chunks (`ON DELETE CASCADE`, with `PRAGMA fo
      - About 800 characters with roughly 150 characters of overlap.
      - Split at paragraph and line boundaries and never mid-row.
      - Each chunk keeps its page number.
-   - **Embed** in batches (OpenAI).
+   - **Embed** in batches of up to 100 (Gemini).
    - **Store** all chunks in one transaction.
    - **Summarise** the first chunks into 3 lines with Claude.
    - Set the status to `ready`, or to `failed` with the error.
@@ -96,6 +96,6 @@ GET  /api/chat/history
 
 - PDF table detection is heuristic.
 - The `MIN_SCORE` threshold is tuned on our own test documents.
-- Document text is sent to OpenAI and Anthropic.
+- Document text is sent to Google (Gemini) and Anthropic.
 - In-memory similarity search is fine per user but not at large scale. At scale we'd move to Postgres and pgvector.
 - Prompt injection inside documents is reduced but not eliminated.

@@ -5,6 +5,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { requireAuth } from '../auth.js';
 import { scrubDocumentCitations } from '../chat/citations.js';
+import { aiStatus } from '../config.js';
 import { UPLOADS_DIR, db } from '../db.js';
 import { processDocument } from '../ingest/process.js';
 
@@ -74,6 +75,15 @@ router.get('/', (req: Request, res: Response, next: NextFunction) => {
 
 router.post(
   '/',
+  (_req: Request, res: Response, next: NextFunction) => {
+    if (!aiStatus.embeddings) {
+      res.status(503).json({
+        error: 'Uploads are disabled: the server is missing GEMINI_API_KEY. Add it to .env and restart.',
+      });
+      return;
+    }
+    next();
+  },
   (req: Request, res: Response, next: NextFunction) => {
     upload.single('file')(req, res, (err: unknown) => {
       if (err instanceof multer.MulterError) {
@@ -188,6 +198,62 @@ router.post(
     }
   },
 );
+
+router.post('/:id/retry', (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = req.userId!;
+    const doc = db
+      .prepare(
+        `SELECT id, filename, status, pages, summary, error, created_at, stored_path
+         FROM documents WHERE id = ? AND user_id = ?`,
+      )
+      .get(req.params.id, userId) as (DocumentRow & { stored_path: string }) | undefined;
+
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+    if (doc.status !== 'failed') {
+      res.status(409).json({ error: 'Only failed documents can be retried' });
+      return;
+    }
+    if (!aiStatus.embeddings) {
+      res.status(503).json({
+        error: 'Cannot retry: the server is missing GEMINI_API_KEY. Add it to .env and restart.',
+      });
+      return;
+    }
+    if (!fs.existsSync(doc.stored_path)) {
+      res.status(410).json({ error: 'The original file is no longer available. Please upload it again.' });
+      return;
+    }
+
+    db.exec('BEGIN');
+    try {
+      db.prepare('DELETE FROM chunks WHERE document_id = ? AND user_id = ?').run(doc.id, userId);
+      db.prepare(
+        `UPDATE documents SET status = 'processing', error = NULL, summary = NULL, pages = NULL
+         WHERE id = ? AND user_id = ?`,
+      ).run(doc.id, userId);
+      db.exec('COMMIT');
+    } catch (dbErr) {
+      db.exec('ROLLBACK');
+      throw dbErr;
+    }
+
+    res.json({
+      document: serializeDocument({ ...doc, status: 'processing', error: null, summary: null, pages: null }),
+    });
+
+    setImmediate(() => {
+      void processDocument(doc.id, userId).catch((bgErr) => {
+        console.error('[ingest] unhandled background error:', bgErr);
+      });
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 router.delete('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
