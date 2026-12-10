@@ -1,245 +1,107 @@
 'use client';
 
 import {
+  Suspense,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
 import Link from 'next/link';
+import { useSearchParams } from 'next/navigation';
+import {
+  AlertCircle,
+  ArrowUp,
+  BookOpen,
+  FileText,
+  Loader2,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { AiStatusBanner } from '@/components/AiStatusBanner';
-import { AppHeader } from '@/components/AppHeader';
+import { ConfirmModal } from '@/components/ConfirmModal';
+import { FileTypeBadge } from '@/components/DocumentBadges';
+import { useToast } from '@/components/ToastProvider';
+import { WorkspaceShell } from '@/components/WorkspaceShell';
+import { MessageCard } from '@/components/chat/MessageCard';
+import { SourceInspectorPanel } from '@/components/chat/SourceInspectorPanel';
 import { apiFetch } from '@/lib/api';
+import type { ChatMessage, DocumentItem } from '@/lib/types';
 import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
 
-interface CitationSource {
-  n: number;
-  documentId: string;
-  filename: string;
-  page: number | null;
-  pageEnd?: number | null;
-  section?: string;
-  excerpt: string | null;
-  deleted?: boolean;
-  score?: number;
-}
+const SUGGESTED_PROMPTS = [
+  'Summarize the key policies and guidelines in my documents.',
+  'What specific numbers, limits, or deadlines are mentioned?',
+  'List the main sections covered across my uploaded files.',
+];
 
-interface ChatMessage {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  sources: CitationSource[];
-  notFound: boolean;
-  closestMatches?: CitationSource[];
-  createdAt?: number;
-}
-
-interface DocumentOption {
-  id: string;
-  filename: string;
-  status: 'processing' | 'ready' | 'failed';
-}
-
-function AssistantContent({
-  content,
-  validNumbers,
-  onClickChip,
-}: {
-  content: string;
-  validNumbers: Set<number>;
-  onClickChip: (n: number) => void;
-}) {
-  const parts = content.split(/(\[\d+\])/g);
-  return (
-    <div className="whitespace-pre-wrap text-sm leading-relaxed">
-      {parts.map((part, idx) => {
-        const match = /^\[(\d+)\]$/.exec(part);
-        if (match) {
-          const n = Number(match[1]);
-          if (validNumbers.has(n)) {
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => onClickChip(n)}
-                className="mx-0.5 inline-flex items-center rounded bg-neutral-200 px-1.5 py-0.5 align-baseline text-xs font-semibold text-neutral-800 hover:bg-neutral-900 hover:text-white"
-                title={`View source [${n}]`}
-              >
-                [{n}]
-              </button>
-            );
-          }
-        }
-        return <span key={idx}>{part}</span>;
-      })}
-    </div>
-  );
-}
-
-function AssistantMessageCard({ message }: { message: ChatMessage }) {
-  const [expandedSources, setExpandedSources] = useState<Set<number>>(new Set());
-  const [highlightedSource, setHighlightedSource] = useState<number | null>(null);
-  const [showClosest, setShowClosest] = useState(false);
-
-  const validNumbers = new Set(message.sources.map((s) => s.n));
-
-  function toggleSource(n: number) {
-    setExpandedSources((prev) => {
-      const next = new Set(prev);
-      if (next.has(n)) {
-        next.delete(n);
-      } else {
-        next.add(n);
-      }
-      return next;
-    });
-  }
-
-  function handleChipClick(n: number) {
-    setExpandedSources((prev) => new Set(prev).add(n));
-    setHighlightedSource(n);
-  }
-
-  return (
-    <div
-      className={`max-w-[85%] rounded-2xl border px-4 py-3 shadow-xs ${
-        message.notFound
-          ? 'border-amber-200 bg-amber-50/70 text-amber-950'
-          : 'border-neutral-200 bg-white text-neutral-900'
-      }`}
-    >
-      <AssistantContent
-        content={message.content}
-        validNumbers={validNumbers}
-        onClickChip={handleChipClick}
-      />
-
-      {message.sources.length > 0 && (
-        <div className="mt-3 border-t border-neutral-100 pt-2.5">
-          <p className="text-xs font-medium uppercase tracking-wide text-neutral-500">
-            Sources
-          </p>
-          <ul className="mt-1.5 space-y-1.5">
-            {message.sources.map((src) => {
-              const isExpanded = expandedSources.has(src.n);
-              const isHighlighted = highlightedSource === src.n;
-              return (
-                <li
-                  key={`${src.n}-${src.documentId}`}
-                  className={`rounded-lg border px-2.5 py-1.5 text-xs transition-colors ${
-                    isHighlighted
-                      ? 'border-neutral-900 bg-neutral-50'
-                      : 'border-neutral-200 bg-neutral-50/50'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => toggleSource(src.n)}
-                    className="flex w-full items-center justify-between gap-2 text-left"
-                  >
-                    <span className="font-medium text-neutral-800">
-                      <span className="mr-1.5 inline-block rounded bg-neutral-200 px-1 py-0.5 text-[11px] font-semibold text-neutral-800">
-                        [{src.n}]
-                      </span>
-                      {src.filename}
-                      {src.section ? ` · ${src.section}` : ''}
-                    {src.page != null ? (src.pageEnd != null && src.pageEnd !== src.page ? ` · pages ${src.page}–${src.pageEnd}` : ` · page ${src.page}`) : ''}
-                    </span>
-                    <span className="shrink-0 text-[11px] text-neutral-500">
-                      {src.deleted ? 'Deleted' : isExpanded ? 'Hide' : 'Excerpt'}
-                    </span>
-                  </button>
-
-                  {isExpanded && (
-                    <div className="mt-2 border-t border-neutral-200 pt-2">
-                      {src.deleted || src.excerpt === null ? (
-                        <p className="italic text-neutral-400">Source deleted</p>
-                      ) : (
-                        <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-neutral-700">
-                          {src.excerpt}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
-
-      {message.notFound && message.closestMatches && message.closestMatches.length > 0 && (
-        <div className="mt-3 border-t border-amber-200/80 pt-2">
-          <button
-            type="button"
-            onClick={() => setShowClosest((v) => !v)}
-            className="text-xs font-medium text-amber-800 underline hover:text-amber-950"
-          >
-            {showClosest
-              ? 'Hide closest matches'
-              : `Closest matches (${message.closestMatches.length})`}
-          </button>
-
-          {showClosest && (
-            <ul className="mt-2 space-y-1.5">
-              {message.closestMatches.map((m, i) => (
-                <li
-                  key={`${m.documentId}-${i}`}
-                  className="rounded-lg border border-amber-200 bg-white px-2.5 py-2 text-xs text-neutral-700"
-                >
-                  <div className="font-medium text-neutral-800">
-                    {m.filename}
-                    {m.section ? ` · ${m.section}` : ''}
-                    {m.page != null ? (m.pageEnd != null && m.pageEnd !== m.page ? ` · pages ${m.page}–${m.pageEnd}` : ` · page ${m.page}`) : ''}
-                    {typeof m.score === 'number' ? ` (score ${m.score.toFixed(2)})` : ''}
-                  </div>
-                  {m.deleted || m.excerpt === null ? (
-                    <p className="mt-1 italic text-neutral-400">Source deleted</p>
-                  ) : (
-                    <pre className="mt-1 whitespace-pre-wrap font-sans text-xs leading-relaxed text-neutral-600">
-                      {m.excerpt}
-                    </pre>
-                  )}
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-export default function ChatPage() {
+function ChatWorkspaceInner() {
   const { user, loading: authLoading } = useUser();
   const aiStatus = useAiStatus();
+  const { toast } = useToast();
+  const searchParams = useSearchParams();
+  const initialDocParam = searchParams.get('doc');
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [readyDocs, setReadyDocs] = useState<DocumentOption[]>([]);
+  const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
-  const [filterOpen, setFilterOpen] = useState(false);
+  const [docParamApplied, setDocParamApplied] = useState(false);
 
   const [initialLoading, setInitialLoading] = useState(true);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
   const [error, setError] = useState('');
+  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
+
+  // Right Source Inspector state
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<'citations' | 'documents'>('citations');
+  const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
+  const [activeCitation, setActiveCitation] = useState<number | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const readyDocs = useMemo(
+    () => documents.filter((d) => d.status === 'ready'),
+    [documents],
+  );
+  const processingDocs = useMemo(
+    () => documents.filter((d) => d.status === 'processing'),
+    [documents],
+  );
 
   const loadInitialData = useCallback(async () => {
     try {
       const [docsRes, historyRes] = await Promise.all([
-        apiFetch<{ documents: DocumentOption[] }>('/api/documents'),
+        apiFetch<{ documents: DocumentItem[] }>('/api/documents'),
         apiFetch<{ messages: ChatMessage[] }>('/api/chat/history'),
       ]);
-      setReadyDocs(docsRes.documents.filter((d) => d.status === 'ready'));
+      setDocuments(docsRes.documents);
       setMessages(historyRes.messages);
+
+      // Default right inspector to latest assistant message with citations
+      const latestCited = [...historyRes.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && m.sources.length > 0);
+      if (latestCited) {
+        setSelectedMessageId(latestCited.id);
+        setActiveCitation(latestCited.sources[0]?.n ?? null);
+      }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to load chat');
+      setError(err instanceof Error ? err.message : 'Failed to load workspace');
     } finally {
       setInitialLoading(false);
     }
@@ -250,21 +112,98 @@ export default function ChatPage() {
     void loadInitialData();
   }, [user, loadInitialData]);
 
+  // Apply ?doc=<id> scope once documents load
+  useEffect(() => {
+    if (docParamApplied || !initialDocParam || readyDocs.length === 0) return;
+    const match = readyDocs.find((d) => d.id === initialDocParam);
+    if (match) {
+      setSelectedDocIds([match.id]);
+    }
+    setDocParamApplied(true);
+  }, [docParamApplied, initialDocParam, readyDocs]);
+
+  // Poll documents while any are still processing
+  useEffect(() => {
+    if (!user || processingDocs.length === 0) return;
+    const interval = setInterval(() => {
+      apiFetch<{ documents: DocumentItem[] }>('/api/documents')
+        .then((res) => setDocuments(res.documents))
+        .catch(() => {});
+    }, 2500);
+    return () => clearInterval(interval);
+  }, [user, processingDocs.length]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, sending]);
+  }, [messages.length, sending]);
 
-  function toggleDocFilter(id: string) {
-    setSelectedDocIds((prev) =>
-      prev.includes(id) ? prev.filter((d) => d !== id) : [...prev, id],
-    );
+  // Close mobile inspector on Escape
+  useEffect(() => {
+    if (!mobileInspectorOpen) return;
+    function onKey(e: KeyboardEvent | globalThis.KeyboardEvent) {
+      if (e.key === 'Escape') setMobileInspectorOpen(false);
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileInspectorOpen]);
+
+  // Auto-resize composer textarea
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+  }, [input]);
+
+  const activeMessage = useMemo(() => {
+    if (selectedMessageId) {
+      const found = messages.find((m) => m.id === selectedMessageId);
+      if (found) return found;
+    }
+    return [...messages]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.sources.length > 0);
+  }, [messages, selectedMessageId]);
+
+  const activeSources = activeMessage?.sources ?? [];
+
+  function toggleDocScope(id: string) {
+    setSelectedDocIds((prev) => {
+      // If currently "all" (empty array), clicking a checked box means "uncheck this one"
+      if (prev.length === 0) {
+        const remaining = readyDocs.filter((d) => d.id !== id).map((d) => d.id);
+        return remaining.length === 0 ? [] : remaining;
+      }
+      if (prev.includes(id)) {
+        return prev.filter((d) => d !== id);
+      }
+      const next = [...prev, id];
+      return next.length === readyDocs.length ? [] : next;
+    });
   }
 
-  async function submitQuestion() {
-    const trimmed = input.trim();
-    if (!trimmed || sending) return;
+  function handleInspectCitation(message: ChatMessage, citationNumber: number) {
+    setSelectedMessageId(message.id);
+    setActiveCitation(citationNumber);
+    setInspectorTab('citations');
+    setInspectorOpen(true);
+    setMobileInspectorOpen(true);
+  }
+
+  function handleOpenSources(message: ChatMessage) {
+    setSelectedMessageId(message.id);
+    setActiveCitation(message.sources[0]?.n ?? null);
+    setInspectorTab('citations');
+    setInspectorOpen(true);
+    setMobileInspectorOpen(true);
+  }
+
+  async function submitQuestion(overrideText?: string) {
+    const trimmed = (overrideText ?? input).trim();
+    if (!trimmed || sending || readyDocs.length === 0) return;
 
     setError('');
+    setLastFailedQuestion(null);
     setSending(true);
 
     const optimisticUserMsg: ChatMessage = {
@@ -275,7 +214,7 @@ export default function ChatPage() {
       notFound: false,
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
-    setInput('');
+    if (!overrideText) setInput('');
 
     try {
       const body: { question: string; documentIds?: string[] } = {
@@ -291,8 +230,14 @@ export default function ChatPage() {
       });
 
       setMessages((prev) => [...prev, res.message]);
+      if (res.message.sources.length > 0) {
+        setSelectedMessageId(res.message.id);
+        setActiveCitation(res.message.sources[0]?.n ?? null);
+        setInspectorTab('citations');
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to send question');
+      setLastFailedQuestion(trimmed);
       setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
       setInput(trimmed);
     } finally {
@@ -312,13 +257,16 @@ export default function ChatPage() {
     }
   }
 
-  async function handleClearChat() {
-    if (!window.confirm('Clear all chat history? This cannot be undone.')) return;
+  async function confirmClearChat() {
     setClearing(true);
     setError('');
     try {
       await apiFetch<{ ok: boolean }>('/api/chat/history', { method: 'DELETE' });
       setMessages([]);
+      setSelectedMessageId(null);
+      setActiveCitation(null);
+      setClearModalOpen(false);
+      toast('Conversation cleared', 'info');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to clear chat');
     } finally {
@@ -328,185 +276,487 @@ export default function ChatPage() {
 
   if (authLoading || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center p-6">
-        <p className="text-sm text-neutral-500">Loading...</p>
+      <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
+        <div className="flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+          Loading workspace…
+        </div>
       </main>
     );
   }
 
-  const filterLabel =
-    selectedDocIds.length === 0
-      ? 'All documents'
-      : `${selectedDocIds.length} ${selectedDocIds.length === 1 ? 'document' : 'documents'} selected`;
+  const activeScopeCount =
+    selectedDocIds.length === 0 ? readyDocs.length : selectedDocIds.length;
+  const scopePillLabel =
+    readyDocs.length === 0
+      ? 'No ready documents'
+      : selectedDocIds.length === 0
+        ? `All ${readyDocs.length} ${readyDocs.length === 1 ? 'document' : 'documents'}`
+        : `${selectedDocIds.length} of ${readyDocs.length} selected`;
+
+  // Sidebar Active Context Document List
+  const sidebarContext = (
+    <div className="border-t border-[var(--border-default)] pt-4">
+      <div className="mb-2 flex items-center justify-between px-1">
+        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          Active Context
+        </span>
+        <span className="rounded-full bg-[var(--status-ready-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-ready-text)]">
+          {readyDocs.length} Ready
+        </span>
+      </div>
+
+      {readyDocs.length === 0 ? (
+        <p className="px-1 text-xs leading-relaxed text-[var(--text-muted)]">
+          {processingDocs.length > 0
+            ? `${processingDocs.length} ${processingDocs.length === 1 ? 'file is' : 'files are'} still processing…`
+            : 'Upload a PDF, TXT, or Markdown file to start querying.'}
+        </p>
+      ) : (
+        <>
+          <ul className="space-y-1">
+            {readyDocs.map((doc) => {
+              const checked =
+                selectedDocIds.length === 0 || selectedDocIds.includes(doc.id);
+              return (
+                <li key={doc.id}>
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 transition-colors hover:bg-[var(--bg-hover)]">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-600"
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <p
+                          className="truncate text-[12.5px] font-medium text-[var(--text-primary)]"
+                          title={doc.filename}
+                        >
+                          {doc.filename}
+                        </p>
+                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                          <FileTypeBadge filename={doc.filename} />
+                          {doc.pages != null && (
+                            <span>
+                              {doc.pages} {doc.pages === 1 ? 'page' : 'pages'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleDocScope(doc.id)}
+                      aria-label={`Include ${doc.filename} in search`}
+                      className="h-4 w-4 shrink-0 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                    />
+                  </label>
+                </li>
+              );
+            })}
+          </ul>
+
+          {selectedDocIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedDocIds([])}
+              className="mt-2 px-2 text-xs font-medium text-[var(--accent)] hover:underline"
+            >
+              Reset to all documents
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+
+  const mobileSourcesButton = (
+    <button
+      type="button"
+      onClick={() => setMobileInspectorOpen(true)}
+      className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+    >
+      <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+      <span>Sources</span>
+      {activeSources.length > 0 && (
+        <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.2 text-[11px] font-semibold text-[var(--accent)]">
+          {activeSources.length}
+        </span>
+      )}
+    </button>
+  );
 
   return (
-    <div className="flex min-h-screen flex-col bg-neutral-50">
-      <AppHeader email={user.email} />
-
-      <main className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-6">
-        <div className="mb-4 empty:hidden">
-          <AiStatusBanner status={aiStatus} />
-        </div>
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-neutral-900">
-              Chat with your documents
+    <WorkspaceShell
+      email={user.email}
+      sidebarExtra={sidebarContext}
+      docCount={documents.length}
+      mobileHeaderTitle="Grounded Q&A"
+      mobileHeaderRight={mobileSourcesButton}
+    >
+      {/* Center Chat Canvas */}
+      <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
+        {/* Desktop Workspace Top Bar */}
+        <header className="hidden h-14 shrink-0 items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-canvas)] px-6 lg:flex">
+          <div className="flex items-center gap-3">
+            <h1 className="font-serif text-xl font-medium tracking-tight text-[var(--text-primary)]">
+              Grounded Q&amp;A
             </h1>
-            <p className="text-xs text-neutral-500">
-              Answers are grounded strictly in your uploaded documents with citations.
-            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setInspectorTab('documents');
+                setInspectorOpen(true);
+                setMobileInspectorOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  readyDocs.length > 0 ? 'bg-emerald-600' : 'bg-amber-500'
+                }`}
+              />
+              {scopePillLabel}
+            </button>
           </div>
 
           <div className="flex items-center gap-2">
-            {readyDocs.length > 0 && (
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setFilterOpen((o) => !o)}
-                  className="rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50"
-                >
-                  Filter: {filterLabel}
-                </button>
-
-                {filterOpen && (
-                  <div className="absolute right-0 z-10 mt-1.5 w-64 rounded-xl border border-neutral-200 bg-white p-3 shadow-lg">
-                    <div className="mb-2 flex items-center justify-between">
-                      <span className="text-xs font-semibold text-neutral-700">
-                        Search in
-                      </span>
-                      {selectedDocIds.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedDocIds([])}
-                          className="text-xs text-neutral-500 underline hover:text-neutral-900"
-                        >
-                          Reset to all
-                        </button>
-                      )}
-                    </div>
-                    <ul className="max-h-48 space-y-1.5 overflow-y-auto">
-                      {readyDocs.map((doc) => (
-                        <li key={doc.id}>
-                          <label className="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-xs text-neutral-800 hover:bg-neutral-50">
-                            <input
-                              type="checkbox"
-                              checked={selectedDocIds.includes(doc.id)}
-                              onChange={() => toggleDocFilter(doc.id)}
-                              className="rounded border-neutral-300"
-                            />
-                            <span className="truncate">{doc.filename}</span>
-                          </label>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            )}
-
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={handleClearChat}
+                onClick={() => setClearModalOpen(true)}
                 disabled={clearing || sending}
-                className="rounded-lg border border-neutral-300 bg-white px-3 py-1.5 text-xs font-medium text-neutral-700 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
               >
-                {clearing ? 'Clearing…' : 'Clear chat'}
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear chat
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => {
+                setInspectorOpen((v) => !v);
+                setMobileInspectorOpen((v) => !v);
+              }}
+              aria-expanded={inspectorOpen}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)]"
+            >
+              {inspectorOpen ? (
+                <PanelRightClose className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+              )}
+              <span>Sources</span>
+              {activeSources.length > 0 && (
+                <span className="rounded bg-[var(--accent-soft)] px-1.5 text-[11px] font-semibold text-[var(--accent)]">
+                  {activeSources.length}
+                </span>
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Mobile Secondary Action Strip (Scope + Clear) */}
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2 lg:hidden">
+          <button
+            type="button"
+            onClick={() => {
+              setInspectorTab('documents');
+              setMobileInspectorOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-secondary)]"
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                readyDocs.length > 0 ? 'bg-emerald-600' : 'bg-amber-500'
+              }`}
+            />
+            {scopePillLabel}
+          </button>
+          {messages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setClearModalOpen(true)}
+              disabled={clearing || sending}
+              className="inline-flex items-center gap-1 text-xs font-medium text-[var(--text-secondary)] hover:text-red-600"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear
+            </button>
+          )}
+        </div>
+
+        {/* Scrollable Thread */}
+        <div className="vl-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
+            <AiStatusBanner status={aiStatus} />
+
+            {error && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{error}</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {lastFailedQuestion && (
+                    <button
+                      type="button"
+                      onClick={() => void submitQuestion(lastFailedQuestion)}
+                      className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Retry
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('');
+                      setLastFailedQuestion(null);
+                    }}
+                    aria-label="Dismiss error"
+                    className="rounded-md p-1 text-red-600 hover:bg-red-100"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {initialLoading ? (
+              <div className="space-y-4 py-4">
+                <div className="ml-auto h-12 w-2/3 animate-pulse rounded-2xl bg-[var(--bg-hover)]" />
+                <div className="h-40 w-full animate-pulse rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-default)]" />
+              </div>
+            ) : readyDocs.length === 0 && messages.length === 0 ? (
+              processingDocs.length > 0 ? (
+                <div className="my-10 flex flex-col items-center rounded-2xl border border-[var(--status-processing-border)] bg-[var(--status-processing-bg)] p-8 text-center">
+                  <Loader2 className="h-7 w-7 animate-spin text-amber-600" />
+                  <h2 className="mt-4 font-serif text-xl font-medium text-amber-950">
+                    Indexing your documents…
+                  </h2>
+                  <p className="mt-1.5 max-w-md text-sm text-amber-900/90">
+                    {processingDocs.length}{' '}
+                    {processingDocs.length === 1 ? 'document is' : 'documents are'} currently
+                    being extracted and embedded. You&apos;ll be able to ask questions as soon as
+                    status turns Ready.
+                  </p>
+                </div>
+              ) : (
+                <div className="my-10 flex flex-col items-center rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-10 text-center shadow-2xs">
+                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)] ring-1 ring-[var(--accent-border)]">
+                    <Upload className="h-5 w-5" />
+                  </span>
+                  <h2 className="mt-4 font-serif text-2xl font-medium text-[var(--text-primary)]">
+                    Upload your first document
+                  </h2>
+                  <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
+                    Add private PDF, TXT, or Markdown files to your workspace. Every answer is
+                    strictly grounded in your documents with verifiable page and section citations.
+                  </p>
+                  <Link
+                    href="/documents"
+                    className="mt-6 inline-flex h-10 items-center gap-2 rounded-lg bg-[var(--accent)] px-5 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"
+                  >
+                    <Upload className="h-4 w-4" />
+                    Open Document Library
+                  </Link>
+                </div>
+              )
+            ) : messages.length === 0 ? (
+              <div className="my-8 flex flex-col items-center text-center">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-text)]">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {activeScopeCount} {activeScopeCount === 1 ? 'document' : 'documents'} ready for Q&amp;A
+                </span>
+                <h2 className="mt-4 font-serif text-2xl font-medium text-[var(--text-primary)] sm:text-3xl">
+                  What would you like to verify?
+                </h2>
+                <p className="mt-2 max-w-lg text-sm leading-relaxed text-[var(--text-secondary)]">
+                  Ask in natural language. Answers include inline citations you can inspect side-by-side, and the system will say so if your documents don&apos;t contain the answer.
+                </p>
+
+                <div className="mt-6 grid w-full max-w-xl gap-2.5 text-left">
+                  {SUGGESTED_PROMPTS.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => void submitQuestion(prompt)}
+                      disabled={sending}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-left text-[13.5px] text-[var(--text-primary)] shadow-2xs transition-all hover:border-[var(--accent-border)] hover:bg-[var(--accent-soft)]/50 disabled:opacity-50"
+                    >
+                      <span>{prompt}</span>
+                      <ArrowUp className="h-4 w-4 shrink-0 rotate-45 text-[var(--text-muted)]" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              messages.map((msg) => (
+                <MessageCard
+                  key={msg.id}
+                  message={msg}
+                  isSelectedMessage={activeMessage?.id === msg.id}
+                  activeCitation={activeCitation}
+                  onInspectCitation={handleInspectCitation}
+                  onOpenSources={handleOpenSources}
+                />
+              ))
+            )}
+
+            {sending && (
+              <div className="flex justify-start">
+                <div className="inline-flex items-center gap-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-4 py-3 text-sm text-[var(--text-secondary)] shadow-2xs">
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                  <span>Searching passages and verifying citations…</span>
+                </div>
+              </div>
+            )}
+
+            <div ref={bottomRef} />
           </div>
         </div>
 
-        {error && (
-          <p role="alert" className="mb-4 rounded-lg bg-red-50 px-4 py-2.5 text-sm text-red-600">
-            {error}
-          </p>
-        )}
+        {/* Anchored Elevated Composer */}
+        <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3 sm:px-6 sm:py-4">
+          <form
+            onSubmit={handleFormSubmit}
+            className="mx-auto w-full max-w-3xl rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-2 shadow-sm transition-colors focus-within:border-[var(--accent)] focus-within:ring-1 focus-within:ring-[var(--accent-border)]"
+          >
+            <div className="flex items-end gap-2">
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                disabled={sending || readyDocs.length === 0}
+                placeholder={
+                  readyDocs.length === 0
+                    ? 'Upload a ready document first to ask questions…'
+                    : 'Ask a question about your documents…'
+                }
+                aria-label="Ask a question about your documents"
+                className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+              />
 
-        {initialLoading ? (
-          <div className="flex flex-1 items-center justify-center rounded-xl border border-neutral-200 bg-white p-8 text-sm text-neutral-500">
-            Loading conversation…
-          </div>
-        ) : readyDocs.length === 0 && messages.length === 0 ? (
-          <div className="flex flex-1 flex-col items-center justify-center rounded-xl border border-neutral-200 bg-white p-10 text-center">
-            <p className="text-sm font-medium text-neutral-800">
-              You don&apos;t have any ready documents yet.
-            </p>
-            <p className="mt-1 text-xs text-neutral-500">
-              Upload a PDF or text file first, then come back here to ask questions.
-            </p>
-            <Link
-              href="/documents"
-              className="mt-4 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800"
-            >
-              Go to Documents
-            </Link>
-          </div>
-        ) : (
-          <div className="flex flex-1 flex-col overflow-hidden rounded-xl border border-neutral-200 bg-white shadow-xs">
-            <div className="flex-1 space-y-4 overflow-y-auto p-5">
-              {messages.length === 0 ? (
-                <p className="py-12 text-center text-sm text-neutral-400">
-                  Ask a question about your documents below.
-                </p>
-              ) : (
-                messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
+              <div className="flex shrink-0 items-center gap-1.5 pb-0.5">
+                {readyDocs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInspectorTab('documents');
+                      setInspectorOpen(true);
+                      setMobileInspectorOpen(true);
+                    }}
+                    title="Change document scope"
+                    className="hidden items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] sm:inline-flex"
                   >
-                    {msg.role === 'user' ? (
-                      <div className="max-w-[80%] whitespace-pre-wrap rounded-2xl bg-neutral-900 px-4 py-2.5 text-sm text-white">
-                        {msg.content}
-                      </div>
-                    ) : (
-                      <AssistantMessageCard message={msg} />
-                    )}
-                  </div>
-                ))
-              )}
+                    <FileText className="h-3.5 w-3.5 text-[var(--accent)]" />
+                    {activeScopeCount} {activeScopeCount === 1 ? 'doc' : 'docs'}
+                  </button>
+                )}
 
-              {sending && (
-                <div className="flex justify-start">
-                  <div className="rounded-2xl border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-sm text-neutral-500">
-                    Thinking…
-                  </div>
-                </div>
-              )}
-
-              <div ref={bottomRef} />
-            </div>
-
-            <form
-              onSubmit={handleFormSubmit}
-              className="border-t border-neutral-200 bg-neutral-50/70 p-3"
-            >
-              <div className="flex items-end gap-2">
-                <textarea
-                  rows={2}
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={handleKeyDown}
-                  disabled={sending || readyDocs.length === 0}
-                  placeholder={
-                    readyDocs.length === 0
-                      ? 'Upload a document first to ask questions…'
-                      : 'Ask a question… (Enter to send, Shift+Enter for new line)'
-                  }
-                  className="flex-1 resize-none rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm text-neutral-900 placeholder:text-neutral-400 focus:border-neutral-900 focus:outline-none disabled:bg-neutral-100"
-                />
                 <button
                   type="submit"
                   disabled={sending || !input.trim() || readyDocs.length === 0}
-                  className="rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
+                  aria-label="Send question"
+                  className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {sending ? 'Thinking…' : 'Send'}
+                  {sending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" />
+                  )}
                 </button>
               </div>
-            </form>
+            </div>
+          </form>
+          <p className="mx-auto mt-1.5 hidden max-w-3xl text-center text-[11px] text-[var(--text-muted)] sm:block">
+            Enter to send · Shift+Enter for new line · Answers are grounded strictly in your private documents
+          </p>
+        </div>
+      </div>
+
+      {/* Desktop Right Source Inspector (xl+) */}
+      {inspectorOpen && (
+        <aside className="hidden w-[380px] shrink-0 border-l border-[var(--border-default)] xl:block">
+          <SourceInspectorPanel
+            sources={activeSources}
+            activeCitation={activeCitation}
+            onSelectCitation={setActiveCitation}
+            documents={documents}
+            selectedDocIds={selectedDocIds}
+            onToggleDoc={toggleDocScope}
+            onResetDocs={() => setSelectedDocIds([])}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            onClose={() => setInspectorOpen(false)}
+          />
+        </aside>
+      )}
+
+      {/* Tablet/Mobile Slide-Over Source Inspector Drawer (< xl) */}
+      {mobileInspectorOpen && (
+        <div
+          className="fixed inset-0 z-40 flex justify-end xl:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Source Verification Drawer"
+        >
+          <div
+            className="fixed inset-0 bg-[#1c1917]/40 backdrop-blur-[1px]"
+            onClick={() => setMobileInspectorOpen(false)}
+          />
+          <div className="relative z-10 h-full w-full max-w-md border-l border-[var(--border-default)] shadow-xl">
+            <SourceInspectorPanel
+              sources={activeSources}
+              activeCitation={activeCitation}
+              onSelectCitation={setActiveCitation}
+              documents={documents}
+              selectedDocIds={selectedDocIds}
+              onToggleDoc={toggleDocScope}
+              onResetDocs={() => setSelectedDocIds([])}
+              activeTab={inspectorTab}
+              onTabChange={setInspectorTab}
+              onClose={() => setMobileInspectorOpen(false)}
+              isDrawer
+            />
           </div>
-        )}
-      </main>
-    </div>
+        </div>
+      )}
+
+      {/* Clear Chat Confirmation Modal */}
+      <ConfirmModal
+        open={clearModalOpen}
+        title="Clear conversation history?"
+        description="This permanently deletes all messages in your current chat thread. Your uploaded documents will not be affected."
+        confirmLabel="Clear conversation"
+        variant="destructive"
+        loading={clearing}
+        onConfirm={() => void confirmClearChat()}
+        onCancel={() => setClearModalOpen(false)}
+      />
+    </WorkspaceShell>
+  );
+}
+
+export default function ChatPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
+          <div className="flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+            Loading workspace…
+          </div>
+        </main>
+      }
+    >
+      <ChatWorkspaceInner />
+    </Suspense>
   );
 }
