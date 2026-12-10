@@ -3,72 +3,64 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type DragEvent,
 } from 'react';
+import Link from 'next/link';
+import {
+  AlertCircle,
+  CloudUpload,
+  FileText,
+  Loader2,
+  MessageSquareText,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { AiStatusBanner } from '@/components/AiStatusBanner';
-import { AppHeader } from '@/components/AppHeader';
+import { ConfirmModal } from '@/components/ConfirmModal';
+import {
+  FileTypeBadge,
+  StatusBadge,
+  formatDocDate,
+  type DocumentStatus,
+} from '@/components/DocumentBadges';
+import { useToast } from '@/components/ToastProvider';
+import { WorkspaceShell } from '@/components/WorkspaceShell';
 import { apiFetch } from '@/lib/api';
+import type { DocumentItem } from '@/lib/types';
 import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
 
-interface DocumentItem {
-  id: string;
-  filename: string;
-  status: 'processing' | 'ready' | 'failed';
-  pages: number | null;
-  summary: string | null;
-  error: string | null;
-  createdAt: number;
-}
-
-function formatDate(ts: number): string {
-  return new Date(ts).toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-function StatusBadge({ status }: { status: DocumentItem['status'] }) {
-  if (status === 'processing') {
-    return (
-      <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-medium text-amber-700 ring-1 ring-inset ring-amber-200">
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-500" />
-        Processing…
-      </span>
-    );
-  }
-  if (status === 'ready') {
-    return (
-      <span className="inline-flex items-center rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200">
-        Ready
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center rounded-full bg-red-50 px-2.5 py-0.5 text-xs font-medium text-red-700 ring-1 ring-inset ring-red-200">
-      Failed
-    </span>
-  );
-}
+type StatusFilter = 'all' | DocumentStatus;
 
 export default function DocumentsPage() {
   const { user, loading: authLoading } = useUser();
   const aiStatus = useAiStatus();
+  const { toast } = useToast();
   const uploadsDisabled = aiStatus !== null && !aiStatus.embeddings;
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [docsLoading, setDocsLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
+
+  // Search & Filter
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+
+  // Confirmation Modals
+  const [pendingDelete, setPendingDelete] = useState<DocumentItem | null>(null);
+  const [pendingReplaceFile, setPendingReplaceFile] = useState<File | null>(null);
 
   const fetchDocuments = useCallback(async () => {
     try {
@@ -96,29 +88,56 @@ export default function DocumentsPage() {
     return () => clearInterval(interval);
   }, [user, hasProcessing, fetchDocuments]);
 
-  async function handleFile(file: File) {
-    setError('');
-    const trimmedName = file.name.trim();
-    const alreadyExists = documents.some((doc) => doc.filename === trimmedName);
-    if (alreadyExists) {
-      const confirmed = window.confirm(
-        `Replace ${trimmedName}? The old version will be deleted and no longer used for answers.`,
-      );
-      if (!confirmed) return;
+  const counts = useMemo(() => {
+    let ready = 0;
+    let processing = 0;
+    let failed = 0;
+    for (const d of documents) {
+      if (d.status === 'ready') ready++;
+      else if (d.status === 'processing') processing++;
+      else if (d.status === 'failed') failed++;
     }
+    return { all: documents.length, ready, processing, failed };
+  }, [documents]);
 
+  const filteredDocuments = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return documents.filter((doc) => {
+      if (statusFilter !== 'all' && doc.status !== statusFilter) return false;
+      if (q && !doc.filename.toLowerCase().includes(q) && !(doc.summary ?? '').toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [documents, searchQuery, statusFilter]);
+
+  async function uploadFileConfirmed(file: File) {
+    setError('');
     setUploading(true);
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const data = await apiFetch<{ document: DocumentItem }>('/api/documents', {
+      const data = await apiFetch<{
+        document: DocumentItem;
+        replaced?: boolean;
+        unchanged?: boolean;
+      }>('/api/documents', {
         method: 'POST',
         body: formData,
       });
+
       setDocuments((prev) => [
         data.document,
         ...prev.filter((d) => d.filename !== data.document.filename),
       ]);
+
+      if (data.unchanged) {
+        toast(`${data.document.filename} is unchanged and already indexed.`, 'info');
+      } else if (data.replaced) {
+        toast(`Replaced ${data.document.filename} — indexing new version.`, 'success');
+      } else {
+        toast(`Uploaded ${data.document.filename} — indexing started.`, 'success');
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Upload failed');
     } finally {
@@ -129,16 +148,27 @@ export default function DocumentsPage() {
     }
   }
 
+  function handleSelectedFile(file: File) {
+    setError('');
+    const trimmedName = file.name.trim();
+    const alreadyExists = documents.some((doc) => doc.filename === trimmedName);
+    if (alreadyExists) {
+      setPendingReplaceFile(file);
+      return;
+    }
+    void uploadFileConfirmed(file);
+  }
+
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (file) {
-      void handleFile(file);
+      handleSelectedFile(file);
     }
   }
 
   function handleDragOver(e: DragEvent<HTMLDivElement>) {
     e.preventDefault();
-    setDragging(true);
+    if (!uploadsDisabled) setDragging(true);
   }
 
   function handleDragLeave(e: DragEvent<HTMLDivElement>) {
@@ -152,7 +182,7 @@ export default function DocumentsPage() {
     if (uploadsDisabled) return;
     const file = e.dataTransfer.files?.[0];
     if (file) {
-      void handleFile(file);
+      handleSelectedFile(file);
     }
   }
 
@@ -164,6 +194,7 @@ export default function DocumentsPage() {
         method: 'POST',
       });
       setDocuments((prev) => prev.map((d) => (d.id === doc.id ? data.document : d)));
+      toast(`Queued ${doc.filename} for reprocessing.`, 'info');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Retry failed');
     } finally {
@@ -171,19 +202,18 @@ export default function DocumentsPage() {
     }
   }
 
-  async function handleDelete(doc: DocumentItem) {
-    const confirmed = window.confirm(
-      `Delete ${doc.filename}? This permanently removes the file and everything extracted from it.`,
-    );
-    if (!confirmed) return;
-
+  async function confirmDelete() {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
     setError('');
-    setDeletingId(doc.id);
+    setDeletingId(target.id);
     try {
-      await apiFetch<{ ok: boolean }>(`/api/documents/${doc.id}`, {
+      await apiFetch<{ ok: boolean }>(`/api/documents/${target.id}`, {
         method: 'DELETE',
       });
-      setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
+      setDocuments((prev) => prev.filter((d) => d.id !== target.id));
+      setPendingDelete(null);
+      toast(`Deleted ${target.filename}.`, 'info');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Delete failed');
     } finally {
@@ -193,143 +223,357 @@ export default function DocumentsPage() {
 
   if (authLoading || !user) {
     return (
-      <main className="flex min-h-screen items-center justify-center p-6">
-        <p className="text-sm text-neutral-500">Loading...</p>
+      <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
+        <div className="flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
+          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
+          Loading document library…
+        </div>
       </main>
     );
   }
 
+  const filterTabs: { id: StatusFilter; label: string; count: number }[] = [
+    { id: 'all', label: 'All', count: counts.all },
+    { id: 'ready', label: 'Ready', count: counts.ready },
+    { id: 'processing', label: 'Processing', count: counts.processing },
+    { id: 'failed', label: 'Failed', count: counts.failed },
+  ];
+
   return (
-    <div className="min-h-screen bg-neutral-50">
-      <AppHeader email={user.email} />
-
-      <main className="mx-auto max-w-4xl space-y-6 px-6 py-8">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-neutral-900">
-            Your documents
-          </h1>
-          <p className="mt-1 text-sm text-neutral-500">
-            Upload PDF, TXT or Markdown files (max 25 MB). Re-uploading a filename replaces the previous version.
-          </p>
-        </div>
-
-        <AiStatusBanner status={aiStatus} />
-
-        <div
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-          className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-8 text-center transition-colors ${
-            dragging
-              ? 'border-neutral-900 bg-neutral-100'
-              : 'border-neutral-300 bg-white hover:border-neutral-400'
-          }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".pdf,.txt,.md"
-            onChange={handleFileChange}
-            disabled={uploading || uploadsDisabled}
-            className="hidden"
-          />
-          <p className="text-sm font-medium text-neutral-800">
-            {uploadsDisabled
-              ? 'Uploads are disabled until the AI keys are configured'
-              : uploading
-                ? 'Uploading document…'
-                : 'Drag and drop a PDF, TXT or Markdown file here'}
-          </p>
-          <p className="mt-1 text-xs text-neutral-500">or</p>
-          <button
-            type="button"
-            disabled={uploading || uploadsDisabled}
-            onClick={() => fileInputRef.current?.click()}
-            className="mt-3 inline-flex items-center gap-2 rounded-lg bg-neutral-900 px-4 py-2 text-sm font-medium text-white hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            {uploading && (
-              <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+    <WorkspaceShell
+      email={user.email}
+      docCount={documents.length}
+      onUploadClick={() => fileInputRef.current?.click()}
+      mobileHeaderTitle="Document Library"
+    >
+      <main className="vl-scroll flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-6 sm:px-8 sm:py-8">
+        <div className="mx-auto max-w-5xl space-y-6">
+          {/* Page Header */}
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <h1 className="font-serif text-2xl font-medium tracking-tight text-[var(--text-primary)] sm:text-[28px]">
+                Document Library
+              </h1>
+              <p className="mt-1 text-sm text-[var(--text-secondary)]">
+                Upload private PDF, TXT, or Markdown files up to 25 MB. Re-uploading a filename replaces the previous version.
+              </p>
+            </div>
+            {counts.ready > 0 && (
+              <Link
+                href="/chat"
+                className="inline-flex h-9 items-center gap-2 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3.5 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+              >
+                <MessageSquareText className="h-3.5 w-3.5" />
+                Chat with {counts.ready} ready {counts.ready === 1 ? 'doc' : 'docs'}
+              </Link>
             )}
-            {uploading ? 'Uploading…' : 'Choose file'}
-          </button>
-        </div>
+          </div>
 
-        {error && (
-          <p role="alert" className="rounded-lg bg-red-50 px-4 py-3 text-sm text-red-600">
-            {error}
-          </p>
-        )}
+          <AiStatusBanner status={aiStatus} />
 
-        <section className="rounded-xl border border-neutral-200 bg-white shadow-sm">
-          {docsLoading ? (
-            <div className="p-8 text-center text-sm text-neutral-500">
-              Loading documents…
+          {/* Drag-and-Drop Upload Zone */}
+          <div
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed px-6 py-9 text-center transition-colors ${
+              dragging
+                ? 'border-[var(--accent)] bg-[var(--accent-soft)]/70'
+                : 'border-[var(--border-strong)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/60'
+            }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".pdf,.txt,.md"
+              onChange={handleFileChange}
+              disabled={uploading || uploadsDisabled}
+              className="hidden"
+            />
+
+            <span className="flex h-12 w-12 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--accent)] ring-1 ring-[var(--border-default)]">
+              {uploading ? (
+                <Loader2 className="h-5 w-5 animate-spin" />
+              ) : (
+                <CloudUpload className="h-5 w-5" />
+              )}
+            </span>
+
+            <p className="mt-3.5 text-sm font-semibold text-[var(--text-primary)]">
+              {uploadsDisabled
+                ? 'Uploads are disabled until AI keys are configured'
+                : uploading
+                  ? 'Uploading document…'
+                  : 'Drag and drop a file here, or browse'}
+            </p>
+            <p className="mt-1 text-xs text-[var(--text-muted)]">
+              Private per-user workspace indexing with verifiable page and section citations
+            </p>
+
+            <div className="mt-3.5 flex flex-wrap items-center justify-center gap-1.5">
+              {['PDF', 'TXT', 'MD', 'Max 25 MB'].map((tag) => (
+                <span
+                  key={tag}
+                  className="rounded-full border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
+                >
+                  {tag}
+                </span>
+              ))}
             </div>
-          ) : documents.length === 0 ? (
-            <div className="p-8 text-center text-sm text-neutral-500">
-              Upload a PDF or text file to get started.
-            </div>
-          ) : (
-            <ul className="divide-y divide-neutral-200">
-              {documents.map((doc) => (
-                <li key={doc.id} className="p-5">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <span className="truncate text-sm font-semibold text-neutral-900">
-                          {doc.filename}
-                        </span>
-                        <StatusBadge status={doc.status} />
-                      </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-neutral-500">
-                        <span>Uploaded {formatDate(doc.createdAt)}</span>
-                        {doc.pages !== null && (
-                          <span>
-                            {doc.pages} {doc.pages === 1 ? 'page' : 'pages'}
+            <button
+              type="button"
+              disabled={uploading || uploadsDisabled}
+              onClick={() => fileInputRef.current?.click()}
+              className="mt-4 inline-flex h-9 items-center gap-2 rounded-lg bg-[var(--accent)] px-4 text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {uploading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+              {uploading ? 'Uploading…' : 'Choose file'}
+            </button>
+          </div>
+
+          {/* Error Alert */}
+          {error && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-xl border border-[var(--status-failed-border)] bg-[var(--status-failed-bg)] px-4 py-3 text-sm text-[var(--status-failed-text)]"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError('')}
+                aria-label="Dismiss error"
+                className="rounded-md p-1 text-red-600 hover:bg-red-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Search & Filter Toolbar */}
+          {documents.length > 0 && (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="relative flex-1 sm:max-w-xs">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--text-muted)]" />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search documents…"
+                  aria-label="Search documents"
+                  className="h-9 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] pr-3 pl-9 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent-border)]"
+                />
+              </div>
+
+              <div
+                role="tablist"
+                aria-label="Filter documents by status"
+                className="flex items-center gap-1 overflow-x-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1"
+              >
+                {filterTabs.map((tab) => {
+                  const active = statusFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setStatusFilter(tab.id)}
+                      className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                        active
+                          ? 'bg-[var(--bg-subtle)] text-[var(--text-primary)] shadow-2xs ring-1 ring-[var(--border-default)]'
+                          : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {tab.label} ({tab.count})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Document List */}
+          <section className="overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xs">
+            {docsLoading ? (
+              <div className="divide-y divide-[var(--border-subtle)]">
+                {[1, 2, 3].map((i) => (
+                  <div key={i} className="space-y-2.5 p-5">
+                    <div className="h-4 w-48 animate-pulse rounded bg-[var(--bg-hover)]" />
+                    <div className="h-3 w-72 animate-pulse rounded bg-[var(--bg-subtle)]" />
+                  </div>
+                ))}
+              </div>
+            ) : documents.length === 0 ? (
+              <div className="flex flex-col items-center px-6 py-12 text-center">
+                <span className="flex h-11 w-11 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-muted)]">
+                  <FileText className="h-5 w-5" />
+                </span>
+                <p className="mt-3 text-sm font-medium text-[var(--text-primary)]">
+                  Your document library is empty
+                </p>
+                <p className="mt-1 max-w-sm text-xs leading-relaxed text-[var(--text-muted)]">
+                  Upload a PDF, TXT, or Markdown document above to extract its text and start asking grounded questions.
+                </p>
+              </div>
+            ) : filteredDocuments.length === 0 ? (
+              <div className="px-6 py-10 text-center">
+                <p className="text-sm font-medium text-[var(--text-primary)]">
+                  No documents match your filter
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setStatusFilter('all');
+                  }}
+                  className="mt-2 text-xs font-medium text-[var(--accent)] hover:underline"
+                >
+                  Clear search and filters
+                </button>
+              </div>
+            ) : (
+              <ul className="divide-y divide-[var(--border-subtle)]">
+                {filteredDocuments.map((doc) => (
+                  <li
+                    key={doc.id}
+                    className="p-4 transition-colors hover:bg-[#fcfbfa] sm:p-5"
+                  >
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className="max-w-full truncate text-[14.5px] font-semibold text-[var(--text-primary)]"
+                            title={doc.filename}
+                          >
+                            {doc.filename}
                           </span>
+                          <FileTypeBadge filename={doc.filename} />
+                          <StatusBadge status={doc.status} />
+                          <span className="text-xs text-[var(--text-muted)]">
+                            {doc.pages !== null
+                              ? `${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'} · `
+                              : ''}
+                            Uploaded {formatDocDate(doc.createdAt)}
+                          </span>
+                        </div>
+
+                        {doc.status === 'ready' && doc.summary && (
+                          <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
+                            {doc.summary}
+                          </p>
+                        )}
+
+                        {doc.status === 'processing' && (
+                          <p className="mt-2 text-[13px] text-[var(--text-muted)]">
+                            Extracting layout, chunking sections, and generating embeddings…
+                          </p>
+                        )}
+
+                        {doc.status === 'failed' && doc.error && (
+                          <p className="mt-2 text-[13px] text-[var(--status-failed-text)]">
+                            {doc.error}
+                          </p>
                         )}
                       </div>
 
-                      {doc.status === 'ready' && doc.summary && (
-                        <p className="mt-2.5 text-sm leading-relaxed text-neutral-700">
-                          {doc.summary}
-                        </p>
-                      )}
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        {doc.status === 'ready' && (
+                          <>
+                            <Link
+                              href={`/chat?doc=${encodeURIComponent(doc.id)}`}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 text-xs font-medium text-[var(--accent-text)] transition-colors hover:bg-[var(--accent)] hover:text-white"
+                            >
+                              <MessageSquareText className="h-3.5 w-3.5" />
+                              Ask in Chat
+                            </Link>
+                            <button
+                              type="button"
+                              disabled={uploading || uploadsDisabled}
+                              onClick={() => fileInputRef.current?.click()}
+                              title="Upload a newer version with the same filename to replace"
+                              className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              Replace
+                            </button>
+                          </>
+                        )}
 
-                      {doc.status === 'failed' && doc.error && (
-                        <p className="mt-2.5 text-sm text-red-600">{doc.error}</p>
-                      )}
-                    </div>
+                        {doc.status === 'failed' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRetry(doc)}
+                            disabled={retryingId === doc.id || uploadsDisabled}
+                            title={
+                              uploadsDisabled
+                                ? 'Configure AI keys first'
+                                : 'Retry processing this document'
+                            }
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-3 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            {retryingId === doc.id ? 'Retrying…' : 'Retry'}
+                          </button>
+                        )}
 
-                    <div className="flex shrink-0 items-center gap-2">
-                    {doc.status === 'failed' && (
-                      <button
-                        type="button"
-                        onClick={() => handleRetry(doc)}
-                        disabled={retryingId === doc.id || uploadsDisabled}
-                        title={uploadsDisabled ? 'Configure the AI keys first' : 'Process this file again'}
-                        className="rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:bg-neutral-100 disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {retryingId === doc.id ? 'Retrying…' : 'Retry'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(doc)}
-                      disabled={deletingId === doc.id}
-                      className="shrink-0 rounded-lg border border-neutral-300 px-3 py-1.5 text-xs font-medium text-neutral-700 hover:border-red-300 hover:bg-red-50 hover:text-red-700 disabled:opacity-50"
-                    >
-                      {deletingId === doc.id ? 'Deleting…' : 'Delete'}
-                    </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingDelete(doc)}
+                          disabled={deletingId === doc.id}
+                          aria-label={`Delete ${doc.filename}`}
+                          title={`Delete ${doc.filename}`}
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--status-failed-border)] hover:bg-[var(--status-failed-bg)] hover:text-[var(--status-failed-text)] disabled:opacity-50"
+                        >
+                          {deletingId === doc.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Trash2 className="h-4 w-4" />
+                          )}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
       </main>
-    </div>
+
+      {/* Replace Confirmation Modal */}
+      <ConfirmModal
+        open={pendingReplaceFile !== null}
+        title={`Replace ${pendingReplaceFile?.name ?? 'document'}?`}
+        description="Uploading a file with the same name atomically replaces the previous version. The old version's index entries will be removed and its excerpts scrubbed from saved chat citations."
+        confirmLabel="Replace document"
+        variant="primary"
+        loading={uploading}
+        onConfirm={() => {
+          const file = pendingReplaceFile;
+          setPendingReplaceFile(null);
+          if (file) void uploadFileConfirmed(file);
+        }}
+        onCancel={() => {
+          setPendingReplaceFile(null);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        }}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <ConfirmModal
+        open={pendingDelete !== null}
+        title={`Delete ${pendingDelete?.filename ?? 'document'}?`}
+        description="This permanently removes the file, all extracted passages, vector and keyword indexes, and scrubs its excerpts from your saved chat history."
+        confirmLabel="Delete permanently"
+        variant="destructive"
+        loading={deletingId !== null}
+        onConfirm={() => void confirmDelete()}
+        onCancel={() => setPendingDelete(null)}
+      />
+    </WorkspaceShell>
   );
 }
