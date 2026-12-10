@@ -2,8 +2,11 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
-import { db } from './db.js';
+import { db, markInterruptedProcessing } from './db.js';
 import authRouter from './routes/auth.js';
+import documentsRouter from './routes/documents.js';
+
+markInterruptedProcessing();
 
 const app = express();
 
@@ -17,6 +20,7 @@ app.use(express.json());
 app.use(cookieParser());
 
 app.use('/api/auth', authRouter);
+app.use('/api/documents', documentsRouter);
 
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {

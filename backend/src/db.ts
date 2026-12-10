@@ -3,8 +3,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ROOT_DIR } from './config.js';
 
-const DATA_DIR = path.join(ROOT_DIR, 'data');
-const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+export const DATA_DIR = path.join(ROOT_DIR, 'data');
+export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
@@ -60,3 +60,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_documents_user_id ON documents(user_id);
   CREATE INDEX IF NOT EXISTS idx_messages_user_id_created_at ON messages(user_id, created_at);
 `);
+
+export function markInterruptedProcessing(): void {
+  db.prepare(
+    "UPDATE documents SET status = 'failed', error = ? WHERE status = 'processing'",
+  ).run('Processing was interrupted. Please upload the file again.');
+}
