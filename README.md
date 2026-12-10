@@ -1,46 +1,68 @@
 # ViralLens Docs
 
-Sign up, upload your own PDFs and text files, and chat with them. Every answer cites the passages it came from, and if your documents don't contain the answer the app says so instead of guessing.
+Private, grounded AI document intelligence platform. Sign up, upload your own PDF, TXT, and Markdown documents, and ask natural-language questions with verifiable inline source citations. When your documents do not contain enough evidence, ViralLens Docs explicitly refuses rather than guessing.
 
-## Run it
+---
 
-Requires Node.js ≥ 22.13 and a Google Gemini API key (the free tier works).
+## Quick Start
+
+Requires **Node.js ≥ 22.13** and a Google Gemini API key (free tier works).
 
 ```bash
-cp .env.example .env        # then set GEMINI_API_KEY and a random JWT_SECRET (32+ chars)
+cp .env.example .env        # Set GEMINI_API_KEY and a random JWT_SECRET (32+ chars)
 npm install
-npm run dev                 # frontend http://localhost:3000, backend http://localhost:4000
+npm run dev                 # Frontend http://localhost:3000, Backend http://localhost:4000
 ```
 
-No Docker or external database: data lives in `data/` (SQLite with the sqlite-vec and FTS5 indexes, plus the uploaded files). In development a login is shown on the sign-in page (set in `.env`, disabled in production).
+No Docker or external database is required: data lives in `data/` (SQLite with `sqlite-vec` and `FTS5`, plus per-user uploaded files). In local development, a collapsible Development Login helper is shown on `/login` (configured via `.env`, disabled in production).
 
-Sample documents are in `samples/`. To run the evaluation (with the app running):
+### Production Build & Evaluation
 
 ```bash
-npm run eval
+npm run build               # Compiles backend TypeScript and Next.js production bundle
+npm run eval                # Runs end-to-end RAG & isolation evaluation (requires app running)
 ```
 
-## How it works
+---
 
-- **Ingestion** runs on a durable queue stored in SQLite: it resumes after a restart and retries rate limits with backoff. PDFs are read layout-aware: table rows stay together, headings are detected, and running headers and footers are dropped. Chunks follow the document's section tree; tables are split by rows with the header repeated. Each chunk is embedded with its file and section path.
-- **Retrieval** is hybrid. Vector search (sqlite-vec, partitioned per user) and BM25 keyword search (FTS5) results are fused with reciprocal-rank fusion. Duplicates are removed and the top candidates are reranked by the LLM. A confidence gate refuses before generating anything.
-- **Answers** come only from an `<evidence>` block treated as untrusted text. A server-side grounding guard then removes any sentence that is uncited or states a number that is not in the passage it cites.
-- **Privacy, versions, deletion.** Everything is scoped by user. Re-uploading a filename replaces the old version atomically. Deleting removes the file, the chunks and both index entries.
+## Implemented Functionality
 
-Details, data model, trade-offs, scale path and risks: [ARCHITECTURE.md](ARCHITECTURE.md).
+### Frontend (Next.js App Router + TypeScript + Tailwind CSS v4)
+Designed with **Google Stitch MCP** (`projects/10326272347858608033`, Concept B — *Premium AI Workspace*; see [DESIGN.md](DESIGN.md)):
 
-## Configuration
+- **Landing Page (`/`):** Honest product overview, 3-pane workspace preview, architecture-accurate privacy & grounding principles, and direct Sign in / Get started / Open Workspace navigation.
+- **Authentication (`/login`, `/signup`):** Split desktop layout with value highlights, password visibility toggle, mode-appropriate placeholders, inline error alerts, friendly network-offline messaging, and collapsible Dev Login helper.
+- **3-Pane Chat Workspace (`/chat`):**
+  - *Left Sidebar (collapsible / mobile drawer):* Workspace navigation, Upload shortcut, `Active Context` ready-document scope checkboxes, user profile & sign out.
+  - *Center Grounded Q&A Canvas:* Full Markdown + GFM table rendering (`react-markdown` + `remark-gfm`), clickable inline `[n]` citation pills, copy answer button, suggested starter prompts, visually distinct `Insufficient Evidence` refusal cards with expandable closest passages, retryable error alerts, and accessible Clear Chat modal.
+  - *Right Contextual Inspector (collapsible / mobile drawer):* Segmented `Citations` / `Documents` tabs showing exact filename, section heading breadcrumb, page range, verbatim passage quote with copy button, and deleted-source notices.
+- **Document Library (`/documents`):** Drag-and-drop upload zone (`PDF`, `TXT`, `MD` up to 25 MB), search bar, status filter tabs (`All`, `Ready`, `Processing`, `Failed`), file-type badges, `"Ask in Chat"` scoped link (`/chat?doc=<id>`), Retry failed ingestion, Replace & Delete confirmation modals (replacing `window.confirm`), and toast notifications surfacing `replaced` and `unchanged` upload outcomes.
+- **Responsive Design:** Verified across Desktop (`1440px`), Mobile (`390px`), and Small Mobile (`360px`) with slide-over drawers and zero horizontal overflow.
 
-See `.env.example`. Notable settings:
+### Backend (Express + TypeScript + SQLite)
+- **Durable Ingestion Queue:** SQLite-backed worker with exponential backoff retries, layout-aware PDF extraction (preserving headings and repeating table headers across row-group chunks), and Gemini embeddings.
+- **Hybrid Retrieval & Grounding Guard:** Per-user partitioned `sqlite-vec` KNN + `FTS5` BM25 fused via RRF, optional LLM rerank, confidence gate, untrusted `<evidence>` prompting, and server-side grounding guard verifying citations and numbers.
+- **Privacy, Replacement & Deletion:** Strict `user_id` scoping across DB, vector index, keyword index, and filesystem; atomic same-filename replacement; permanent deletion with saved chat citation scrubbing.
 
-- `GEMINI_API_KEY` (required)
-- `ANTHROPIC_API_KEY` (optional: use Claude for answers)
-- `RERANK` (`auto` | `always` | `off`)
-- `MIN_SCORE` (fallback gate)
-- `DATA_DIR`
+---
 
-## Build
+## Known Limitations & Planned Improvements
 
-```bash
-npm run build
-```
+These constraints reflect the current backend architecture and are intentionally not faked in the UI:
+
+- **Single Conversation Thread:** Backend stores one chronological chat history per user (`GET/DELETE /api/chat/history`). Multi-conversation threads are a planned improvement.
+- **Non-Streaming Responses:** `POST /api/chat` returns the complete grounded answer after retrieval, reranking, generation, and grounding guard finish.
+- **Binary Processing Status:** Ingestion reports `processing`, `ready`, or `failed` without percentage progress.
+- **Atomic Replace (No Version Rollback):** Re-uploading the same filename replaces the previous version immediately without keeping historical snapshots.
+- **No OCR / DOCX Support:** Scanned image-only PDFs are detected and rejected with a clear message; only PDF, TXT, and Markdown are supported.
+- **Upstream Free-Tier Rate Limits:** Gemini free-tier bursts can return transient `503`/`502` responses; the backend retries/falls back and the UI preserves drafts with a one-click `Retry` button.
+
+---
+
+## Documentation Index
+
+- [ARCHITECTURE.md](ARCHITECTURE.md) — Backend RAG architecture, data model, API contracts, and scale path.
+- [UI_AUDIT.md](UI_AUDIT.md) — Pre-redesign UI/UX audit and backend capability inventory.
+- [DESIGN.md](DESIGN.md) — Approved Google Stitch Concept B design system and tokens.
+- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Phased implementation checklist.
+- [AI_USAGE.md](AI_USAGE.md) — AI tools, Stitch project references, genuine AI mistakes caught, and verification results.
