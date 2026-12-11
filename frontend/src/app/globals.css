@@ -49,6 +49,20 @@ html {
   scroll-behavior: smooth;
 }
 
+@layer base {
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  select:not(:disabled),
+  summary {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+}
+
 /* Architectural dot-grid canvas texture */
 .vl-dot-grid {
   background-image: radial-gradient(rgba(28, 25, 23, 0.08) 1px, transparent 1px);
