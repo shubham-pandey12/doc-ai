@@ -8,6 +8,8 @@ export interface DocumentItem {
   summary: string | null;
   error: string | null;
   createdAt: number;
+  /** A new version being indexed: the live document with this id stays in use until it is ready. */
+  replacesId?: string | null;
 }
 
 export interface CitationSource {
@@ -19,6 +21,8 @@ export interface CitationSource {
   section?: string;
   excerpt: string | null;
   deleted?: boolean;
+  /** The document was replaced by a newer version after this answer. */
+  outdated?: boolean;
   score?: number;
 }
 

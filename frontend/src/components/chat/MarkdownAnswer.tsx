@@ -89,7 +89,9 @@ function CitationChip({
             )}
             <span className="mt-2 block line-clamp-3 border-l-2 border-l-[var(--accent)] pl-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
               {source.deleted || !source.excerpt
-                ? 'Source document was deleted — excerpt unavailable.'
+                ? source.outdated
+                  ? 'Replaced by a newer version of the document — excerpt removed.'
+                  : 'Source document was deleted — excerpt unavailable.'
                 : source.excerpt}
             </span>
             <span className="mt-1.5 block text-[10px] font-medium text-[var(--accent)]">

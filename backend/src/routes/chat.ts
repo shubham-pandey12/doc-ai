@@ -7,7 +7,7 @@ import { CHAT_REPLY, classifyIntent } from '../chat/intent.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
 import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
-import { db, withTransaction } from '../db.js';
+import { checkpointAfterDelete, db, withTransaction } from '../db.js';
 import { AiServiceError } from '../llm.js';
 
 const router = Router();
@@ -206,11 +206,29 @@ async function answerTurn(
   const payload: StoredCitationsPayload = { sources, notFound, ...(closestMatches ? { closestMatches } : {}) };
 
   withTransaction(() => {
+    // A document this answer used may have been deleted or replaced while it was being written,
+    // or the history cleared: saving it would bring deleted content back. Checked inside the
+    // write transaction, so a delete cannot slip in between the check and the insert.
+    const used = [...new Set([...sources, ...(closestMatches ?? [])].map((s) => s.documentId))];
+    // A document being re-indexed still exists (and stays live until its new index is written).
+    const gone = used.filter((id) => !db.prepare('SELECT 1 FROM documents WHERE id = ? AND user_id = ?').get(id, userId));
+    const clearedAt = (db.prepare('SELECT history_cleared_at FROM users WHERE id = ?').get(userId) as { history_cleared_at: number } | undefined)
+      ?.history_cleared_at ?? 0;
+    if (gone.length > 0 || clearedAt >= started) {
+      throw new ChatError(
+        409,
+        gone.length > 0
+          ? 'A document used for this answer was deleted or replaced while it was being written. Please ask again.'
+          : 'Your chat history was cleared while this answer was being written. Please ask again.',
+        'stale_sources',
+      );
+    }
     const insert = db.prepare(
-      'INSERT INTO messages (id, user_id, role, content, citations_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO messages (id, user_id, role, content, citations_json, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?)',
     );
-    insert.run(crypto.randomUUID(), userId, 'user', question, null, now);
-    insert.run(message.id, userId, 'assistant', content, JSON.stringify(payload), message.createdAt);
+    const questionId = crypto.randomUUID();
+    insert.run(questionId, userId, 'user', question, null, now, null);
+    insert.run(message.id, userId, 'assistant', content, JSON.stringify(payload), message.createdAt, questionId);
   });
 
   console.log(
@@ -374,7 +392,11 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
 
 router.delete('/history', (req: Request, res: Response, next: NextFunction) => {
   try {
-    db.prepare('DELETE FROM messages WHERE user_id = ?').run(req.userId!);
+    withTransaction(() => {
+      db.prepare('UPDATE users SET history_cleared_at = ? WHERE id = ?').run(Date.now(), req.userId!);
+      db.prepare('DELETE FROM messages WHERE user_id = ?').run(req.userId!);
+    });
+    checkpointAfterDelete();
     res.json({ ok: true });
   } catch (err) {
     next(err);

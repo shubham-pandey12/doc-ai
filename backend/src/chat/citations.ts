@@ -9,6 +9,8 @@ export interface CitationSource {
   section?: string;
   excerpt: string | null;
   deleted?: boolean;
+  /** The document was replaced by a newer version after this answer. */
+  outdated?: boolean;
   score?: number;
 }
 
@@ -37,6 +39,44 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
   }
 }
 
+/**
+ * A deleted document leaves nothing behind in chat history: every answer that used it (cited it)
+ * is removed together with the question it answered, since the answer text itself is derived from
+ * the document. Mentions as "closest passages" of a not-found answer are removed from that answer.
+ * Returns the number of messages removed.
+ */
+export function purgeDocumentFromHistory(userId: string, documentId: string): number {
+  const rows = db
+    .prepare(
+      `SELECT id, citations_json, created_at, reply_to FROM messages
+       WHERE user_id = ? AND role = 'assistant' AND citations_json IS NOT NULL`,
+    )
+    .all(userId) as unknown as { id: string; citations_json: string; created_at: number; reply_to: string | null }[];
+  const deleteMessage = db.prepare('DELETE FROM messages WHERE id = ? AND user_id = ?');
+  const deleteQuestion = db.prepare("DELETE FROM messages WHERE id = ? AND user_id = ? AND role = 'user'");
+  // Answers saved before reply_to existed: their question was saved 1 ms earlier (see answerTurn).
+  const deleteLegacyQuestion = db.prepare(
+    "DELETE FROM messages WHERE user_id = ? AND role = 'user' AND created_at = ?",
+  );
+  const update = db.prepare('UPDATE messages SET citations_json = ? WHERE id = ? AND user_id = ?');
+  let removed = 0;
+  for (const row of rows) {
+    const payload = parseCitationsJson(row.citations_json);
+    if (payload.sources.some((s) => s.documentId === documentId)) {
+      deleteMessage.run(row.id, userId);
+      const q = row.reply_to ? deleteQuestion.run(row.reply_to, userId) : deleteLegacyQuestion.run(userId, row.created_at - 1);
+      removed += 1 + Number(q.changes);
+      continue;
+    }
+    const closest = payload.closestMatches?.filter((s) => s.documentId !== documentId);
+    if (closest && closest.length !== payload.closestMatches!.length) {
+      update.run(JSON.stringify({ ...payload, closestMatches: closest.length > 0 ? closest : undefined }), row.id, userId);
+    }
+  }
+  return removed;
+}
+
+/** A replaced document: its excerpts in earlier answers are removed and the citations marked outdated. */
 export function scrubDocumentCitations(userId: string, documentId: string): void {
   const rows = db
     .prepare(
@@ -59,7 +99,7 @@ export function scrubDocumentCitations(userId: string, documentId: string): void
       for (const item of list) {
         if (item.documentId === documentId) {
           item.excerpt = null;
-          item.deleted = true;
+          item.outdated = true;
           changed = true;
         }
       }

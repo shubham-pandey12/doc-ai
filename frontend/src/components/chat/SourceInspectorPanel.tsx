@@ -189,7 +189,7 @@ export function SourceInspectorPanel({
                     {src.deleted || src.excerpt === null ? (
                       <div className="mt-3 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2.5 text-xs text-[var(--text-muted)]">
                         <Trash2 className="h-3.5 w-3.5 shrink-0" />
-                        <span>Source document was deleted — excerpt unavailable.</span>
+                        <span>{src.outdated ? 'Replaced by a newer version of the document — excerpt removed.' : 'Source document was deleted — excerpt unavailable.'}</span>
                       </div>
                     ) : (
                       <div className="mt-3 rounded-r-lg border-l-[3px] border-l-[var(--accent)] bg-[var(--bg-subtle)] px-3 py-2.5">

@@ -128,18 +128,24 @@ export default function DocumentsPage() {
         document: DocumentItem;
         replaced?: boolean;
         unchanged?: boolean;
+        staged?: boolean;
       }>('/api/documents', {
         method: 'POST',
         body: formData,
       });
 
+      // A staged new version is listed next to the live one, which stays in use until it is ready.
       setDocuments((prev) => [
         data.document,
-        ...prev.filter((d) => d.filename !== data.document.filename),
+        ...prev.filter(
+          (d) => d.id !== data.document.id && (d.filename !== data.document.filename || (data.staged && !d.replacesId)),
+        ),
       ]);
 
       if (data.unchanged) {
         toast(`${data.document.filename} is unchanged and already indexed.`, 'info');
+      } else if (data.staged) {
+        toast(`Indexing a new version of ${data.document.filename}. The current version stays in use until it is ready.`, 'success');
       } else if (data.replaced) {
         toast(`Replaced ${data.document.filename} — indexing new version.`, 'success');
       } else {
@@ -522,6 +528,11 @@ export default function DocumentsPage() {
                               {doc.filename}
                             </span>
                             <FileTypeBadge filename={doc.filename} />
+                            {doc.replacesId && (
+                              <span className="rounded-full border border-[var(--border)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]">
+                                New version
+                              </span>
+                            )}
                             <StatusBadge status={doc.status} />
                             <span className="text-xs text-[var(--text-muted)]">
                               {doc.pages !== null

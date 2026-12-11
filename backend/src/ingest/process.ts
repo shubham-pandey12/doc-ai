@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { config } from '../config.js';
-import { EMBED_SPACE, db, withTransaction } from '../db.js';
+import { scrubDocumentCitations } from '../chat/citations.js';
+import { EMBED_SPACE, checkpointAfterDelete, db, removeStoredFile, withTransaction } from '../db.js';
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { embedTexts } from './embed.js';
 import { UserFacingError, extractDocument } from './extract.js';
@@ -10,10 +11,19 @@ interface DocumentRow {
   user_id: string;
   filename: string;
   stored_path: string;
+  replaces_id: string | null;
 }
 
-const stillProcessing = (docId: string) =>
-  Boolean(db.prepare("SELECT 1 FROM documents WHERE id = ? AND status = 'processing'").get(docId));
+/**
+ * The job still belongs to this run: the document exists, is processing, and was not re-claimed
+ * by another run (attempts is the claim number). A run whose job was reaped as stale and claimed
+ * again must not write: two runs would insert the chunks twice.
+ */
+const ownsJob = (docId: string, attempt: number) =>
+  Boolean(db.prepare("SELECT 1 FROM documents WHERE id = ? AND status = 'processing' AND attempts = ?").get(docId, attempt));
+
+/** Thrown when the job was taken over or the document deleted while this run was working. */
+export class JobLostError extends Error {}
 
 const toBlob = (vec: Float32Array) => new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
 
@@ -48,9 +58,9 @@ function previousVectors(docId: string, filename: string): Map<string, Float32Ar
  * Extract → chunk → embed → index one claimed document. Throws on failure; the worker decides
  * whether to retry. All index writes happen in one transaction so a document is never half-searchable.
  */
-export async function processDocument(docId: string): Promise<void> {
+export async function processDocument(docId: string, attempt: number): Promise<void> {
   const doc = db
-    .prepare('SELECT id, user_id, filename, stored_path FROM documents WHERE id = ?')
+    .prepare('SELECT id, user_id, filename, stored_path, replaces_id FROM documents WHERE id = ?')
     .get(docId) as DocumentRow | undefined;
   if (!doc) return;
 
@@ -71,11 +81,23 @@ export async function processDocument(docId: string): Promise<void> {
   const vectors = texts.map((t) => known.get(t)!);
   const t2 = Date.now();
 
-  // The user may have deleted or replaced the document while we were embedding.
-  // (Enrichment runs later in the background: the document is searchable as soon as it is indexed.)
-  if (!stillProcessing(docId)) return;
+  // The user may have deleted or replaced the document while we were embedding, or this run's job
+  // may have been reaped and claimed again. (Enrichment runs later, in the background.)
+  if (!ownsJob(docId, attempt)) throw new JobLostError(`${doc.filename}: job no longer owned by this run`);
 
-  withTransaction(() => {
+  const replaced = withTransaction(() => {
+    if (!ownsJob(docId, attempt)) throw new JobLostError(`${doc.filename}: job no longer owned by this run`);
+    // A staged new version: the live one it replaces goes in the same transaction, so there is
+    // never a moment with both versions searchable, or with neither.
+    const old = doc.replaces_id
+      ? (db.prepare('SELECT id, stored_path FROM documents WHERE id = ? AND user_id = ?').get(doc.replaces_id, doc.user_id) as
+          | { id: string; stored_path: string }
+          | undefined)
+      : undefined;
+    if (old) {
+      db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(old.id, doc.user_id);
+      scrubDocumentCitations(doc.user_id, old.id);
+    }
     db.prepare('DELETE FROM chunks WHERE document_id = ?').run(docId);
     const insertChunk = db.prepare(
       `INSERT INTO chunks (document_id, user_id, idx, kind, heading_path, page_start, page_end, text)
@@ -107,10 +129,16 @@ export async function processDocument(docId: string): Promise<void> {
     db.prepare(
       `UPDATE documents
        SET status = 'ready', pages = ?, error = NULL, chunker_version = ?, embed_space = ?, updated_at = ?,
-           enrichment = ?, enrich_attempts = 0, next_enrich_at = 0, doc_type = NULL, summary = NULL
+           enrichment = ?, enrich_attempts = 0, next_enrich_at = 0, doc_type = NULL, summary = NULL,
+           replaces_id = NULL
        WHERE id = ?`,
     ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), config.ENRICHMENT === 'on' ? 'pending' : 'none', docId);
+    return old ?? null;
   });
+  if (replaced) {
+    await removeStoredFile(replaced.stored_path);
+    checkpointAfterDelete();
+  }
   const t3 = Date.now();
 
   console.log(

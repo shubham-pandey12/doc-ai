@@ -1,10 +1,10 @@
-import { EMBED_SPACE, db } from '../db.js';
+import { EMBED_SPACE, db, retryFileDeletions } from '../db.js';
 import { aiStatus } from '../config.js';
 import { AiServiceError } from '../llm.js';
 import { CHUNKER_VERSION } from './chunk.js';
 import { enrichDocument, enrichmentEnabled } from './enrich.js';
 import { UserFacingError } from './extract.js';
-import { processDocument } from './process.js';
+import { JobLostError, processDocument } from './process.js';
 
 /**
  * Durable ingestion queue backed by the documents table. Jobs survive restarts, transient
@@ -16,8 +16,12 @@ const CONCURRENCY = 2;
 const MAX_ATTEMPTS = 4;
 const POLL_MS = 2000;
 const BACKOFF_MS = [5_000, 30_000, 120_000];
-/** A job 'processing' longer than this is assumed lost (hung call, crashed handler) and re-queued. */
+/**
+ * A job whose run has not reported in for this long is assumed lost (hung call, crashed handler)
+ * and re-queued. Runs report every HEARTBEAT_MS, so a slow but healthy job is never reclaimed.
+ */
 const STALE_MS = 10 * 60_000;
+const HEARTBEAT_MS = 60_000;
 
 /** Enrichment uses the answer model's quota, so it runs one document at a time, after ingestion. */
 const ENRICH_MAX_ATTEMPTS = 4;
@@ -68,15 +72,29 @@ function claimNext(): { id: string; filename: string; attempts: number } | undef
 }
 
 async function run(job: { id: string; filename: string; attempts: number }): Promise<void> {
+  // Every status write below is guarded by "attempts = this run's claim": a run whose job was
+  // taken over never overwrites the newer run's state.
+  const heartbeat = setInterval(() => {
+    db.prepare("UPDATE documents SET updated_at = ? WHERE id = ? AND status = 'processing' AND attempts = ?").run(
+      Date.now(),
+      job.id,
+      job.attempts,
+    );
+  }, HEARTBEAT_MS);
+  heartbeat.unref();
   try {
-    await processDocument(job.id);
+    await processDocument(job.id, job.attempts);
   } catch (err) {
+    if (err instanceof JobLostError) {
+      console.warn(`[worker] ${err.message}; stopping this run`);
+      return;
+    }
     const quotaWait = quotaWaitMs(err);
     if (quotaWait !== null) {
       console.warn(`[worker] ${job.filename}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
       db.prepare(
-        "UPDATE documents SET status = 'queued', attempts = attempts - 1, next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing'",
-      ).run(Date.now() + quotaWait, job.id);
+        "UPDATE documents SET status = 'queued', attempts = attempts - 1, next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
+      ).run(Date.now() + quotaWait, job.id, job.attempts);
       return;
     }
     const transient = isTransient(err);
@@ -84,19 +102,24 @@ async function run(job: { id: string; filename: string; attempts: number }): Pro
       const delay = BACKOFF_MS[Math.min(job.attempts - 1, BACKOFF_MS.length - 1)]!;
       console.warn(`[worker] ${job.filename} attempt ${job.attempts} failed, retrying in ${delay / 1000}s:`, (err as Error).message);
       db.prepare(
-        "UPDATE documents SET status = 'queued', next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing'",
-      ).run(Date.now() + delay, job.id);
+        "UPDATE documents SET status = 'queued', next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
+      ).run(Date.now() + delay, job.id, job.attempts);
       return;
     }
-    const message =
+    const base =
       err instanceof UserFacingError
         ? err.message
         : 'The AI service failed repeatedly while processing this file. Please retry later.';
+    const staged = db.prepare('SELECT replaces_id FROM documents WHERE id = ?').get(job.id) as { replaces_id: string | null } | undefined;
+    const message = staged?.replaces_id ? `${base} The previous version is still in use.` : base;
     console.error(`[worker] ${job.filename} failed permanently:`, err);
-    db.prepare("UPDATE documents SET status = 'failed', error = ? WHERE id = ? AND status = 'processing'").run(
+    db.prepare("UPDATE documents SET status = 'failed', error = ? WHERE id = ? AND status = 'processing' AND attempts = ?").run(
       message,
       job.id,
+      job.attempts,
     );
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -215,6 +238,8 @@ export function startWorker(): void {
     console.log(`[worker] resumed ${resumed.changes} and re-indexing ${stale.changes} document(s)`);
   }
 
+  void retryFileDeletions();
+  setInterval(() => void retryFileDeletions(), 10 * 60_000).unref();
   timer = setInterval(pump, POLL_MS);
   timer.unref();
   pump();

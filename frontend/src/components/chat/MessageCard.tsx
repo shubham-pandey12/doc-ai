@@ -136,7 +136,7 @@ export function MessageCard({
                           {formatPage(m)}
                         </div>
                         {m.deleted || m.excerpt === null ? (
-                          <p className="mt-1 italic text-[var(--text-muted)]">Source deleted</p>
+                          <p className="mt-1 italic text-[var(--text-muted)]">{m.outdated ? 'Replaced by a newer version' : 'Source deleted'}</p>
                         ) : (
                           <pre className="mt-1.5 whitespace-pre-wrap break-words font-sans text-xs leading-relaxed text-[var(--text-secondary)]">
                             {m.excerpt}

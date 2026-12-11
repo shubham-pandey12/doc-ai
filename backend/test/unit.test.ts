@@ -184,6 +184,15 @@ describe('intent routing', () => {
   it('finds documents named in the question', () => {
     assert.deepEqual(classifyIntent('What does the contract say about fees?', files).namedDocuments, ['sample-contract.txt']);
   });
+
+  it('never pulls an older version in by a shared name word (Codex #10)', () => {
+    const versions = ['policy-v1.txt', 'policy-v2.txt', 'plan.txt'];
+    assert.deepEqual(classifyIntent('Which offices are in policy-v2.txt?', versions).namedDocuments, ['policy-v2.txt']);
+    assert.deepEqual(classifyIntent('What does policy v2 say about offices?', versions).namedDocuments, ['policy-v2.txt']);
+    assert.deepEqual(classifyIntent('What does the policy say about offices?', versions).namedDocuments, []);
+    assert.deepEqual(classifyIntent('Give me an explanation of the refund rules', versions).namedDocuments, []);
+    assert.deepEqual(classifyIntent('What is in data.txt?', ['a.txt', 'data.txt']).namedDocuments, ['data.txt']);
+  });
 });
 
 describe('layout-aware chunking', () => {

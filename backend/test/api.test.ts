@@ -244,10 +244,79 @@ describe('chat API (end to end)', () => {
     const r = await alice.ask('What is the Q1 budget for Datadog?');
     const files = [...r.body.message.sources, ...(r.body.message.closestMatches ?? [])].map((s: { filename: string }) => s.filename);
     assert.ok(!files.includes('sample-table.pdf'));
+    // Answers that used the deleted document are gone from history, not just stripped of excerpts.
     const history = (await alice.json('GET', '/api/chat/history')).body.messages;
     for (const m of history) {
-      for (const s of m.sources) if (s.documentId === docIds['sample-table.pdf']) assert.equal(s.excerpt, null);
+      for (const s of [...m.sources, ...(m.closestMatches ?? [])]) assert.notEqual(s.documentId, docIds['sample-table.pdf']);
+      assert.doesNotMatch(m.content, /Datadog Monitoring/);
     }
+  });
+
+  it('a new version that fails keeps the previous version live', async () => {
+    const good = fs.readFileSync(path.join(samplesDir, 'sample-policy.pdf'));
+    assert.equal((await alice.upload('handbook.pdf', good)).status, 201);
+    await alice.waitReady();
+    const staged = await alice.upload('handbook.pdf', Buffer.from('%PDF-1.7\nthis is not really a pdf\n'));
+    assert.equal(staged.status, 201);
+    assert.equal(staged.body.staged, true);
+    type Doc = { id: string; filename: string; status: string; error: string | null; replacesId: string | null };
+    let docs: Doc[] = [];
+    for (let i = 0; i < 100; i++) {
+      docs = (await alice.json('GET', '/api/documents')).body.documents.filter((d: Doc) => d.filename === 'handbook.pdf');
+      if (docs.some((d) => d.status === 'failed')) break;
+      await sleep(150);
+    }
+    const live = docs.find((d) => !d.replacesId)!;
+    const failed = docs.find((d) => d.status === 'failed')!;
+    assert.equal(live.status, 'ready', 'the working version is still there');
+    assert.equal(failed.replacesId, live.id);
+    assert.match(failed.error ?? '', /previous version is still in use/);
+    const r = await alice.ask('How much is the home office stipend for new employees?', [live.id]);
+    assert.equal(r.body.message.notFound, false);
+    // Clean up the failed candidate; the live document is unaffected.
+    assert.equal((await alice.json('DELETE', `/api/documents/${failed.id}`)).status, 200);
+    assert.equal((await alice.json('DELETE', `/api/documents/${live.id}`)).status, 200);
+  });
+
+  it('deleted text is gone from the database file and the WAL', async () => {
+    const marker = 'Quillfeather Vandermolen';
+    const up = await alice.upload('marker.txt', Buffer.from(`Contacts\nThe escalation contact is ${marker}.\n`));
+    await alice.waitReady();
+    const r = await alice.ask('Who is the escalation contact?');
+    assert.match(r.body.message.content, /Quillfeather/);
+    assert.equal((await alice.json('DELETE', `/api/documents/${up.body.document.id}`)).status, 200);
+    const dir = process.env.DATA_DIR!;
+    for (const f of ['app.db', 'app.db-wal']) {
+      const file = path.join(dir, f);
+      if (!fs.existsSync(file)) continue;
+      const bytes = fs.readFileSync(file);
+      assert.equal(bytes.includes(Buffer.from('Quillfeather')), false, `marker found in ${f}`);
+    }
+  });
+
+  it('an answer still being written when history is cleared is not saved', async () => {
+    let clearing: Promise<unknown> | null = null;
+    const r = await alice.askStream('How much is the home office stipend for new employees?', undefined, (e) => {
+      if (e === 'delta' && !clearing) clearing = alice.json('DELETE', '/api/chat/history');
+    });
+    await clearing;
+    assert.equal(r.events.at(-1)!.event, 'error');
+    assert.equal(r.events.at(-1)!.data.code, 'stale_sources');
+    assert.equal((await alice.json('GET', '/api/chat/history')).body.messages.length, 0);
+  });
+
+  it('an answer whose document is deleted while it is written is not saved', async () => {
+    const up = await alice.upload('codeword.txt', Buffer.from('Project Note\nThe temporary code word is zebra forty two.\n'));
+    await alice.waitReady();
+    let deletion: Promise<unknown> | null = null;
+    const r = await alice.askStream('What is the temporary code word?', undefined, (e) => {
+      if (e === 'delta' && !deletion) deletion = alice.json('DELETE', `/api/documents/${up.body.document.id}`);
+    });
+    await deletion;
+    assert.equal(r.events.at(-1)!.event, 'error');
+    assert.equal(r.events.at(-1)!.data.code, 'stale_sources');
+    const history = (await alice.json('GET', '/api/chat/history')).body.messages;
+    assert.ok(history.every((m: { content: string }) => !/zebra/.test(m.content)));
   });
 
   it('answers greetings and library questions without search or an LLM call', async () => {

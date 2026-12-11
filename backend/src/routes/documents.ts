@@ -4,9 +4,9 @@ import path from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { requireAuth } from '../auth.js';
-import { scrubDocumentCitations } from '../chat/citations.js';
+import { purgeDocumentFromHistory } from '../chat/citations.js';
 import { aiStatus } from '../config.js';
-import { UPLOADS_DIR, db, withTransaction } from '../db.js';
+import { UPLOADS_DIR, checkpointAfterDelete, db, removeStoredFile, withTransaction } from '../db.js';
 import { kickWorker } from '../ingest/worker.js';
 
 const router = Router();
@@ -30,9 +30,10 @@ interface DocumentRow {
   summary: string | null;
   error: string | null;
   created_at: number;
+  replaces_id?: string | null;
 }
 
-const DOC_COLUMNS = 'id, filename, status, pages, summary, error, created_at';
+const DOC_COLUMNS = 'id, filename, status, pages, summary, error, created_at, replaces_id';
 
 function serializeDocument(row: DocumentRow) {
   return {
@@ -44,6 +45,8 @@ function serializeDocument(row: DocumentRow) {
     summary: row.summary,
     error: row.error,
     createdAt: row.created_at,
+    // A new version being indexed: the live document with this id stays in use until it is ready.
+    replacesId: row.replaces_id ?? null,
   };
 }
 
@@ -124,13 +127,16 @@ router.post(
       const userId = req.userId!;
       const contentHash = crypto.createHash('sha256').update(file.buffer).digest('hex');
       type Existing = DocumentRow & { stored_path: string; content_hash: string | null };
-      const findExisting = () =>
+      const findLive = () =>
         db
-          .prepare(`SELECT ${DOC_COLUMNS}, stored_path, content_hash FROM documents WHERE user_id = ? AND filename = ?`)
+          .prepare(
+            `SELECT ${DOC_COLUMNS}, stored_path, content_hash FROM documents
+             WHERE user_id = ? AND filename = ? AND replaces_id IS NULL`,
+          )
           .get(userId, filename) as Existing | undefined;
 
       // Fast path: same name, same bytes, already indexed — nothing to do.
-      const unchanged = findExisting();
+      const unchanged = findLive();
       if (unchanged && unchanged.content_hash === contentHash && unchanged.status === 'ready') {
         res.status(200).json({ document: serializeDocument(unchanged), unchanged: true });
         return;
@@ -145,25 +151,41 @@ router.post(
       const docId = crypto.randomUUID();
       const now = Date.now();
 
-      // New version replaces the old one atomically: the old document, its chunks and its index
-      // entries (via trigger) disappear in the same transaction, so stale text is never retrievable.
-      // The lookup happens inside the transaction, so two simultaneous uploads of the same name
-      // replace each other instead of hitting the UNIQUE constraint.
-      const replaced = withTransaction(() => {
-        const existing = findExisting();
-        if (existing) {
-          db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
-          scrubDocumentCitations(userId, existing.id);
+      // A new version of an indexed document is staged: it is indexed next to the live one, which
+      // stays searchable, and replaces it in one transaction once it is ready (see processDocument).
+      // If the new version fails, the old one is still there. A live document with no index yet
+      // (never processed, or failed) has nothing worth keeping and is replaced at once.
+      // The lookup runs inside the transaction, so simultaneous uploads of one name stay consistent.
+      const result = withTransaction(() => {
+        const live = findLive();
+        const filesToRemove: string[] = [];
+        // An earlier staged version of this name is superseded by this upload.
+        const earlier = db
+          .prepare('SELECT id, stored_path FROM documents WHERE user_id = ? AND filename = ? AND replaces_id IS NOT NULL')
+          .all(userId, filename) as { id: string; stored_path: string }[];
+        for (const e of earlier) {
+          db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(e.id, userId);
+          filesToRemove.push(e.stored_path);
+        }
+        let replacesId: string | null = null;
+        // Anything already indexed is kept live, including a document being re-indexed after an
+        // upgrade (its old chunks stay searchable until the new version replaces it).
+        const indexed = live && db.prepare('SELECT 1 FROM chunks WHERE document_id = ? LIMIT 1').get(live.id);
+        if (live && indexed) {
+          replacesId = live.id;
+        } else if (live) {
+          db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(live.id, userId);
+          filesToRemove.push(live.stored_path);
         }
         db.prepare(
-          `INSERT INTO documents (id, user_id, filename, stored_path, content_hash, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)`,
-        ).run(docId, userId, filename, newStoredPath, contentHash, now, now);
-        return existing ?? null;
+          `INSERT INTO documents (id, user_id, filename, stored_path, content_hash, status, created_at, updated_at, replaces_id)
+           VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+        ).run(docId, userId, filename, newStoredPath, contentHash, now, now, replacesId);
+        return { live: live ?? null, replacesId, filesToRemove };
       });
 
       newStoredPath = null;
-      if (replaced) await fs.promises.unlink(replaced.stored_path).catch(() => {});
+      for (const f of result.filesToRemove) await removeStoredFile(f);
 
       kickWorker();
       res.status(201).json({
@@ -175,11 +197,14 @@ router.post(
           summary: null,
           error: null,
           created_at: now,
+          replaces_id: result.replacesId,
         }),
-        replaced: Boolean(replaced),
+        replaced: Boolean(result.live),
+        // The previous version stays in use until this one is ready.
+        staged: Boolean(result.replacesId),
       });
     } catch (err) {
-      if (newStoredPath) await fs.promises.unlink(newStoredPath).catch(() => {});
+      if (newStoredPath) await removeStoredFile(newStoredPath);
       next(err);
     }
   },
@@ -232,13 +257,17 @@ router.delete('/:id', async (req: Request, res: Response, next: NextFunction) =>
     }
 
     // Chunks cascade from the document, and a trigger removes their vector and keyword entries.
-    withTransaction(() => {
+    // Answers that used the document are removed from chat history with it.
+    const removedMessages = withTransaction(() => {
       db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
-      scrubDocumentCitations(userId, existing.id);
+      // A new version waiting to replace this document becomes the live one.
+      db.prepare('UPDATE documents SET replaces_id = NULL WHERE replaces_id = ? AND user_id = ?').run(existing.id, userId);
+      return purgeDocumentFromHistory(userId, existing.id);
     });
-    await fs.promises.unlink(existing.stored_path).catch(() => {});
+    await removeStoredFile(existing.stored_path);
+    checkpointAfterDelete();
 
-    res.json({ ok: true });
+    res.json({ ok: true, removedMessages });
   } catch (err) {
     next(err);
   }

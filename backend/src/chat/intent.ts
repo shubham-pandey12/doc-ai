@@ -56,15 +56,34 @@ function words(text: string): string[] {
   return text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 }
 
-/** Filenames whose distinctive name words appear in the question ("the contract" → sample-contract.txt). */
+const GENERIC_NAME_WORDS = new Set(['sample', 'final', 'copy', 'draft', 'document', 'file', 'version', 'new', 'old']);
+
+/**
+ * Documents the question names. A full filename ("policy-v2.txt") or full name ("policy v2")
+ * selects exactly those documents. Otherwise a name word counts only when it is distinctive: it
+ * appears in exactly one filename ("the contract" → sample-contract.txt). A word shared by several
+ * files ("policy" in policy-v1 and policy-v2) names none of them, so an older version is never
+ * pulled in by a question about a newer one.
+ */
 function namedDocuments(question: string, filenames: string[]): string[] {
-  const q = new Set(words(question));
-  return filenames.filter((f) => {
-    const stem = f.replace(/\.[a-z0-9]+$/i, '');
-    if (question.toLowerCase().includes(stem.toLowerCase())) return true;
-    const parts = words(stem.replace(/[_-]+/g, ' ')).filter((w) => w.length > 3 && !['sample', 'final', 'copy', 'draft', 'document'].includes(w));
-    return parts.length > 0 && parts.some((w) => q.has(w));
-  });
+  const q = question.toLowerCase();
+  const normalise = (t: string) => t.toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const qNorm = ` ${normalise(question)} `;
+  const stems = filenames.map((f) => f.replace(/\.[a-z0-9]+$/i, ''));
+
+  // 1. Exact filenames, then whole names, matched on word boundaries.
+  const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const exact = filenames.filter((f) => new RegExp(`(?<![\\p{L}\\p{N}])${escape(f.toLowerCase())}(?![\\p{L}\\p{N}])`, 'u').test(q));
+  if (exact.length > 0) return exact;
+  const whole = filenames.filter((_, i) => normalise(stems[i]!).length > 2 && qNorm.includes(` ${normalise(stems[i]!)} `));
+  if (whole.length > 0) return whole;
+
+  // 2. Distinctive name words.
+  const qWords = new Set(words(question));
+  const nameWords = stems.map((st) => words(st.replace(/[_-]+/g, ' ')).filter((w) => w.length > 3 && !GENERIC_NAME_WORDS.has(w)));
+  const owners = new Map<string, number>();
+  for (const ws of nameWords) for (const w of new Set(ws)) owners.set(w, (owners.get(w) ?? 0) + 1);
+  return filenames.filter((_, i) => nameWords[i]!.some((w) => owners.get(w) === 1 && qWords.has(w)));
 }
 
 function compareParts(question: string): string[] {
