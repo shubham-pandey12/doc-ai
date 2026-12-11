@@ -39,6 +39,7 @@ export default function RootLayout({
     // Browser extensions (e.g. Bitdefender's bis_* attributes) inject attributes before hydration.
     <html
       lang="en"
+      data-scroll-behavior="smooth"
       className={`${inter.variable} ${newsreader.variable} ${jetbrainsMono.variable}`}
       suppressHydrationWarning
     >
