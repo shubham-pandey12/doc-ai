@@ -181,8 +181,8 @@ const FOLLOW_UP =
  */
 export function buildSearchQueries(question: string, history: HistoryTurn[]): string[] {
   const previous = [...history].reverse().find((m) => m.role === 'user')?.content.trim();
-  const words = question.trim().split(/\s+/).length;
-  if (!previous || (!FOLLOW_UP.test(question) && words > 5)) return [question];
+  // Only real follow-ups: a short standalone question ("name", "skills") is not one.
+  if (!previous || !FOLLOW_UP.test(question)) return [question];
   return [question, `${previous.slice(0, 500)}\n${question}`];
 }
 
@@ -275,6 +275,9 @@ export async function retrievePassages(
   const k = filtered ? CANDIDATES * 4 : CANDIDATES;
   const comparing = intent.kind === 'compare';
 
+  const whole = wholeScope(userId, documentIds, intent.namedDocuments ?? []);
+  if (whole) return whole;
+
   const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
   const vectors = await embedQueries(queries);
   const t1 = Date.now();
@@ -313,9 +316,9 @@ export async function retrievePassages(
     return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'no candidates' } };
   }
 
-  // For follow-ups the reranker judges against the question with its context.
-  const rerankQuery = queries.length > 1 && !comparing ? queries[1]! : question;
-  const scores = await rerankScores(rerankQuery, pool.map(rerankText));
+  // Follow-ups are scored against the question with its context; everything else against the question itself.
+  const followUp = !comparing && queries.length > 1 && queries[1]!.endsWith(`\n${question}`);
+  const scores = await rerankScores(followUp ? queries[1]! : question, pool.map(rerankText));
   const t2 = Date.now();
 
   const finalK = comparing ? COMPARE_K : FINAL_K;
@@ -362,6 +365,56 @@ export async function retrievePassages(
   console.log('[retrieve]', JSON.stringify(debug));
 
   return { passages, closestMatches: notFound ? ordered.slice(0, 3) : [], notFound, confidence, debug };
+}
+
+/** Removes the start of `next` that repeats the end of `prev` (chunks overlap by up to ~200 chars). */
+export function trimOverlap(prev: string, next: string): string {
+  const max = Math.min(prev.length, next.length, 400);
+  for (let n = max; n >= 20; n--) {
+    if (prev.endsWith(next.slice(0, n))) return next.slice(n).trimStart();
+  }
+  return next;
+}
+
+/**
+ * Small scopes are read whole: every chunk of every document in scope, in reading order. Scope is
+ * the selected documents, else the documents named in the question, else all ready documents.
+ * Returns null when the scope is larger than WHOLE_CONTEXT_MAX_CHARS (search is used instead).
+ */
+function wholeScope(userId: string, documentIds: string[] | undefined, namedFiles: string[]): RetrievalResult | null {
+  const limit = config.WHOLE_CONTEXT_MAX_CHARS;
+  if (limit <= 0) return null;
+  let scope = documentIds && documentIds.length > 0 ? documentIds : undefined;
+  if (!scope) {
+    const named = documentIdsByName(userId, namedFiles);
+    if (named.length > 0) scope = named;
+  }
+  const docFilter = scope ? `AND d.id IN (${scope.map(() => '?').join(',')})` : '';
+  const base = `FROM chunks c JOIN documents d ON d.id = c.document_id
+     WHERE c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ? ${docFilter}`;
+  const args = [userId, userId, EMBED_SPACE, ...(scope ?? [])];
+  const size = db.prepare(`SELECT COALESCE(SUM(LENGTH(c.text)), 0) AS n, COUNT(*) AS c ${base}`).get(...args) as {
+    n: number;
+    c: number;
+  };
+  if (size.c === 0 || size.n > limit) return null;
+
+  const rows = db
+    .prepare(
+      `SELECT c.id, c.document_id, d.filename, c.heading_path, c.kind, c.page_start, c.page_end, c.text
+       ${base} ORDER BY d.filename COLLATE NOCASE, c.document_id, c.idx`,
+    )
+    .all(...args) as unknown as ChunkRow[];
+  const passages: RetrievedPassage[] = [];
+  for (const r of rows) {
+    const prev = passages[passages.length - 1];
+    const text = prev && prev.documentId === r.document_id ? trimOverlap(prev.text, r.text) : r.text;
+    if (!text.trim()) continue;
+    passages.push({ ...toPassage(r, null), text });
+  }
+  const debug = { intent: 'whole-scope', documents: new Set(rows.map((r) => r.document_id)).size, passages: passages.length, chars: size.n };
+  console.log('[retrieve]', JSON.stringify(debug));
+  return { passages, closestMatches: [], notFound: false, confidence: 'high', debug };
 }
 
 /**

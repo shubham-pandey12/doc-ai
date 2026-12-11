@@ -40,8 +40,8 @@ const envSchema = z.object({
   /** Local claim verifier (NLI): removes answer sentences their cited passage contradicts. */
   VERIFIER: z.enum(['local', 'off']).optional().default('local'),
   VERIFIER_MODEL: z.string().optional().default('Xenova/nli-deberta-v3-xsmall'),
-  /** Contradiction probability at which a sentence is removed (correct claims measured <= 0.26). */
-  CONTRADICTION_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.7),
+  /** Contradiction probability at which a sentence is removed (contradictions measured 0.80-1.00, correct claims <= 0.26; 0.9 so paraphrases are never removed). */
+  CONTRADICTION_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.9),
   /** CPU threads for the reranker and verifier. Measured on 22 cores: 4 is fastest and steadiest. */
   RERANKER_THREADS: z.coerce.number().int().min(1).max(64).default(4),
   /**
@@ -50,6 +50,13 @@ const envSchema = z.object({
    * one answerable paraphrase scored -10.1, which is why similarity must agree before refusing).
    */
   MIN_RERANK_SCORE: z.coerce.number().default(-9),
+  /**
+   * When the documents in scope total at most this many characters, the answer model reads all of
+   * them in order instead of the top search hits (about 6k tokens). Questions whose answer is spread
+   * over several sections (counts, lists, timelines) fail when only a few passages are retrieved.
+   * 0 turns it off.
+   */
+  WHOLE_CONTEXT_MAX_CHARS: z.coerce.number().int().min(0).default(24000),
   /**
    * Development/evaluation only (ignored in production): a persistent embedding cache file, so
    * repeated eval runs over the same sample files don't spend embedding quota again.

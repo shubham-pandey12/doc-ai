@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { enforceGrounding, splitSentences } from '../src/chat/answer.js';
-import { buildSearchQueries, toFtsQuery, type RetrievedPassage } from '../src/chat/retrieve.js';
+import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
 import { escapeXml } from '../src/prompt.js';
@@ -267,5 +267,58 @@ describe('claim verification in the grounding guard', () => {
     const [bad] = citedClaims(raw, docs);
     const r = enforceGrounding(raw, docs, { contradicted: new Set([bad!.sentence]) });
     assert.equal(r.content, 'The Client owns them after payment [1].');
+  });
+});
+
+describe('derived answers', () => {
+  const resume = [
+    passage('Moresand Technologies | Bengaluru. Software Development Engineer 2 | Mar 2025 - Present', 'Work Experience'),
+    passage('MAQ Software | Noida. Software Engineer 1 | Apr 2024 - Feb 2025', 'Work Experience'),
+  ];
+
+  it('keeps a count that matches the listed items and drops one that does not', () => {
+    const ok = enforceGrounding('- Moresand Technologies [1]\n- MAQ Software [2]\n\nThat is 2 companies [1][2].', resume);
+    assert.match(ok.content, /2 companies/);
+    const bad = enforceGrounding('- Moresand Technologies [1]\n- MAQ Software [2]\n\nThat is 7 companies [1][2].', resume);
+    assert.doesNotMatch(bad.content, /7 companies/);
+  });
+
+  it('accepts a count of items named in the same sentence', () => {
+    const r = enforceGrounding('He worked at 2 companies: Moresand Technologies and MAQ Software [1][2].', resume);
+    assert.match(r.content, /2 companies/);
+  });
+
+  it('accepts sums and year differences of cited figures', () => {
+    const p = [passage('Hardware: $1,200. Software: $300. Joined in 2020, left in 2024.')];
+    assert.match(enforceGrounding('The total is $1,500 [1].', p).content, /1,500/);
+    assert.match(enforceGrounding('That is 4 years [1].', p).content, /4 years/);
+    assert.doesNotMatch(enforceGrounding('The total is $9,999 [1].', p).content, /9,999/);
+  });
+
+  it('lets list items inherit the citation their list closes with', () => {
+    const r = enforceGrounding('Employers:\n- Moresand Technologies\n- MAQ Software [1][2]', resume);
+    assert.match(r.content, /Moresand Technologies/);
+    assert.match(r.content, /MAQ Software/);
+  });
+
+  it('notes when unverifiable statements were removed', () => {
+    const r = enforceGrounding('He was CEO of Google.', resume);
+    assert.equal(r.cited.size, 0);
+  });
+});
+
+describe('whole-scope reading', () => {
+  it('removes the overlap a chunk repeats from the previous one', () => {
+    const prev = 'Alpha beta gamma. The overlapping tail of the chunk is here.';
+    assert.equal(trimOverlap(prev, 'The overlapping tail of the chunk is here. New text.'), 'New text.');
+    assert.equal(trimOverlap(prev, 'Unrelated start.'), 'Unrelated start.');
+  });
+});
+
+describe('short questions are not follow-ups', () => {
+  it('does not merge a short standalone question with the previous one', () => {
+    const history = [{ role: 'user' as const, content: 'college' }];
+    assert.deepEqual(buildSearchQueries('name', history), ['name']);
+    assert.equal(buildSearchQueries('what about his skills?', history).length, 2);
   });
 });

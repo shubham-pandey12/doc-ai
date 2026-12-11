@@ -19,6 +19,8 @@ process.env.JWT_SECRET ??= 'test-only-secret-that-is-at-least-32-characters';
 process.env.DEV_ADMIN_EMAIL = '';
 process.env.DEV_ADMIN_PASSWORD = '';
 process.env.SUMMARIES = 'off';
+// The API tests exercise search; small samples would otherwise be read whole (unit-tested separately).
+process.env.WHOLE_CONTEXT_MAX_CHARS ??= '0';
 
 process.on('exit', () => {
   try {

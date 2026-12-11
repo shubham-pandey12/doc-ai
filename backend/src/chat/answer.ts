@@ -16,12 +16,16 @@ const SYSTEM_PROMPT = [
   '(e.g. "college" for "Institute of Technology", "pay" for "compensation", "laptop goes missing" for "lost device").',
   '',
   'Rules:',
-  '1. Use only facts stated in the evidence. No outside knowledge, no guessing, no arithmetic the passages do not support.',
-  '2. End EVERY sentence that states a fact with its citation, e.g. [1] or [2][3]. A sentence without a citation will be deleted.',
-  `3. If the evidence does not answer the question, reply exactly: "${NOT_FOUND_MESSAGE}"`,
-  '4. If the evidence only partly answers it, answer that part and say what is missing.',
-  '5. If passages disagree, say so and cite each side.',
-  '6. Copy figures, dates and names exactly as written. Be concise; use short bullet lists for multiple items.',
+  '1. Use only facts stated in the evidence. No outside knowledge, no guessing.',
+  '2. You MAY count, add, subtract or compare items and figures that the evidence states (e.g. "how many companies",',
+  '   "total cost", "years between two dates"). First list every item you counted or used, each with its citation,',
+  '   then give the result in a sentence that cites the same passages, e.g. "That is 2 companies [1]."',
+  '   Read ALL passages before counting: items of one list can be spread over several passages.',
+  '3. End EVERY sentence that states a fact with its citation, e.g. [1] or [2][3]. A sentence without a citation will be deleted.',
+  `4. Only if no part of the question is answered by the evidence, reply exactly: "${NOT_FOUND_MESSAGE}"`,
+  '5. If the evidence only partly answers it, answer that part and say what is missing.',
+  '6. If passages disagree, say so and cite each side.',
+  '7. Copy figures, dates and names exactly as written. Be concise; use short bullet lists for multiple items.',
 ].join('\n');
 
 export interface HistoryTurn {
@@ -125,21 +129,66 @@ export interface GroundingOptions {
   contradicted?: Set<string>;
 }
 
+const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+/;
+
+/**
+ * Numbers an answer may state without them appearing in a cited passage, because they can be
+ * recomputed from it: sums and differences of two cited figures (totals, durations between years),
+ * years from a cited year to now ("Mar 2025 - Present"), and counts of the items the answer lists.
+ */
+export function derivedNumbers(citedNumbers: string[], listCount: number, sentenceItems: number): Set<string> {
+  const out = new Set<string>();
+  const values = [...new Set(citedNumbers.map(Number).filter(Number.isFinite))].slice(0, 80);
+  for (let i = 0; i < values.length; i++) {
+    for (let j = i + 1; j < values.length; j++) {
+      out.add(normaliseNumber(String(values[i]! + values[j]!)));
+      out.add(normaliseNumber(String(Math.abs(values[i]! - values[j]!))));
+    }
+  }
+  const year = new Date().getFullYear();
+  for (const v of values) if (v >= 1900 && v <= year) out.add(String(year - v));
+  for (const n of [listCount, sentenceItems]) if (n > 0) out.add(String(n));
+  return out;
+}
+
+/** Items enumerated in one sentence ("Moresand Technologies and MAQ Software" → 2). */
+function enumeratedItems(sentence: string): number {
+  const parts = sentence.replace(CITATION, '').split(/,|\band\b|;/i).filter((s) => s.trim().length > 1);
+  return parts.length >= 2 ? parts.length : 0;
+}
+
 export function enforceGrounding(raw: string, passages: RetrievedPassage[], options: GroundingOptions = {}) {
   const dropped: string[] = [];
   const cited = new Set<number>();
   const passageNumbers = passages.map(
     (p) => new Set(numbersIn([p.text, p.headingPath, p.filename, pageLabel(p)].join(' '))),
   );
+  const listCount = raw.split('\n').filter((l) => LIST_ITEM.test(l)).length;
+  // A list item without its own citation inherits the one its list closes with (and vice versa
+  // for a lead-in): models often cite a whole short list once.
+  const rawLines = raw.split('\n');
+  const inheritedCitation = (i: number): string => {
+    for (let j = i + 1; j < rawLines.length && LIST_ITEM.test(rawLines[j]!); j++) {
+      const m = rawLines[j]!.match(/(?:\[\d+\])+\s*$/);
+      if (m) return m[0];
+    }
+    for (let j = i - 1; j >= 0 && LIST_ITEM.test(rawLines[j]!); j--) {
+      const m = rawLines[j]!.match(/(?:\[\d+\])+\s*$/);
+      if (m) return m[0];
+    }
+    return '';
+  };
 
   const lines: { text: string; header: boolean }[] = [];
-  for (const line of raw.split('\n')) {
+  for (const [lineNo, line] of rawLines.entries()) {
     if (!line.trim()) {
       lines.push({ text: '', header: false });
       continue;
     }
     const prefix = line.match(LIST_MARKER)![1]!;
-    const body = line.slice(prefix.length);
+    let body = line.slice(prefix.length);
+    if (LIST_ITEM.test(line) && !CITATION.test(body)) body = `${body.trimEnd()} ${inheritedCitation(lineNo)}`.trimEnd();
+    CITATION.lastIndex = 0;
     const keptSentences: string[] = [];
 
     for (const sentence of splitSentences(body)) {
@@ -157,9 +206,17 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
         dropped.push(sentence.trim());
         continue;
       }
-      if (numbers.some((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)))) {
-        dropped.push(sentence.trim());
-        continue;
+      const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
+      if (unverified.length > 0) {
+        const derived = derivedNumbers(
+          valid.flatMap((id) => [...passageNumbers[id - 1]!]),
+          listCount,
+          enumeratedItems(plain),
+        );
+        if (unverified.some((n) => !derived.has(n))) {
+          dropped.push(sentence.trim());
+          continue;
+        }
       }
       valid.forEach((n) => cited.add(n));
       keptSentences.push(sentence.replace(CITATION, (m, n: string) => (valid.includes(Number(n)) ? m : '')));
@@ -254,6 +311,13 @@ export async function generateGroundedAnswer(
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped };
   }
 
+  // Never hide that something was removed: the reader should know the answer may be incomplete.
+  const removedFacts = dropped.filter((s) => s.replace(CITATION, '').trim().length > 0 && !/:$/.test(s.trim()));
+  const finalContent =
+    removedFacts.length > 0
+      ? `${content}\n\n_Some statements were left out because they could not be verified against the documents._`
+      : content;
+
   const sources: CitationSource[] = [...cited]
     .sort((a, b) => a - b)
     .map((n) => {
@@ -269,5 +333,5 @@ export async function generateGroundedAnswer(
       };
     });
 
-  return { content, sources, notFound: false, dropped };
+  return { content: finalContent, sources, notFound: false, dropped };
 }

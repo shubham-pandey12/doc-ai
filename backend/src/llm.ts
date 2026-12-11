@@ -80,6 +80,8 @@ function isLongQuota(err: unknown): boolean {
 const STALL_COOLDOWN_MS = 60_000;
 const MAX_QUOTA_COOLDOWN_MS = 60 * 60_000;
 const cooldowns = new Map<string, { until: number; kind: AiErrorKind }>();
+/** Models that rejected the thinking-level setting: they are called without it from then on. */
+const noThinkingConfig = new Set<string>();
 
 function coolDown(model: string, kind: AiErrorKind, ms: number): void {
   cooldowns.set(model, { until: Date.now() + ms, kind });
@@ -150,7 +152,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
             systemInstruction: input.system,
             maxOutputTokens: input.maxTokens + GEMINI_THINKING_HEADROOM,
             temperature: 0,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            ...(noThinkingConfig.has(model) ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
             abortSignal: attempt$.signal,
           },
         });
@@ -196,6 +198,17 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           }
           console.warn(`[llm] ${model}: ${status}, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          break;
+        }
+        if (status === 400 && /thinking/i.test(messageOf(err)) && !noThinkingConfig.has(model)) {
+          console.warn(`[llm] ${model}: rejects the thinking setting, retrying without it`);
+          noThinkingConfig.add(model);
+          attempt--;
+          continue;
+        }
+        if (status === 400 || status === 404) {
+          // The model itself is the problem (unsupported parameter, unknown or retired): try the next one.
+          console.warn(`[llm] ${model}: ${status} ${messageOf(err)}; trying next model`);
           break;
         }
         throw new AiServiceError('failed', `Gemini request failed: ${messageOf(err)}`, err);
