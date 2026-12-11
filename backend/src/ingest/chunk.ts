@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 7;
+export const CHUNKER_VERSION = 8;
 
 export interface Chunk {
   idx: number;
@@ -46,6 +46,22 @@ function splitLongLine(line: Line, maxLen: number): Line[] {
   return parts;
 }
 
+/**
+ * A table row too long for one chunk, split so every piece still names its row: continuation
+ * pieces repeat the row's first cell ("Widget (continued) | … $499"), or a fee would lose its item.
+ */
+function splitRow(row: Line, maxLen: number): Line[] {
+  const trimmed = row.text.trim();
+  const label = trimmed.replace(/^\|/, '').split('|')[0]!.trim().slice(0, 80);
+  const lead = trimmed.startsWith('|') ? '| ' : '';
+  const prefix = label ? `${lead}${label} (continued) | ` : '';
+  const parts = splitLongLine(row, Math.max(maxLen - prefix.length, maxLen / 2));
+  return parts.map((p, i) => (i === 0 || !prefix ? p : { page: p.page, text: prefix + p.text }));
+}
+
+/** A markdown table separator line ("|---|:---:|"). */
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+
 const contentLength = (text: string) => text.replace(/\s/g, '').length;
 
 export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = false } = {}): Chunk[] {
@@ -61,11 +77,45 @@ export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = fals
   let firstChunkOnPage = 0;
 
   const currentPath = () => stack.map((h) => h.text).join(' › ');
+  /**
+   * Prose too short to stand as a chunk ("Refunds: no.") is never dropped: it is carried into the
+   * next chunk (it precedes it), or into the last one at the end of the document.
+   */
+  let carry: Line[] = [];
+  let carryPath = '';
+  /** Carried prose that cannot join the chunk about to be emitted stands as its own small chunk. */
+  const emitCarry = () => {
+    if (carry.length === 0) return;
+    const lines = carry;
+    carry = [];
+    chunks.push({
+      idx: chunks.length,
+      kind: 'prose',
+      headingPath: carryPath,
+      pageStart: Math.min(...lines.map((l) => l.page)),
+      pageEnd: Math.max(...lines.map((l) => l.page)),
+      text: lines.map((l) => l.text).join('\n').trim(),
+    });
+  };
 
   /** pageLines: the lines whose pages the chunk cites (a table's rows, not its repeated header). */
   const emit = (kind: Chunk['kind'], headingPath: string, body: Line[], pageLines: Line[] = body) => {
+    const own = body.map((l) => l.text).join('\n').trim();
+    if (!own) return;
+    if (kind === 'prose' && !keepPagesSeparate && contentLength(own) < MIN_CONTENT_CHARS) {
+      if (carry.length > 0 && carryPath !== headingPath) emitCarry();
+      carryPath = headingPath;
+      carry.push(...body.filter((l) => l.text.trim()));
+      return;
+    }
+    // Carried prose joins a prose chunk of its own section (it precedes it); never a table, whose
+    // first line must stay its header and whose pages are its rows' pages.
+    if (carry.length > 0 && kind === 'prose' && carryPath === headingPath) {
+      body = [...carry, ...body];
+      pageLines = body;
+      carry = [];
+    } else emitCarry();
     const text = body.map((l) => l.text).join('\n').trim();
-    if (!text || (kind === 'prose' && !keepPagesSeparate && contentLength(text) < MIN_CONTENT_CHARS)) return;
     chunks.push({
       idx: chunks.length,
       kind,
@@ -111,7 +161,9 @@ export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = fals
     }
     const [headerLine, ...otherLines] = table;
     const header = { page: headerLine!.page, text: pdfTableHeader ?? headerLine!.text };
-    const data = pdfTableHeader ? table : otherLines;
+    // A markdown separator stays under the header in every chunk (it marks the header row), never as a data row.
+    if (!pdfTableHeader && otherLines[0] && TABLE_SEPARATOR.test(otherLines[0].text)) header.text += `\n${otherLines[0].text}`;
+    const data = (pdfTableHeader ? table : otherLines).filter((r) => !TABLE_SEPARATOR.test(r.text));
     // A short prose line immediately above a table on the same page can be its caption.
     const last = prose[prose.length - 1];
     if (last && last.page === header.page && last.text.length <= 120 && /:$|table/i.test(last.text)) {
@@ -119,7 +171,7 @@ export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = fals
       header.text = `${last.text}\n${header.text}`;
     }
     flushProse();
-    const rows = data.flatMap((r) => splitLongLine(r, TARGET_CHARS - Math.min(header.text.length, TARGET_CHARS / 2)));
+    const rows = data.flatMap((r) => splitRow(r, TARGET_CHARS - Math.min(header.text.length, TARGET_CHARS / 2)));
     const path = currentPath();
     let group: Line[] = [];
     let len = header.text.length;
@@ -193,6 +245,14 @@ export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = fals
   }
 
   flushPage();
+  const last = chunks[chunks.length - 1];
+  if (carry.length > 0 && last && last.kind === 'prose' && last.headingPath === carryPath) {
+    last.text = `${last.text}\n${carry.map((l) => l.text).join('\n')}`.trim();
+    last.pageEnd = Math.max(last.pageEnd, ...carry.map((l) => l.page));
+    last.pageStart = Math.min(last.pageStart, ...carry.map((l) => l.page));
+    carry = [];
+  }
+  emitCarry();
   // A very short document (one word, one line) is still searchable: one chunk with all of it.
   if (chunks.length === 0) {
     const all = lines.filter((l) => l.text.trim()).map((l) => ({ page: l.page, text: l.text }));

@@ -533,22 +533,29 @@ export function factUnits(p: RetrievedPassage): FactUnit[] {
   };
   let heading = '';
   let header: string[] | null = null;
+  let seenRow = false;
   const lines = p.text.split('\n');
+  // Markdown rows ("| a | b |"), and in a table chunk PDF rows ("a | b"), which the extractor joins
+  // with " | ". In prose, " | " is a separator ("Phone: 555 1234 | Support hours: 9 to 5"), not a row.
+  const isRow = (l: string) => TABLE_ROW.test(l) || (p.kind === 'table' && l.includes(' | ') && !TABLE_SEPARATOR.test(l));
   for (const [i, line] of lines.entries()) {
     if (!line.trim()) {
       header = null;
       continue;
     }
     if (TABLE_SEPARATOR.test(line)) continue;
-    if (TABLE_ROW.test(line)) {
-      // A first row is a header only when a separator follows it: a chunk that continues a table
-      // across pages starts with a data row.
-      if (TABLE_SEPARATOR.test(lines[i + 1] ?? '')) {
+    if (isRow(line)) {
+      // A first row is a header when a separator follows it, or when it opens a table chunk (the
+      // chunker repeats the header at the top of each). A passage that merely continues a table
+      // starts with a data row.
+      const first = !seenRow;
+      seenRow = true;
+      if (TABLE_SEPARATOR.test(lines[i + 1] ?? '') || (first && p.kind === 'table')) {
         header = cells(line);
         add([p.headingPath, heading], line);
         continue;
       }
-      if (!TABLE_ROW.test(lines[i - 1] ?? '') && !TABLE_SEPARATOR.test(lines[i - 1] ?? '')) header = null;
+      if (!isRow(lines[i - 1] ?? '') && !TABLE_SEPARATOR.test(lines[i - 1] ?? '')) header = null;
       add([p.headingPath, heading, header ? `| ${header.join(' | ')} |` : ''], line, cells(line), header);
       continue;
     }

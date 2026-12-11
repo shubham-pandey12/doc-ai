@@ -110,17 +110,40 @@ function loadChunks(userId: string, ids: number[], documentIds?: string[]): Map<
   return new Map(rows.map((r) => [r.id, r]));
 }
 
-function vectorSearch(userId: string, query: Float32Array, k: number): { id: number; similarity: number }[] {
-  const rows = db
-    .prepare(
-      `SELECT rowid, distance FROM chunks_vec
-       WHERE embedding MATCH ? AND user_id = ? AND k = ?
-       ORDER BY distance`,
-    )
-    .all(new Uint8Array(query.buffer, query.byteOffset, query.byteLength), userId, k) as {
-    rowid: number;
-    distance: number;
-  }[];
+/**
+ * The selected documents' chunks, as a SQL filter on a rowid column: search ranks within the
+ * selection, so the rest of the library can never crowd a selected document out of the top k.
+ */
+function scopeFilter(column: string, userId: string, documentIds?: string[]): { sql: string; args: string[] } {
+  if (!documentIds || documentIds.length === 0) return { sql: '', args: [] };
+  return {
+    sql: `AND ${column} IN (SELECT id FROM chunks WHERE user_id = ? AND document_id IN (${documentIds.map(() => '?').join(',')}))`,
+    args: [userId, ...documentIds],
+  };
+}
+
+function vectorSearch(userId: string, query: Float32Array, k: number, documentIds?: string[]): { id: number; similarity: number }[] {
+  const blob = new Uint8Array(query.buffer, query.byteOffset, query.byteLength);
+  const scope = scopeFilter('rowid', userId, documentIds);
+  // With a selection: exact distances over the selected chunks only (bounded by the selection),
+  // instead of a library-wide nearest-neighbour search filtered afterwards.
+  const rows = (
+    scope.sql
+      ? db
+          .prepare(
+            `SELECT rowid, vec_distance_cosine(embedding, ?) AS distance FROM chunks_vec
+             WHERE user_id = ? ${scope.sql}
+             ORDER BY distance LIMIT ?`,
+          )
+          .all(blob, userId, ...scope.args, k)
+      : db
+          .prepare(
+            `SELECT rowid, distance FROM chunks_vec
+             WHERE embedding MATCH ? AND user_id = ? AND k = ?
+             ORDER BY distance`,
+          )
+          .all(blob, userId, k)
+  ) as { rowid: number; distance: number }[];
   return rows.map((r) => ({ id: Number(r.rowid), similarity: 1 - r.distance }));
 }
 
@@ -143,17 +166,18 @@ export function toFtsQuery(text: string): string | null {
   return terms.map((t) => `"${t.replace(/"/g, '')}"`).join(' OR ');
 }
 
-function keywordSearch(userId: string, query: string, k: number): number[] {
+function keywordSearch(userId: string, query: string, k: number, documentIds?: string[]): number[] {
   const match = toFtsQuery(query);
   if (!match) return [];
+  const scope = scopeFilter('rowid', userId, documentIds);
   try {
     const rows = db
       .prepare(
         `SELECT rowid FROM chunks_fts
-         WHERE chunks_fts MATCH ? AND user_id = ?
+         WHERE chunks_fts MATCH ? AND user_id = ? ${scope.sql}
          ORDER BY bm25(chunks_fts, 1.0, 0.6, 0.4) LIMIT ?`,
       )
-      .all(match, userId, k) as { rowid: number }[];
+      .all(match, userId, ...scope.args, k) as { rowid: number }[];
     return rows.map((r) => Number(r.rowid));
   } catch (err) {
     console.warn('[retrieve] keyword search failed:', (err as Error).message);
@@ -272,8 +296,7 @@ export async function retrievePassages(
       return wholeDocument(userId, available.map((d) => d.id));
     }
   }
-  // A document filter is applied after KNN, so look further when one is set.
-  const k = filtered ? CANDIDATES * 4 : CANDIDATES;
+  const k = CANDIDATES;
   const comparing = intent.kind === 'compare';
 
   // Small scopes are read whole and the answer model decides whether they answer the question.
@@ -305,10 +328,10 @@ export async function retrievePassages(
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
 
   queries.forEach((query, i) => {
-    const vecHits = vectors ? vectorSearch(userId, vectors[i]!, k) : [];
+    const vecHits = vectors ? vectorSearch(userId, vectors[i]!, k, documentIds) : [];
     for (const h of vecHits) similarity.set(h.id, Math.max(similarity.get(h.id) ?? 0, h.similarity));
     addList(vecHits.map((h) => h.id));
-    addList(keywordSearch(userId, query, k));
+    addList(keywordSearch(userId, query, k, documentIds));
   });
 
   const rows = loadChunks(userId, [...fused.keys()], documentIds);
@@ -357,9 +380,9 @@ export async function retrievePassages(
   let passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
   let coverage: RetrievalResult['coverage'];
   if (aggregating && passages.length > 0) {
-    const expanded = expandSections(userId, passages, ordered.slice(finalK));
+    const expanded = expandSections(userId, passages);
     passages = expanded.passages;
-    coverage = expanded.partial ? 'partial' : 'full';
+    coverage = readsWholeScope(userId, passages, documentIds) ? 'full' : 'partial';
   }
   const notFound = passages.length === 0;
 
@@ -387,14 +410,9 @@ export async function retrievePassages(
 /**
  * Count / list / total questions: items are usually spread over a whole section (a table split
  * into row groups, a list across chunks). The sections of the best hits are read whole, in
- * reading order, then the other hits, within a character budget. Partial when something relevant
- * did not fit, so the answer can say it may be incomplete.
+ * reading order, then the other hits, within a character budget.
  */
-function expandSections(
-  userId: string,
-  top: RetrievedPassage[],
-  rest: RetrievedPassage[],
-): { passages: RetrievedPassage[]; partial: boolean } {
+function expandSections(userId: string, top: RetrievedPassage[]): { passages: RetrievedPassage[] } {
   const sections: { documentId: string; headingPath: string }[] = [];
   for (const p of top) {
     if (sections.length >= AGGREGATE_SECTIONS) break;
@@ -405,7 +423,6 @@ function expandSections(
   const out: RetrievedPassage[] = [];
   const seen = new Set<number>();
   let used = 0;
-  let partial = false;
   const add = (p: RetrievedPassage): boolean => {
     if (seen.has(p.chunkId)) return true;
     if (used + p.text.length > AGGREGATE_CHARS) return false;
@@ -430,17 +447,29 @@ function expandSections(
     for (const r of rows) {
       const base = toPassage(r, null);
       const p = prev && prev.kind === 'prose' && base.kind === 'prose' ? { ...base, text: trimOverlap(prev.text, base.text) } : base;
-      if (!add(p)) {
-        partial = true;
-        break;
-      }
+      if (!add(p)) break;
       prev = base;
     }
   }
-  for (const p of top) if (!add(p)) partial = true;
-  // Hits that were relevant but beyond the passage limit: coverage is not complete.
-  if (rest.some((p) => !seen.has(p.chunkId) && (p.relevance ?? -Infinity) >= config.MIN_RERANK_SCORE)) partial = true;
-  return { passages: out, partial };
+  for (const p of top) add(p);
+  return { passages: out };
+}
+
+/**
+ * A count or total is complete only if every chunk of the scope (the selected documents, or the
+ * whole library) was read. Search cannot show that a section it never surfaced holds no item, and
+ * the reranker's scores cannot either, so anything less is partial and the answer says so.
+ */
+function readsWholeScope(userId: string, passages: RetrievedPassage[], documentIds?: string[]): boolean {
+  const scoped = documentIds && documentIds.length > 0;
+  const { n } = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM chunks c JOIN documents d ON d.id = c.document_id
+       WHERE c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ?
+         ${scoped ? `AND d.id IN (${documentIds.map(() => '?').join(',')})` : ''}`,
+    )
+    .get(userId, userId, EMBED_SPACE, ...(scoped ? documentIds : [])) as { n: number };
+  return new Set(passages.map((p) => p.chunkId)).size >= n;
 }
 
 /** Removes the start of `next` that repeats the end of `prev` (chunks overlap by up to ~200 chars). */

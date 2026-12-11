@@ -133,6 +133,16 @@ describe('grounding guard: a number belongs to its own row or sentence', () => {
       assert.equal(ok('Employees hired before 2027 are covered [1].', [passage('Employees hired before 2026 are covered. Revision 2027.')]), '', 'year');
     });
 
+    it(`checks rows and columns of PDF tables, whose rows have no outer pipes (${mode})`, () => {
+      const pdf = [{ ...passage('Worker type | Leave days | Sick days\nEmployee | 18 | 10\nContractor | 5 | 18'), kind: 'table' as const }];
+      assert.equal(ok('Employees get 18 leave days [1].', pdf), 'Employees get 18 leave days [1].');
+      assert.equal(ok('Employees get 10 leave days [1].', pdf), '', 'wrong column');
+      assert.equal(ok('Employees get 5 leave days [1].', pdf), '', 'wrong row');
+      // A continuation piece of a long row names its row.
+      const cont = [{ ...passage('Item | Notes | Fee\nWidget (continued) | handling. | $499'), kind: 'table' as const }];
+      assert.equal(ok('The Widget fee is $499 [1].', cont), 'The Widget fee is $499 [1].');
+    });
+
     it(`keeps correct values in lists, aligned tables, titles and two-sentence facts (${mode})`, () => {
       const keep = (claim: string, text: string) => assert.equal(ok(claim, [passage(text)]), claim, text);
       keep('Contractors get 5 leave days [1].', 'Worker type   Leave days\nEmployee   18\nContractor   5');
@@ -143,6 +153,7 @@ describe('grounding guard: a number belongs to its own row or sentence', () => {
       keep('Employees get 18 leave days and 10 sick days [1].', '| Worker type | Leave days | Sick days |\n|---|---|---|\n| Employee | 18 | 10 |\n| Contractor | 5 | 18 |');
       keep('The deadline is March 1 [1].', 'The deadline is March 1. Late fees of 15 apply.');
       keep('The limit is 5 MB [1].', 'The limit is 5 MB per file.');
+      keep('Support hours are 9 to 5 [1].', 'Phone: 555 1234 | Support hours: 9 to 5');
     });
 
     it(`matches a section number to a numbered heading or section path (${mode})`, () => {
@@ -196,6 +207,37 @@ describe('chunking', () => {
     kind,
     page,
     level,
+  });
+
+  it('never drops a short fact, before a table or at the end of a document', () => {
+    const t = (s: string) => line(s, 'table');
+    const before = chunkDocument([line('Refunds: no.'), t('| Item | Fee |'), t('|---|---|'), t('| Widget | $499 |'), t('| Gadget | $99 |')]);
+    assert.ok(before.some((c) => c.text.includes('Refunds: no.')), JSON.stringify(before));
+    // Never inside the table chunk: its first line stays the header, and it cites its own page.
+    const paged = chunkDocument([line('Refunds: no.', 'text', 1), t('| Item | Fee |'), { ...t('|---|---|'), page: 2 }, { ...t('| Widget | $499 |'), page: 2 }, { ...t('| Gadget | $99 |'), page: 2 }]);
+    const fact = paged.find((c) => c.text.includes('Refunds: no.'))!;
+    assert.equal(fact.kind, 'prose');
+    assert.equal(fact.pageStart, 1);
+    assert.ok(paged.filter((c) => c.kind === 'table').every((c) => c.text.startsWith('| Item | Fee |')));
+    const end = chunkDocument([line('A long paragraph about the warranty terms that apply to every order placed online.'), line('Refunds: no.')]);
+    assert.ok(end.some((c) => c.text.includes('Refunds: no.')), JSON.stringify(end));
+  });
+
+  it('keeps a markdown separator under the header, never as a data row', () => {
+    const t = (s: string) => line(s, 'table');
+    const chunks = chunkDocument([t('| Item | Fee |'), t('|---|---|'), t('| Widget | $499 |'), t('| Gadget | $99 |')]);
+    assert.equal(chunks.length, 1, JSON.stringify(chunks));
+    assert.equal(chunks[0]!.text, '| Item | Fee |\n|---|---|\n| Widget | $499 |\n| Gadget | $99 |');
+  });
+
+  it('a long table row split across chunks names its row in every piece', () => {
+    const t = (s: string) => line(s, 'table');
+    const notes = 'Long notes about delivery and handling. '.repeat(60);
+    const chunks = chunkDocument([t('| Item | Notes | Fee |'), t('|---|---|---|'), t(`| Widget | ${notes} | $499 |`), t('| Gadget | short | $99 |')]);
+    const fee = chunks.find((c) => c.text.includes('$499'));
+    assert.ok(fee, JSON.stringify(chunks));
+    assert.match(fee!.text, /\| Widget \(continued\) \|/);
+    assert.match(fee!.text, /^\| Item \| Notes \| Fee \|\n\|---\|---\|---\|/);
   });
 
   it('repeats the table header in every table chunk', () => {
