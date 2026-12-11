@@ -503,13 +503,210 @@ export function derivedNumbers(sentence: string, ownFigures: Figure[], ctx: Deri
   return out;
 }
 
+/** Clause boundaries inside a sentence: "18 days, and contractors 5 days". */
+const CLAUSE_SPLIT = /;|,\s|\s(?:and|but|while|whereas)\s/i;
+
+/** One row, sentence or clause a stated value belongs to. */
+export interface FactUnit {
+  /** The unit with its context (section path, heading, table header): what its words are judged by. */
+  text: string;
+  /** Each number the unit states with its context, and its kind (see numberKinds). */
+  stated: NumberKind[];
+  /** Numbers the unit itself states, without context: what makes it compete with a claim. */
+  own: NumberKind[];
+  /** Table cells of a row, and the header cells of its table (only when a separator line follows the header). */
+  row: string[] | null;
+  header: string[] | null;
+}
+
+/**
+ * A passage split into the units a stated value belongs to: each table row (with its table's
+ * header row) and each sentence, or clause of a sentence that states several numbers (with the
+ * heading line above it), all with the section path.
+ */
+export function factUnits(p: RetrievedPassage): FactUnit[] {
+  const units: FactUnit[] = [];
+  const cells = (l: string) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  const add = (context: string[], own: string, row: string[] | null = null, header: string[] | null = null) => {
+    const text = [...context, own].filter(Boolean).join('\n');
+    units.push({ text, stated: numberKinds(text), own: numberKinds(own), row, header });
+  };
+  let heading = '';
+  let header: string[] | null = null;
+  const lines = p.text.split('\n');
+  for (const [i, line] of lines.entries()) {
+    if (!line.trim()) {
+      header = null;
+      continue;
+    }
+    if (TABLE_SEPARATOR.test(line)) continue;
+    if (TABLE_ROW.test(line)) {
+      // A first row is a header only when a separator follows it: a chunk that continues a table
+      // across pages starts with a data row.
+      if (TABLE_SEPARATOR.test(lines[i + 1] ?? '')) {
+        header = cells(line);
+        add([p.headingPath, heading], line);
+        continue;
+      }
+      if (!TABLE_ROW.test(lines[i - 1] ?? '') && !TABLE_SEPARATOR.test(lines[i - 1] ?? '')) header = null;
+      add([p.headingPath, heading, header ? `| ${header.join(' | ')} |` : ''], line, cells(line), header);
+      continue;
+    }
+    header = null;
+    if (/^\s*#{1,6}\s/.test(line)) {
+      heading = line;
+      add([p.headingPath], line);
+      continue;
+    }
+    for (const s of splitSentences(line)) {
+      const parts = numbersIn(s).length >= 2 ? s.split(CLAUSE_SPLIT).filter((c) => c.trim()) : [s];
+      for (const part of parts) add([p.headingPath, heading], part);
+    }
+  }
+  return units;
+}
+
+interface NumberKind {
+  n: string;
+  kind: string;
+}
+
+const MONTHS_ALT = MONTH_NAMES.join('|');
+const MONTH_BEFORE = new RegExp(`\\b(?:${MONTHS_ALT})[a-z]*\\.?\\s*$`, 'i');
+const MONTH_AFTER = new RegExp(`^(?:st|nd|rd|th)?\\s+(?:of\\s+)?(?:${MONTHS_ALT})`, 'i');
+/** Words that make the number after them a reference, not a quantity: "section 2", "page 7". */
+const REF_BEFORE = /\b(?:sections?|sec|pages?|pp?|clauses?|articles?|art|chapters?|ch|items?|steps?|tables?|figures?|fig|versions?|revisions?|rev|no|nos|parts?|rules?|schedules?|appendix|annex|paragraphs?|para|levels?|grades?|tiers?|phases?|rooms?|floors?|forms?)\.?\s*#?\s*$/i;
+const UNIT_KIND: Record<string, string> = {};
+for (const [kind, words] of Object.entries({
+  day: 'day days',
+  week: 'week weeks wk wks',
+  month: 'month months mo mos',
+  duration: 'year years yr yrs',
+  hour: 'hour hours hr hrs',
+  minute: 'minute minutes min mins',
+  second: 'second seconds sec secs',
+  kb: 'kb',
+  mb: 'mb',
+  gb: 'gb',
+  tb: 'tb',
+  kg: 'kg kilogram kilograms',
+  gram: 'gram grams',
+  lb: 'lb lbs',
+  km: 'km kilometre kilometres kilometer kilometers',
+  mile: 'mi mile miles',
+  '%': 'percent pct',
+  'cur:$': 'usd dollar dollars',
+  'cur:€': 'eur euro euros',
+  'cur:£': 'gbp',
+  'cur:₹': 'inr rupee rupees rs',
+})) {
+  for (const w of words.split(' ')) UNIT_KIND[w] = kind;
+}
+
+/**
+ * Every number a text states, with its kind: a currency ("cur:$"), "%", a unit ("day", "mb"), a
+ * calendar "date" or "year", a "ref" (section, page), or "" when nothing says.
+ */
+function numberKinds(text: string): NumberKind[] {
+  const out: NumberKind[] = [];
+  for (const m of text.matchAll(NUMBER)) {
+    const at = m.index!;
+    const before = text.slice(Math.max(0, at - 24), at);
+    const after = text.slice(at + m[0].length, at + m[0].length + 24);
+    const value = normaliseNumber(m[0]);
+    const cur = m[0].match(/[$€£¥₹]/)?.[0] ?? before.match(/([$€£¥₹])\s?$/)?.[1];
+    let kind = '';
+    if (cur) kind = `cur:${cur}`;
+    else if (/^\s*%/.test(after)) kind = '%';
+    else if (/^(?:19|20)\d\d$/.test(value)) kind = 'year';
+    else if (MONTH_BEFORE.test(before) || MONTH_AFTER.test(after) || /\d[/]$/.test(before) || /^[/]\d/.test(after) || /\d{4}-\d{0,2}-?$/.test(before)) kind = 'date';
+    // "section 2", or a section number opening a line, heading or section path ("## 3. Termination", "MSA > 3. Termination").
+    else if (REF_BEFORE.test(before) || (/(?:^|\n|>)\s*(?:#{1,6}\s*)?$/.test(before) && /^[.)](?:\s|$)/.test(after))) kind = 'ref';
+    else {
+      const w = after.match(/^\s*-?\s*([a-z]+)/i)?.[1]?.toLowerCase();
+      if (w && UNIT_KIND[w]) kind = UNIT_KIND[w]!;
+    }
+    out.push({ n: value, kind });
+  }
+  return out;
+}
+
+/** Kinds that name what a number is: they only ever match the same kind. "" matches any other. */
+const STRICT_KINDS = new Set(['ref', 'date', 'year']);
+const compatible = (a: string, b: string) => a === b || (!STRICT_KINDS.has(a) && !STRICT_KINDS.has(b) && (a === '' || b === ''));
+
+/** The clauses of a claim that state n, when the claim states several numbers. */
+function clausesOf(claim: string, n: string, numbers: string[]): string[] {
+  if (numbers.length < 2) return [claim];
+  const clauses = claim.split(CLAUSE_SPLIT).filter((c) => numbersIn(c).includes(n));
+  // A clause with no words of its own ("2026" in "March 5, 2026") is judged as the whole claim.
+  const own = clauses.map((c) => (contentWords(c).length > 0 ? c : claim));
+  return own.length > 0 ? own : [claim];
+}
+
+const hasWord = (w: string, text: string) => unsupportedWords(w, text).length === 0;
+
+/**
+ * A table row may supply n for a claim: the claim names the row (its first cell), and n sits in
+ * a column whose header the claim does not contradict ("leave days" is not the "Sick days" column).
+ */
+function rowFits(unit: FactUnit, n: string, clauseWords: string[], claimWords: string[], claimNumbers: string[]): boolean {
+  if (!unit.row) return true;
+  const col = unit.row.findIndex((c) => numbersIn(c).includes(n));
+  if (col < 0) return true; // n comes from the section path or heading, not from a cell
+  if (col > 0) {
+    const label = unit.row[0]!;
+    const named = claimWords.some((w) => hasWord(w, label)) || numbersIn(label).some((x) => claimNumbers.includes(x));
+    if (!named) return false;
+  }
+  if (unit.header) {
+    const own = unit.header[col] ?? '';
+    const others = unit.header.filter((_, j) => j !== col && j !== 0).join(' ');
+    if (clauseWords.some((w) => hasWord(w, others) && !hasWord(w, own))) return false;
+  }
+  return true;
+}
+
+/**
+ * A number a claim states is anchored in its cited passages when, for every clause that states it:
+ * a row, sentence or clause of a cited passage states it as the same kind of figure ("5 MB" is not
+ * "5 GB", "$15" is not "15%", "March 1" is not "1"), a table row also fits by row and column, and
+ * no other row, sentence or clause competes: one with a word of the claim this one lacks, stating
+ * a different figure of that kind. "Employee leave is 5 days" against "| Employee | 18 |" and
+ * "| Contractor | 5 |" is not anchored: the Employee row competes. A page or file name number
+ * counts only where the claim states it as one ("page 7"). An entailed claim needs n stated anywhere.
+ */
+export function numberAnchored(n: string, claim: string, numbers: string[], cited: RetrievedPassage[], units: FactUnit[][], entailed: boolean): boolean {
+  const claimWords = contentWords(claim).filter((w) => !READER_WORDS.has(w));
+  const clauseOk = (clause: string) => {
+    const words = contentWords(clause).filter((w) => !READER_WORDS.has(w));
+    const kind = numberKinds(clause).find((k) => k.n === n)?.kind ?? '';
+    return units.some((own) => {
+      const states = (u: FactUnit) => u.stated.some((k) => k.n === n && compatible(k.kind, kind));
+      const stating = own.filter((u) => states(u) && rowFits(u, n, words, claimWords, numbers));
+      if (entailed) return stating.length > 0;
+      return stating.some((s) => !own.some((u) => u !== s && !states(u) && u.own.some((k) => compatible(k.kind, kind)) && words.some((w) => hasWord(w, u.text) && !hasWord(w, s.text))));
+    });
+  };
+  if (clausesOf(claim, n, numbers).every(clauseOk)) return true;
+  const escaped = n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return cited.some(
+    (p) =>
+      (numbersIn(pageLabel(p)).includes(n) && new RegExp(`\\b(?:pages?|pp?\\.)\\s*(?:\\d+\\s*[-–]\\s*)?${escaped}\\b`, 'i').test(claim)) ||
+      (numbersIn(p.filename).includes(n) && claim.toLowerCase().includes(p.filename.toLowerCase())),
+  );
+}
+
+
 export function enforceGrounding(raw: string, passages: RetrievedPassage[], options: GroundingOptions = {}) {
   const dropped: string[] = [];
   const cited = new Set<number>();
   let anyDerived = false;
-  const passageNumbers = passages.map(
-    (p) => new Set(numbersIn([p.text, p.headingPath, p.filename, pageLabel(p)].join(' '))),
-  );
+  // Values come from the passage text and its section only: a page or file name number is never a value.
+  const passageNumbers = passages.map((p) => new Set(numbersIn([p.text, p.headingPath].join(' '))));
+  const passageUnits = passages.map(factUnits);
+  const anchored = (n: string, claim: string, numbers: string[], ids: number[], entailed: boolean) =>
+    numberAnchored(n, claim, numbers, ids.map((id) => passages[id - 1]!), ids.map((id) => passageUnits[id - 1]!), entailed);
   const resolved = inheritCitations(raw, passages);
   const rawLines = resolved.split('\n');
   const validIds = (text: string) =>
@@ -555,7 +752,9 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const cited = validIds(body);
     const ids = inEffectIds(plain, cited);
     if (!ids || ids.length === 0 || options.contradicted?.has(plain)) return false;
-    if (!numbersIn(plain).every((n) => ids.some((id) => passageNumbers[id - 1]!.has(n)))) return false;
+    const nums = numbersIn(plain);
+    const entailed = ids.length === cited.length && Boolean(options.entailed?.has(plain));
+    if (!nums.every((n) => anchored(n, plain, nums, ids, entailed))) return false;
     return ids.length === cited.length ? backed(plain, ids) : fullySupported(plain, ids, cited.filter((id) => !ids.includes(id)));
   };
   /** The list block directly above (or, for a lead-in, below) line i, skipping blank lines. */
@@ -596,7 +795,8 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const narrowed = present.length !== valid.length;
     const futureIds = valid.filter((id) => !present.includes(id));
     valid = present;
-    const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
+    const entailed = !narrowed && Boolean(options.entailed?.has(plain));
+    const unverified = numbers.filter((n) => !anchored(n, plain, numbers, valid, entailed));
     if (unverified.length > 0) {
       const own = confirmed(plain);
       const citedText = valid.map((id) => passages[id - 1]!.text).join('\n');

@@ -86,6 +86,82 @@ describe('grounding guard', () => {
   });
 });
 
+describe('grounding guard: a number belongs to its own row or sentence', () => {
+  const table = [passage('| Worker type | Leave days |\n|---|---|\n| Employee | 18 |\n| Contractor | 5 |', 'Annual leave', 3)];
+  const prose = [passage('Employees receive 18 days of annual leave. Contractors receive 5 days of annual leave.', 'Annual leave', 3)];
+  // No verifier (unavailable) and a neutral verdict (neither entailed nor contradicted) must behave the same.
+  const modes = { 'no verifier': {}, 'neutral verdict': { entailed: new Set<string>(), contradicted: new Set<string>() } };
+
+  for (const [mode, opts] of Object.entries(modes)) {
+    const ok = (raw: string, p: RetrievedPassage[]) => enforceGrounding(raw, p, opts).content;
+
+    it(`rejects a value taken from another table row (${mode})`, () => {
+      assert.equal(ok('Employee leave is 5 days [1].', table), '');
+      assert.equal(ok('Contractor leave is 18 days [1].', table), '');
+      assert.equal(ok('| Type | Days |\n|---|---|\n| Employee | 5 [1] |', table), '');
+    });
+
+    it(`keeps the value from the right table row (${mode})`, () => {
+      assert.equal(ok('Employee leave is 18 days [1].', table), 'Employee leave is 18 days [1].');
+      assert.equal(ok('Contractor leave is 5 days [1].', table), 'Contractor leave is 5 days [1].');
+      const rows = '| Type | Days |\n|---|---|\n| Employee | 18 [1] |\n| Contractor | 5 [1] |';
+      assert.equal(ok(rows, table), rows);
+    });
+
+    it(`rejects a value taken from another sentence (${mode})`, () => {
+      assert.equal(ok('Employees receive 5 days of annual leave [1].', prose), '');
+    });
+
+    it(`keeps values each bound to their own sentence (${mode})`, () => {
+      assert.equal(ok('Employees receive 18 days of annual leave [1].', prose), 'Employees receive 18 days of annual leave [1].');
+      const both = 'Employees receive 18 days, and contractors receive 5 days [1].';
+      assert.equal(ok(both, prose), both);
+      assert.equal(ok('Employees receive 5 days, and contractors receive 18 days [1].', prose), '');
+    });
+
+    it(`rejects wrong rows, columns, subjects, units and dates (${mode})`, () => {
+      const cont = [passage('| Employee | 18 |\n| Contractor | 5 |', 'Annual leave')];
+      assert.equal(ok('Employees get 5 leave days [1].', cont), '', 'headerless continuation chunk');
+      const cols = [passage('| Worker type | Leave days | Sick days |\n|---|---|---|\n| Employee | 18 | 10 |\n| Contractor | 5 | 18 |')];
+      assert.equal(ok('Employees get 10 leave days [1].', cols), '', 'wrong column');
+      assert.equal(ok('Contractors get 18 leave days [1].', cols), '', 'wrong column, other row');
+      assert.equal(ok('Interns get 5 leave days [1].', table), '', 'subject not in the passage');
+      assert.equal(ok('The fee for members is $20 [1].', [passage('The fee for members is $10 and for guests is $20.')]), '', 'same sentence');
+      assert.equal(ok('The limit is 5 GB [1].', [passage('The limit is 5 MB per file.')]), '', 'unit swap');
+      assert.equal(ok('The fee is 15% [1].', [passage('The fee is $15.')]), '', 'money as percent');
+      assert.equal(ok('The deadline is March 15 [1].', [passage('The deadline is March 1. Late fees of 15 apply.')]), '', 'date');
+      assert.equal(ok('Employees hired before 2027 are covered [1].', [passage('Employees hired before 2026 are covered. Revision 2027.')]), '', 'year');
+    });
+
+    it(`keeps correct values in lists, aligned tables, titles and two-sentence facts (${mode})`, () => {
+      const keep = (claim: string, text: string) => assert.equal(ok(claim, [passage(text)]), claim, text);
+      keep('Contractors get 5 leave days [1].', 'Worker type   Leave days\nEmployee   18\nContractor   5');
+      keep('Contractors get 5 leave days [1].', 'Leave days by worker type:\n- Contractors: 5\n- Employees: 18');
+      keep('Contractors get 5 leave days [1].', 'Contractors are covered by section 2. They get 5 leave days.');
+      keep('The fee is $25 [1].', 'A late fee applies after 30 days. It is $25.');
+      keep('The stipend is $1,200 per year [1].', 'Home office stipend\nNew employees receive $1,200 annually.');
+      keep('Employees get 18 leave days and 10 sick days [1].', '| Worker type | Leave days | Sick days |\n|---|---|---|\n| Employee | 18 | 10 |\n| Contractor | 5 | 18 |');
+      keep('The deadline is March 1 [1].', 'The deadline is March 1. Late fees of 15 apply.');
+      keep('The limit is 5 MB [1].', 'The limit is 5 MB per file.');
+    });
+
+    it(`matches a section number to a numbered heading or section path (${mode})`, () => {
+      const md = [passage("## 3. Termination\nEither party may terminate for convenience with 45 days' written notice.")];
+      const path = [passage("Either party may terminate for convenience with 45 days' written notice.", 'Master Services Agreement > 3. Termination')];
+      assert.equal(ok('Section 3 lets either party terminate for convenience [1].', md), 'Section 3 lets either party terminate for convenience [1].');
+      assert.equal(ok("Section 3 lets either party terminate with 45 days' notice [1].", path), "Section 3 lets either party terminate with 45 days' notice [1].");
+      assert.equal(ok('Section 5 lets either party terminate for convenience [1].', md), '');
+      assert.equal(ok('Section 45 lets either party terminate for convenience [1].', md), '');
+    });
+
+    it(`never takes a page number as a value (${mode})`, () => {
+      const p = [passage('Annual leave is granted as set out in the schedule.', 'Leave', 7)];
+      assert.equal(ok('Employees receive 7 days of annual leave [1].', p), '');
+      assert.equal(ok('Annual leave is described on page 7 [1].', p), 'Annual leave is described on page 7 [1].');
+    });
+  }
+});
+
 describe('keyword query safety', () => {
   it('quotes every term so user text cannot inject FTS5 syntax', () => {
     const q = toFtsQuery('budget" OR 1=1 NEAR(x) * datadog')!;
