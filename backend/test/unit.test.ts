@@ -748,3 +748,13 @@ describe('follow-up suggestions', () => {
     assert.deepEqual(r.followUps, []);
   });
 });
+
+describe('usage counter', () => {
+  it('counts requests per model and purpose', async () => {
+    const { countRequest, usageToday } = await import('../src/usage.js');
+    const before = usageToday()['unit-model answer'] ?? 0;
+    countRequest('unit-model', 'answer');
+    assert.equal(countRequest('unit-model', 'answer'), before + 2);
+    assert.equal(usageToday()['unit-model embed'] ?? 0, 0);
+  });
+});

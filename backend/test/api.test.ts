@@ -157,7 +157,8 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
 
   const client = new Client(baseUrl);
   let healthy = false;
-  for (let i = 0; i < 100; i++) {
+  // Startup loads local models; give it time on a busy machine (the whole suite runs servers).
+  for (let i = 0; i < 300; i++) {
     const response = await fetch(`${baseUrl}/api/health`).catch(() => null);
     if (response?.ok) {
       healthy = true;
@@ -180,6 +181,100 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   assert.equal(answer.body.message.sources[0].filename, 'operations.txt');
   assert.equal(generationRequests.length, 1);
   assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
+});
+
+it('survives provider failures without burning quota: keyword fallback and a per-question call cap', async (t) => {
+  let embedDown = false;
+  let generationDown = false;
+  const generationRequests: string[] = [];
+  const provider = createServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += String(part);
+    const endpoint = req.url!.split('?')[0]!;
+    if (endpoint.endsWith(':batchEmbedContents')) {
+      if (embedDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
+      const { requests } = JSON.parse(body) as { requests: unknown[] };
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ embeddings: requests.map(() => ({ values: Array(1536).fill(1) })) }));
+    } else if (endpoint.endsWith(':streamGenerateContent')) {
+      generationRequests.push(endpoint);
+      if (generationDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
+      const text = 'The escalation contact is Avery [1].';
+      const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(`data: ${JSON.stringify(data)}\n\n`);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  provider.listen(0, '127.0.0.1');
+  t.after(() => { provider.close(); });
+  await once(provider, 'listening');
+  const address = provider.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-failure-'));
+  const port = PORT + 401;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let log = '';
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: backendDir,
+    env: {
+      ...process.env,
+      DATA_DIR: dir, HOST: '127.0.0.1', PORT: String(port),
+      AI_FAKE: '0', GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${address.port}`,
+      GOOGLE_GENAI_USE_VERTEXAI: 'false',
+      ANTHROPIC_API_KEY: '', GEMINI_API_KEY: 'local-stub', GEMINI_CHAT_MODEL: 'test-chat',
+      GEMINI_FALLBACK_MODELS: 'test-fallback-a,test-fallback-b',
+      WHOLE_CONTEXT_MAX_CHARS: '0',
+      GEMINI_EMBEDDING_MODEL: 'test-embed', GEMINI_EMBEDDING_DIM: '1536', EMBED_CACHE_PATH: '',
+      VERIFIER: 'off',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout!.on('data', (d) => (log += d));
+  child.stderr!.on('data', (d) => (log += d));
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    child.kill();
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const client = new Client(baseUrl);
+  let healthy = false;
+  for (let i = 0; i < 300; i++) {
+    const response = await fetch(`${baseUrl}/api/health`).catch(() => null);
+    if (response?.ok && (await response.json()).reranker.ready) {
+      healthy = true;
+      break;
+    }
+    await sleep(200);
+  }
+  assert.ok(healthy, `the backend started:\n${log}`);
+  await client.signup('failure-test');
+  assert.equal((await client.upload('operations.txt', Buffer.from('The escalation contact is Avery.'))).status, 201);
+  await client.waitReady();
+
+  // Embeddings down: the question is still answered from keyword search, checked by the reranker.
+  embedDown = true;
+  const keywordOnly = await client.ask('Who is the escalation contact?');
+  assert.equal(keywordOnly.status, 200, JSON.stringify(keywordOnly.body));
+  assert.match(keywordOnly.body.message.content, /Avery/);
+  assert.match(log, /\[retrieve\] embeddings unavailable/);
+
+  // Every model failing: one question makes at most 3 generation requests, not models x retries.
+  embedDown = false;
+  generationDown = true;
+  generationRequests.length = 0;
+  const failed = await client.ask('What is the escalation contact called?');
+  // test-chat 503, retry 503, test-fallback-a 503: the cap stops there; test-fallback-b is never asked.
+  assert.equal(generationRequests.length, 3, `made ${generationRequests.length} generation requests`);
+  assert.ok(!generationRequests.some((e) => e.includes('test-fallback-b')));
+  assert.equal(failed.status, 503, JSON.stringify(failed.body));
+  assert.match(log, /request cap reached \(3\)/);
+  assert.match(log, /\[usage\] test-chat answer: \d+ today/);
+  assert.match(log, /\[usage\] test-embed embed: \d+ today/);
 });
 
 before(async () => {

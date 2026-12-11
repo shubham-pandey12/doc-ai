@@ -292,7 +292,18 @@ export async function retrievePassages(
   if (whole) return whole;
 
   const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
-  const vectors = await embedQueries(queries);
+  // Embeddings down (outage, quota): search by keywords alone. The reranker still judges every
+  // candidate; without it there is no meaning-based signal left and the question is refused.
+  let vectors: Float32Array[] | null = null;
+  try {
+    vectors = await embedQueries(queries);
+  } catch (err) {
+    // Only a provider failure (an HTTP status, or a timeout reported as 504) falls back; a local
+    // bug must surface, not silently turn into keyword-only search.
+    const status = (err as { status?: number }).status;
+    if (typeof status !== 'number') throw err;
+    console.warn(`[retrieve] embeddings unavailable, searching by keywords only: ${status}`);
+  }
   const t1 = Date.now();
 
   const similarity = new Map<number, number>();
@@ -301,7 +312,7 @@ export async function retrievePassages(
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
 
   queries.forEach((query, i) => {
-    const vecHits = vectorSearch(userId, vectors[i]!, k);
+    const vecHits = vectors ? vectorSearch(userId, vectors[i]!, k) : [];
     for (const h of vecHits) similarity.set(h.id, Math.max(similarity.get(h.id) ?? 0, h.similarity));
     addList(vecHits.map((h) => h.id));
     addList(keywordSearch(userId, query, k));

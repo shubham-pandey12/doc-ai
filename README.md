@@ -61,7 +61,11 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 
 ## Design decision
 
-Upload-time question generation was removed. Uploads make 0 LLM calls and still use Gemini for chunk embeddings. On the six-document retrieval eval, recall and mean reciprocal rank before → after were 100% → 100% and 0.20 → 0.20 with default settings, and 98% → 98% and 0.93 → 0.93 with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`). The baseline eval ran with upload-time question generation disabled.
+Upload-time question generation was removed: it cost LLM calls on every upload and did not scale to large documents (only the first batches of a long document got questions). Search relies on keyword + vector search with a local reranker, the standard approach. Uploads make 0 LLM calls; Gemini is used only for chunk embeddings.
+
+With question generation removed, the six-document retrieval eval (December 2026) gives 100% recall with default settings, and 98% recall (MRR 0.93) with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`); the one miss is a paraphrase. A comparison against question generation switched on was not run.
+
+**Quota use.** A question costs one answer request and at most one embedding request (repeats are cached). Each answer may make at most 3 provider requests, retries and fallback models included, so a provider outage cannot drain the quota. If embeddings are unavailable, questions are searched by keywords and checked by the reranker; with neither, the question is refused rather than guessed. Every request is counted per model in the server log (`[usage] <model> answer: N today`).
 
 ---
 

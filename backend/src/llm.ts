@@ -1,3 +1,4 @@
+import { countRequest } from './usage.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { aiStatus, config } from './config.js';
@@ -119,6 +120,9 @@ const sleep = (ms: number, signal: AbortSignal) =>
     );
   });
 
+/** The most provider requests one answer may make, retries and fallback models included. */
+export const MAX_REQUESTS_PER_ANSWER = 3;
+
 async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
   gemini ??= new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
   let sawQuota = false;
@@ -133,9 +137,18 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
     throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
   }
 
-  for (const model of available) {
+  // One question spends at most MAX_REQUESTS_PER_ANSWER requests, whatever fails: without a cap,
+  // every model x retry combination is a separate request against the quota.
+  let requests = 0;
+  models: for (const model of available) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (signal.aborted) throw abortError(signal);
+      if (requests >= MAX_REQUESTS_PER_ANSWER) {
+        console.warn(`[llm] request cap reached (${MAX_REQUESTS_PER_ANSWER}) for this answer`);
+        break models;
+      }
+      requests++;
+      countRequest(model, 'answer');
       let emitted = false;
       // Per-attempt signal: aborted by the caller/overall timeout, or by the first-token timer.
       const attempt$ = new AbortController();
@@ -193,7 +206,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           break;
         }
         if (typeof status === 'number' && status >= 500) {
-          if (attempt === 1) {
+          if (attempt === 1 && requests < MAX_REQUESTS_PER_ANSWER) {
             console.warn(`[llm] ${model}: ${status}, retrying once`);
             await sleep(OVERLOAD_RETRY_DELAY_MS, signal);
             continue;
@@ -235,6 +248,7 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
   anthropic ??= new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, maxRetries: 1 });
   let emitted = false;
   try {
+    countRequest(config.ANTHROPIC_MODEL, 'answer');
     const stream = anthropic.messages.stream(
       {
         model: config.ANTHROPIC_MODEL,

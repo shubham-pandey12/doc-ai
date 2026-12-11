@@ -1,3 +1,4 @@
+import { countRequest } from '../usage.js';
 import { GoogleGenAI } from '@google/genai';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -104,6 +105,7 @@ async function embedBatchRemote(ai: GoogleGenAI, input: string[], taskType: Task
       const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
       let response;
       try {
+        countRequest(config.GEMINI_EMBEDDING_MODEL, 'embed');
         response = await ai.models.embedContent({
           model: config.GEMINI_EMBEDDING_MODEL,
           contents: input,
