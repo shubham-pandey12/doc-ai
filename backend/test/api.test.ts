@@ -13,7 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { makeLongTablePdf } from './fixtures/long-table.js';
+import { assetRows, makeLongTablePdf, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
 import { makeLongSummaryPdf, summaryFacts } from './fixtures/long-summary.js';
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -441,6 +441,22 @@ describe('chat API (end to end)', () => {
       assert.equal(source.excerpt.split('\n').filter((line: string) => line === header).length, 1);
       if (page === 12) assert.ok(source.excerpt.includes('Osprey Network |  | $93,750 | Active'));
     }
+  });
+
+  it('cites the new table with its own headers when a same-layout PDF page starts a different table', async () => {
+    const reader = new Client();
+    await reader.signup('separate-tables');
+    const upload = await reader.upload('assets-and-policies.pdf', await makeTwoPageTablePdf(policyRows, assetRows));
+    assert.equal(upload.status, 201);
+    await reader.waitReady();
+
+    const result = await reader.ask('Where is the Heron Router located?', [upload.body.document.id]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.match(result.body.message.content, /North office/);
+    const [source] = result.body.message.sources;
+    assert.equal(source.page, 2);
+    assert.equal(source.pageEnd, 2);
+    assert.equal(source.excerpt.split('\n')[0], 'Asset | Location | Category');
   });
 
   it('refuses unrelated questions', async () => {

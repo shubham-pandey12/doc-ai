@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 6;
+export const CHUNKER_VERSION = 7;
 
 export interface Chunk {
   idx: number;

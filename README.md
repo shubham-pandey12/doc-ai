@@ -23,7 +23,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 ## How it works
 
-**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. For PDF tables with consistent columns, later pages inherit the column headers when the PDF omits them. Each table passage cites the page containing its data rows.
+**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. When a PDF omits table headers on later pages, the app carries them over if the columns align and the layout or text indicates a continuation. Each table passage cites the page containing its data rows.
 
 **Ask.** A rule-based router decides how to handle the question (greeting, question about your library, summary, comparison, count/list, lookup); it never decides the answer.
 - A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.

@@ -3,12 +3,15 @@
  * Run: npm test (from the repo root) or npm run test -w backend.
  */
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import { currentVersionClaims, enforceGrounding, extractFollowUps, splitSentences } from '../src/chat/answer.js';
 import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
 import { escapeXml } from '../src/prompt.js';
+import { assetRows, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
 
 const passage = (text: string, headingPath = '', pageStart = 1): RetrievedPassage => ({
   chunkId: 1,
@@ -462,6 +465,36 @@ describe('Phase 4: ingestion quality', () => {
     cells: [{ text, x: 50 }],
     right: 500,
     ...extra,
+  });
+
+  async function tableOnSecondPage(firstPage: string[][], secondPage: string[][], continuationLabel?: string) {
+    const target = path.join(process.env.DATA_DIR!, 'table-continuation-probe.pdf');
+    await fs.writeFile(target, await makeTwoPageTablePdf(firstPage, secondPage, continuationLabel));
+    const { extractDocument } = await import('../src/ingest/extract.js');
+    const extracted = await extractDocument(target, '.pdf');
+    return chunkDocument(extracted.lines, { keepPagesSeparate: true }).filter((c) => c.pageStart === 2 && c.kind === 'table');
+  }
+
+  it('keeps an unrelated plain-text table header even when the previous table fills its page', async () => {
+    const [table] = await tableOnSecondPage(policyRows, assetRows);
+    assert.equal(table?.text, assetRows.map((r) => r.join(' | ')).join('\n'));
+  });
+
+  it('keeps a continued numeric column when the first continuation rows have missing values', async () => {
+    const header = ['Supplier', 'Region', 'Budget'];
+    const budget = [header, ...Array.from({ length: 40 }, (_, i) => [`Vendor ${i + 1}`, 'North', `$${1000 + i}`])];
+    const laterRows = [['Vendor 41', 'South', 'N/A'], ['Vendor 42', 'South', '—'], ['Vendor 43', 'East', '$2100']];
+    const [table] = await tableOnSecondPage(budget, laterRows);
+    assert.equal(table?.pageEnd, 2);
+    assert.equal(table?.text, [header, ...laterRows].map((r) => r.join(' | ')).join('\n'));
+  });
+
+  it('carries the old header when the new page explicitly marks a continuation', async () => {
+    const header = ['Speaker', 'Venue', 'Topic'];
+    const firstRows = [header, ['Amir Shah', 'Library', 'Housing'], ['Rita Chan', 'Town hall', 'Transit']];
+    const continuation = [['Noor Ali', 'Auditorium', 'Schools'], ['Sam Bell', 'Sports hall', 'Energy']];
+    const [table] = await tableOnSecondPage(firstRows, continuation, 'Public meetings (continued)');
+    assert.equal(table?.text, [header, ...continuation].map((r) => r.join(' | ')).join('\n'));
   });
 
   it('running headers must match exactly; table rows and changing figures stay (#15, M5)', async () => {

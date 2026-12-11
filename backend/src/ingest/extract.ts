@@ -57,6 +57,7 @@ export interface RawLine {
   /** The line's gap-separated cells and where each starts (for two-column detection). */
   cells: PdfCell[];
   fontName?: string;
+  nearPageBottom?: boolean;
   /** Right edge of the line's last item. */
   right: number;
 }
@@ -77,7 +78,7 @@ interface PositionedItem {
   fontName?: string;
 }
 
-function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
+function reconstructLines(rawItems: unknown[], page: number, bottomBandTop: number): RawLine[] {
   const items: PositionedItem[] = [];
   for (const raw of rawItems) {
     if (typeof raw !== 'object' || raw === null || !('str' in raw) || !('transform' in raw)) continue;
@@ -135,6 +136,7 @@ function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
         text,
         fontSize: Math.max(...group.items.map((i) => i.fontSize)),
         fontName: group.items[0]!.fontName,
+        nearPageBottom: group.y <= bottomBandTop,
         isTable: kept.length >= 2,
         cells: kept,
         right: last.x + last.width,
@@ -221,6 +223,8 @@ interface PdfTable {
 
 const normalizeHeader = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim();
 const numericCell = (text: string) => /\d/.test(text) && /^[\s\d,.%$€£¥₹()+−-]+$/.test(text);
+const missingCell = (text: string) => /^(?:n\s*\/?\s*a\.?|not applicable|nil|null|[-–—−]+)$/i.test(text);
+const continuationLabel = /\b(?:continued|cont\.)\)?\s*$/i;
 
 /** Place a data row under the original columns, leaving empty cells in their original slots. */
 function alignTableRow(row: RawLine, table: PdfTable): string[] | null {
@@ -247,16 +251,31 @@ function alignTableRow(row: RawLine, table: PdfTable): string[] | null {
   return result;
 }
 
-function continuesTable(rows: RawLine[], table: PdfTable): boolean {
+function continuesTable(rows: RawLine[], table: PdfTable, explicit: boolean): boolean {
   const first = rows[0]!;
-  if (first.fontName && first.fontName === table.header.fontName && table.examples.length > 0 &&
+  if (!explicit && first.fontName && first.fontName === table.header.fontName && table.examples.length > 0 &&
       table.examples.every((row) => row.fontName !== first.fontName)) return false;
   const cells = alignTableRow(first, table);
-  if (!cells || !rows.every((row) => alignTableRow(row, table))) return false;
-  // A page can start a different table at the same x positions. A new text label in a
-  // consistently numeric column is evidence of a new header, rather than a continuation row.
-  return !cells.some((cell, col) => cell && !numericCell(cell) && table.examples.length >= 2 &&
-    table.examples.every((row) => numericCell(row.cells[col]!.text)));
+  if (!cells || !rows.slice(1).every((row) => alignTableRow(row, table))) return false;
+  if (explicit) return true;
+
+  // Aligned columns alone are ambiguous. Look for a numeric column, an identifier, or a value
+  // already observed in the same column of the previous page's data rows.
+  let matchesData = false;
+  for (const [col, cell] of cells.entries()) {
+    if (!cell) continue;
+    const values = table.examples.map((row) => row.cells[col]!.text).filter((value) => !missingCell(value));
+    if (values.length === 0) continue;
+    if (values.every(numericCell)) {
+      if (!numericCell(cell) && !missingCell(cell)) return false;
+      matchesData = true;
+    } else if ((/\d/.test(cell) && values.some((value) =>
+      normalizeHeader(value).replace(/\d+/g, '#') === normalizeHeader(cell).replace(/\d+/g, '#'))) ||
+        values.filter((value) => normalizeHeader(value) === normalizeHeader(cell)).length >= 2) {
+      matchesData = true;
+    }
+  }
+  return matchesData;
 }
 
 function pdfTableRows(pages: RawLine[][]): Map<RawLine, ExtractedLine | null> {
@@ -271,7 +290,7 @@ function pdfTableRows(pages: RawLine[][]): Map<RawLine, ExtractedLine | null> {
       });
     }
   };
-  let previous: PdfTable | undefined;
+  let previous: { table: PdfTable; reachedPageBottom: boolean } | undefined;
   let previousPageLead: string | undefined;
   for (const lines of pages) {
     const fromPreviousPage = previous;
@@ -287,11 +306,13 @@ function pdfTableRows(pages: RawLine[][]): Map<RawLine, ExtractedLine | null> {
       while (end < lines.length && lines[end]!.isTable) end++;
       const block = lines.slice(start, end);
       const first = block[0]!;
-      const atTop = start === 0 || (start === 1 &&
-        (previousPageLead === priorLead || /\b(?:continued|cont\.)\)?\s*$/i.test(lines[0]!.text)));
-      const candidate = atTop ? fromPreviousPage : undefined;
+      const explicit = start === 1 && continuationLabel.test(lines[0]!.text);
+      const atTop = start === 0 || explicit || (start === 1 && previousPageLead === priorLead);
+      const candidate = atTop ? fromPreviousPage?.table : undefined;
       const repeated = candidate && normalizeHeader(first.text) === normalizeHeader(candidate.header.text);
-      const inherited = candidate && !repeated && continuesTable(block, candidate) ? candidate : undefined;
+      const inherited = candidate && !repeated && (explicit || fromPreviousPage?.reachedPageBottom) &&
+        continuesTable(block, candidate, explicit) ? candidate : undefined;
+      const reachedPageBottom = block.at(-1)?.nearPageBottom === true;
       if (inherited || repeated || block.length >= 3) {
         const rows = inherited ? block : block.slice(1);
         const table = inherited ?? {
@@ -307,12 +328,12 @@ function pdfTableRows(pages: RawLine[][]): Map<RawLine, ExtractedLine | null> {
           if (!inherited) result.set(first, null);
           recordRows(table, rows);
         }
-        if (end === lines.length) previous = table;
+        if (end === lines.length) previous = { table, reachedPageBottom };
       } else if (end === lines.length && block.length === 2 && first.cells.length === block[1]!.cells.length) {
         // A table can start with just one row at the bottom of a page. Treat these as layout
         // lines unless the next page supplies evidence that the table continues.
         const row = block[1]!;
-        previous = { header: first, examples: [row], firstPageRow: row };
+        previous = { table: { header: first, examples: [row], firstPageRow: row }, reachedPageBottom };
       }
       start = end;
     }
@@ -373,7 +394,9 @@ async function extractPdf(filePath: string): Promise<ExtractedDocument> {
     for (let n = 1; n <= pdf.numPages; n++) {
       const page = await pdf.getPage(n);
       const content = await page.getTextContent();
-      const lines = splitTwoColumns(reconstructLines(content.items, n));
+      const bottom = page.view[1]!;
+      const bottomBandTop = bottom + (page.view[3]! - bottom) * 0.18;
+      const lines = splitTwoColumns(reconstructLines(content.items, n, bottomBandTop));
       totalChars += lines.reduce((sum, l) => sum + l.text.replace(/\s/g, '').length, 0);
       pages.push(lines);
       page.cleanup();
