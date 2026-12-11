@@ -175,12 +175,19 @@ function fakeEmbedding(text: string): Float32Array {
   return vec.map((v) => v / norm);
 }
 
-/** Embeds document chunks in batches. */
-export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
-  if (fakeAi) return texts.map(fakeEmbedding);
-  const ai = getClient();
+/**
+ * Embeds document chunks in batches. beforeBatch runs before each request and may throw to stop:
+ * a document deleted mid-way sends none of its remaining text to the provider.
+ */
+export async function embedTexts(texts: string[], beforeBatch?: () => void): Promise<Float32Array[]> {
+  const ai = fakeAi ? null : getClient();
   const vectors: Float32Array[] = [];
   for (const batch of planBatches(texts)) {
+    beforeBatch?.();
+    if (!ai) {
+      vectors.push(...batch.map(fakeEmbedding));
+      continue;
+    }
     for (const vec of await embedBatch(ai, batch, 'RETRIEVAL_DOCUMENT', true)) {
       vectors.push(new Float32Array(vec));
     }
@@ -188,33 +195,57 @@ export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
   return vectors;
 }
 
-/** Small LRU so retried or repeated questions don't pay for (or spend quota on) re-embedding. */
+/**
+ * Small LRU so retried or repeated questions don't pay for (or spend quota on) re-embedding.
+ * Per user, keyed by a hash (never the question text), and cleared with that user's history or
+ * documents (clearQueryCache): a question may quote a document, and delete means gone.
+ */
 const QUERY_CACHE_SIZE = 500;
 const queryCache = new Map<string, Float32Array>();
 
+/** Cache keys held for a user (tests check that delete clears them and that no key holds question text). */
+export function cachedQueryKeys(userId: string): string[] {
+  return [...queryCache.keys()].filter((k) => k.startsWith(`${userId}:`));
+}
+
+/** Bumped by each clear: a request that started before the clear must not write its vectors after it. */
+const cacheGeneration = new Map<string, number>();
+
+export function clearQueryCache(userId: string): void {
+  cacheGeneration.set(userId, (cacheGeneration.get(userId) ?? 0) + 1);
+  for (const key of [...queryCache.keys()]) if (key.startsWith(`${userId}:`)) queryCache.delete(key);
+}
+
 /** Embeds several search queries in a single request, serving repeats from the cache. */
-export async function embedQueries(texts: string[]): Promise<Float32Array[]> {
-  const keys = texts.map((t) => `${config.GEMINI_EMBEDDING_MODEL}:${config.GEMINI_EMBEDDING_DIM}:${t}`);
-  const missing = [...new Set(keys.filter((k) => !queryCache.has(k)))];
+export async function embedQueries(userId: string, texts: string[]): Promise<Float32Array[]> {
+  const keys = texts.map(
+    (t) => `${userId}:${crypto.createHash('sha256').update(`${config.GEMINI_EMBEDDING_MODEL}:${config.GEMINI_EMBEDDING_DIM}:${t}`).digest('hex')}`,
+  );
+  const found = new Map<string, Float32Array>();
+  for (const k of keys) {
+    const v = queryCache.get(k);
+    if (!v) continue;
+    found.set(k, v);
+    // Refresh recency.
+    queryCache.delete(k);
+    queryCache.set(k, v);
+  }
+  const missing = [...new Set(keys.filter((k) => !found.has(k)))];
   if (missing.length > 0) {
+    const generation = cacheGeneration.get(userId) ?? 0;
     const missingTexts = missing.map((k) => texts[keys.indexOf(k)]!);
     const vectors = fakeAi
-      ? missingTexts.map(fakeEmbedding)
+      ? await Promise.resolve(missingTexts.map(fakeEmbedding)) // yields like a provider call
       : (await embedBatch(getClient(), missingTexts, 'RETRIEVAL_QUERY', false)).map((v) => new Float32Array(v));
+    // Cleared while the provider was answering: use the vectors, but do not keep them.
+    const keep = (cacheGeneration.get(userId) ?? 0) === generation;
     missing.forEach((k, i) => {
+      found.set(k, vectors[i]!);
+      if (!keep) return;
       queryCache.set(k, vectors[i]!);
       if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value!);
     });
   }
-  return keys.map((k) => {
-    const v = queryCache.get(k)!;
-    // Refresh recency.
-    queryCache.delete(k);
-    queryCache.set(k, v);
-    return v;
-  });
+  return keys.map((k) => found.get(k)!);
 }
 
-export async function embedQuery(text: string): Promise<Float32Array> {
-  return (await embedQueries([text]))[0]!;
-}

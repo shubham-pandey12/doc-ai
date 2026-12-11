@@ -564,6 +564,20 @@ describe('chat API (end to end)', () => {
     assert.doesNotMatch(excerpts + r.body.message.content, /4,800/);
   });
 
+  it('re-uploading the live file discards a different version staged meanwhile', async () => {
+    const good = fs.readFileSync(path.join(samplesDir, 'sample-policy.pdf'));
+    assert.equal((await alice.upload('keep.pdf', good)).status, 201);
+    const live = (await alice.waitReady()).find((d) => d.filename === 'keep.pdf') as unknown as { id: string };
+    const staged = await alice.upload('keep.pdf', Buffer.from('%PDF-1.7\nnot really a pdf\n'));
+    assert.equal(staged.body.staged, true);
+    const again = await alice.upload('keep.pdf', good);
+    assert.equal(again.status, 200);
+    assert.equal(again.body.unchanged, true);
+    const docs = (await alice.json('GET', '/api/documents')).body.documents.filter((d: { filename: string }) => d.filename === 'keep.pdf');
+    assert.deepEqual(docs.map((d: { id: string }) => d.id), [live.id], 'only the live version is left');
+    assert.equal((await alice.json('DELETE', `/api/documents/${live.id}`)).status, 200);
+  });
+
   it('a deleted document can no longer be retrieved', async () => {
     assert.equal((await alice.json('DELETE', `/api/documents/${docIds['sample-table.pdf']}`)).status, 200);
     const r = await alice.ask('What is the Q1 budget for Datadog?');

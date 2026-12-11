@@ -3,6 +3,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { aiStatus, allowedOrigins, config, listensLocally, missingAiKeys } from './config.js';
 import { db } from './db.js';
+import { errorHandler } from './errors.js';
 import { seedDevAdmin } from './devAdmin.js';
 import { startWorker } from './ingest/worker.js';
 import { rerankerStatus, warmUpReranker } from './chat/reranker.js';
@@ -75,14 +76,7 @@ app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   }
 });
 
-// Central error handler
-app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
-  const message = err instanceof Error ? err.message : 'Internal server error';
-  const status = typeof (err as { status?: unknown })?.status === 'number'
-    ? (err as { status: number }).status
-    : 500;
-  res.status(status).json({ error: message });
-});
+app.use(errorHandler);
 
 app.listen(config.PORT, config.HOST, () => {
   console.log(`Backend listening on http://${config.HOST}:${config.PORT}`);

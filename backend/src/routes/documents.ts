@@ -5,6 +5,7 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer';
 import { requireAuth } from '../auth.js';
 import { purgeDocumentFromHistory } from '../chat/citations.js';
+import { clearQueryCache } from '../ingest/embed.js';
 import { aiStatus } from '../config.js';
 import { UPLOADS_DIR, checkpointAfterDelete, db, queueStoredFileDeletion, removeStoredFile, withTransaction } from '../db.js';
 import { kickWorker } from '../ingest/worker.js';
@@ -98,7 +99,9 @@ router.post(
         return;
       }
       if (err) {
-        next(err);
+        // A malformed upload ("Unexpected end of form") is the request's fault, not the server's.
+        console.warn(`[documents] upload rejected: ${err instanceof Error ? err.name : typeof err}`);
+        res.status(400).json({ error: 'The upload could not be read. Please try again.' });
         return;
       }
       next();
@@ -133,10 +136,27 @@ router.post(
           )
           .get(userId, filename) as Existing | undefined;
 
-      // Fast path: same name, same bytes, already indexed — nothing to do.
-      const unchanged = findLive();
-      if (unchanged && unchanged.content_hash === contentHash && unchanged.status === 'ready') {
-        res.status(200).json({ document: serializeDocument(unchanged), unchanged: true });
+      /** Removes staged versions of this name (in a transaction): the upload being handled supersedes them. */
+      const removeStaged = (): string[] => {
+        const earlier = db
+          .prepare('SELECT id, stored_path FROM documents WHERE user_id = ? AND filename = ? AND replaces_id IS NOT NULL')
+          .all(userId, filename) as { id: string; stored_path: string }[];
+        for (const e of earlier) db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(e.id, userId);
+        return earlier.map((e) => e.stored_path);
+      };
+
+      // Fast path: same name, same bytes, already indexed. A different version staged meanwhile
+      // must not go live afterwards: re-uploading the live file means "keep this one".
+      const unchanged = withTransaction(() => {
+        const live = findLive();
+        if (!live || live.content_hash !== contentHash || live.status !== 'ready') return null;
+        const files = removeStaged();
+        for (const storedPath of files) queueStoredFileDeletion(storedPath);
+        return { live, files };
+      });
+      if (unchanged) {
+        for (const f of unchanged.files) await removeStoredFile(f);
+        res.status(200).json({ document: serializeDocument(unchanged.live), unchanged: true });
         return;
       }
 
@@ -156,15 +176,8 @@ router.post(
       // The lookup runs inside the transaction, so simultaneous uploads of one name stay consistent.
       const result = withTransaction(() => {
         const live = findLive();
-        const filesToRemove: string[] = [];
         // An earlier staged version of this name is superseded by this upload.
-        const earlier = db
-          .prepare('SELECT id, stored_path FROM documents WHERE user_id = ? AND filename = ? AND replaces_id IS NOT NULL')
-          .all(userId, filename) as { id: string; stored_path: string }[];
-        for (const e of earlier) {
-          db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(e.id, userId);
-          filesToRemove.push(e.stored_path);
-        }
+        const filesToRemove = removeStaged();
         let replacesId: string | null = null;
         // Anything already indexed is kept live, including a document being re-indexed after an
         // upgrade (its old chunks stay searchable until the new version replaces it).
@@ -278,6 +291,8 @@ router.delete('/:id', async (req: Request, res: Response, next: NextFunction) =>
       return;
     }
     for (const doc of result.documents) await removeStoredFile(doc.stored_path);
+    // Questions about the document may quote it; their cached query vectors go with it.
+    clearQueryCache(userId);
     checkpointAfterDelete();
 
     res.json({ ok: true, removedMessages: result.removedMessages, deletedDocumentIds: result.deletedDocumentIds });

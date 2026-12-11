@@ -312,7 +312,7 @@ export async function retrievePassages(
   // candidate; without it there is no meaning-based signal left and the question is refused.
   let vectors: Float32Array[] | null = null;
   try {
-    vectors = await embedQueries(queries);
+    vectors = await embedQueries(userId, queries);
   } catch (err) {
     // Only a provider failure (an HTTP status, or a timeout reported as 504) falls back; a local
     // bug must surface, not silently turn into keyword-only search.

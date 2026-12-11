@@ -9,6 +9,7 @@ import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
 import { AiServiceError } from '../llm.js';
+import { clearQueryCache } from '../ingest/embed.js';
 
 const router = Router();
 
@@ -104,11 +105,27 @@ const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
 /** One question in flight per user: protects the AI quota from double-submits and parallel tabs. */
 const inFlight = new Set<string>();
 
-function recentHistory(userId: string): (HistoryTurn & { id: string })[] {
+/**
+ * The last turns, as context for the next question. An earlier answer is left out when it no
+ * longer stands, so its text never reaches a new prompt: a cited document was replaced or deleted,
+ * or (with documents selected) it cites a document outside the selection. The user's own questions
+ * stay. The answers themselves stay in the visible history.
+ */
+export function recentHistory(userId: string, scope?: string[]): (HistoryTurn & { id: string })[] {
   const rows = db
-    .prepare('SELECT id, role, content FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
-    .all(userId) as unknown as (HistoryTurn & { id: string })[];
-  return rows.reverse();
+    .prepare('SELECT id, role, content, citations_json FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
+    .all(userId) as unknown as (HistoryTurn & { id: string; citations_json: string | null })[];
+  const inScope = scope && scope.length > 0 ? new Set(scope) : null;
+  return rows
+    .reverse()
+    .filter((row) => {
+      if (row.role !== 'assistant') return true;
+      const { sources, closestMatches } = parseCitationsJson(row.citations_json);
+      const cited = [...sources, ...(closestMatches ?? [])];
+      if (cited.some((s) => s.outdated || s.deleted)) return false;
+      return !inScope || cited.every((s) => inScope.has(s.documentId));
+    })
+    .map(({ id, role, content }) => ({ id, role, content }));
 }
 
 function ownedDocumentIds(userId: string, ids: string[] | undefined): string[] | undefined {
@@ -170,8 +187,8 @@ async function answerTurn(
   options: { onDelta?: (text: string) => void; signal?: AbortSignal },
 ): Promise<AssistantMessage> {
   const started = Date.now();
-  const history = recentHistory(userId);
   const scope = ownedDocumentIds(userId, documentIds);
+  const history = recentHistory(userId, scope);
 
   const intent = classifyIntent(question, readyFilenames(userId));
 
@@ -311,7 +328,8 @@ function prepare(req: Request): { userId: string; question: string; documentIds?
 }
 
 function logFailure(err: unknown, e: ChatError): void {
-  if (e.status >= 500 || e.code.startsWith('ai_')) console.error(`[chat] ${e.code}:`, (err as Error)?.message ?? err);
+  // Code, status and error type only: a provider's message can quote the prompt (logs carry no document text).
+  if (e.status >= 500 || e.code.startsWith('ai_')) console.error(`[chat] ${e.code} ${e.status} ${err instanceof Error ? err.name : typeof err}`);
 }
 
 router.use(requireAuth);
@@ -448,6 +466,7 @@ router.delete('/history', (req: Request, res: Response, next: NextFunction) => {
       db.prepare('UPDATE users SET history_cleared_at = ? WHERE id = ?').run(Date.now(), req.userId!);
       db.prepare('DELETE FROM messages WHERE user_id = ?').run(req.userId!);
     });
+    clearQueryCache(req.userId!);
     checkpointAfterDelete();
     res.json({ ok: true });
   } catch (err) {
