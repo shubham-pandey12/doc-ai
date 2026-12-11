@@ -323,7 +323,6 @@ function ChatWorkspaceInner() {
       notFound: false,
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
-    const draftId = `draft-${optimisticUserMsg.id}`;
     if (!overrideText) setInput('');
 
     try {
@@ -334,18 +333,12 @@ function ChatWorkspaceInner() {
         body.documentIds = selectedDocIds;
       }
 
-      // The draft streams in as the model writes it; the verified answer (citations checked,
-      // unsupported sentences removed) then replaces it.
-      let draft = '';
-      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, {
-        onDelta: (text) => {
-          draft += text;
-          const draftMsg: ChatMessage = { id: draftId, role: 'assistant', content: draft, sources: [], notFound: false, draft: true };
-          setMessages((prev) => [...prev.filter((m) => m.id !== draftId), draftMsg]);
-        },
-      });
+      // Only the verified answer (citations checked, unsupported sentences removed) is shown.
+      // The unchecked draft deltas are ignored: showing text that is then rewritten looks broken
+      // and briefly displays sentences the grounding guard may reject. The progress card stays up instead.
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, {});
 
-      setMessages((prev) => [...prev.filter((m) => m.id !== draftId), res.message]);
+      setMessages((prev) => [...prev, res.message]);
       if (res.message.sources.length > 0) {
         setSelectedMessageId(res.message.id);
         setActiveCitation(res.message.sources[0]?.n ?? null);
@@ -354,7 +347,7 @@ function ChatWorkspaceInner() {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to send question');
       setLastFailedQuestion(trimmed);
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id && m.id !== draftId));
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
       setInput(trimmed);
     } finally {
       setSending(false);

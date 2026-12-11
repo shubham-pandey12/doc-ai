@@ -4,9 +4,13 @@ import {
   Children,
   cloneElement,
   isValidElement,
+  useEffect,
+  useLayoutEffect,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -17,6 +21,15 @@ interface MarkdownAnswerProps {
   sourceMap: Map<number, CitationSource>;
   activeCitation: number | null;
   onSelectCitation: (n: number) => void;
+}
+
+/** The first few sentences of a passage: the hover preview is a peek, the side panel has the full text. */
+function previewExcerpt(text: string, maxSentences = 4, maxChars = 320): string {
+  const sentences = text.replace(/\s+/g, ' ').trim().match(/[^.!?]+(?:[.!?]+|$)/g) ?? [text];
+  let out = sentences.slice(0, maxSentences).join('').trim();
+  if (out.length > maxChars) out = `${out.slice(0, maxChars).replace(/\s+\S*$/, '')}…`;
+  else if (sentences.length > maxSentences) out += ' …';
+  return out;
 }
 
 function CitationChip({
@@ -31,6 +44,50 @@ function CitationChip({
   onSelect: () => void;
 }) {
   const [hovered, setHovered] = useState(false);
+  const anchorRef = useRef<HTMLSpanElement>(null);
+  // Fixed position computed from the chip, rendered in a portal on <body>: the answer card and the
+  // scrolling message list would otherwise clip the preview.
+  const popupRef = useRef<HTMLSpanElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+
+  useEffect(() => {
+    if (!hovered) return;
+    const hide = () => setHovered(false);
+    window.addEventListener('scroll', hide, true);
+    window.addEventListener('resize', hide);
+    return () => {
+      window.removeEventListener('scroll', hide, true);
+      window.removeEventListener('resize', hide);
+    };
+  }, [hovered]);
+
+  // Once the preview is rendered (hidden), measure it and place it where it fits: above the chip if
+  // there is room, else below, else on whichever side has more space, always kept inside the window.
+  useLayoutEffect(() => {
+    if (!hovered) {
+      setPos(null);
+      return;
+    }
+    const r = anchorRef.current?.getBoundingClientRect();
+    const popup = popupRef.current;
+    if (!r || !popup) return;
+    const gap = 8;
+    const { offsetWidth: w, offsetHeight: h } = popup;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.min(Math.max(r.left + r.width / 2 - w / 2, gap), vw - w - gap);
+    const spaceAbove = r.top - gap;
+    const spaceBelow = vh - r.bottom - gap;
+    let top: number;
+    if (spaceAbove >= h) top = r.top - gap - h;
+    else if (spaceBelow >= h) top = r.bottom + gap;
+    else top = spaceAbove > spaceBelow ? gap : vh - h - gap;
+    setPos({ left, top: Math.max(gap, top) });
+  }, [hovered]);
+
+  function show() {
+    setHovered(true);
+  }
 
   const pageLabel =
     source.page != null
@@ -41,15 +98,16 @@ function CitationChip({
 
   return (
     <span
+      ref={anchorRef}
       className="relative mx-0.5 inline-block align-baseline"
-      onMouseEnter={() => setHovered(true)}
+      onMouseEnter={show}
       onMouseLeave={() => setHovered(false)}
     >
       <motion.button
         type="button"
         whileTap={{ scale: 0.92 }}
         onClick={onSelect}
-        onFocus={() => setHovered(true)}
+        onFocus={show}
         onBlur={() => setHovered(false)}
         aria-label={`Inspect citation ${n}: ${source.filename}`}
         className={`inline-flex items-center rounded-md border px-1.5 py-0.5 font-sans text-[11px] font-semibold leading-none transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
@@ -62,15 +120,18 @@ function CitationChip({
       </motion.button>
 
       {/* Floating Citation Hover Peek Popover */}
+      {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {hovered && (
           <motion.span
-            initial={{ opacity: 0, y: 6, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 4, scale: 0.96 }}
+            ref={popupRef}
+            initial={{ opacity: 0, scale: 0.96 }}
+            animate={{ opacity: pos ? 1 : 0, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.96 }}
             transition={{ duration: 0.14, ease: 'easeOut' }}
             role="tooltip"
-            className="pointer-events-none absolute bottom-full left-1/2 z-30 mb-2 hidden w-72 -translate-x-1/2 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-left font-sans shadow-xl sm:block"
+            style={{ position: 'fixed', left: pos?.left ?? 0, top: pos?.top ?? 0, visibility: pos ? 'visible' : 'hidden' }}
+            className="pointer-events-none z-[100] hidden w-72 rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 text-left font-sans shadow-xl sm:block"
           >
             <span className="flex items-center justify-between gap-2">
               <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
@@ -87,19 +148,21 @@ function CitationChip({
                 {source.section}
               </span>
             )}
-            <span className="mt-2 block line-clamp-3 border-l-2 border-l-[var(--accent)] pl-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
+            <span className="mt-2 line-clamp-5 border-l-2 border-l-[var(--accent)] pl-2 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
               {source.deleted || !source.excerpt
                 ? source.outdated
                   ? 'Replaced by a newer version of the document — excerpt removed.'
                   : 'Source document was deleted — excerpt unavailable.'
-                : source.excerpt}
+                : previewExcerpt(source.excerpt)}
             </span>
             <span className="mt-1.5 block text-[10px] font-medium text-[var(--accent)]">
               Click to open in Source Inspector →
             </span>
           </motion.span>
         )}
-      </AnimatePresence>
+      </AnimatePresence>,
+      document.body,
+      )}
     </span>
   );
 }
