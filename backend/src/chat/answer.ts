@@ -42,13 +42,15 @@ const SYSTEM_PROMPT = [
   '  version whose effective date is after <today>. If the question names a version ("updated", "new"), answer for it',
   '  and mention its effective date.',
   '- Short: one to three sentences for a simple fact; bullets only for real lists of several items.',
-  '- Optionally, after the answer, add a line "Follow-up questions:" and one to three bullets the reader might ask',
-  '  next. Each must be answered by ONE sentence of a passage you cited, written as: the question, the passage',
-  '  number, then that sentence copied exactly in double quotes, e.g.',
-  '  - Who reviews disputed requests? [2] "Disputed requests are reviewed by the People team within five working days."',
-  '  Use the sentence\'s own words, and name the topic it is about (the section, e.g. "Who owns the notice period',
-  '  policy?", not "Who is the policy owner?"), so the question makes sense on its own. No figures. Skip this when',
-  '  nothing useful fits.',
+  '- Optionally, after the answer, add a line "Follow-up questions:" and one to three bullets. Use the latest',
+  '  question and your answer to infer what the reader would reasonably want to know next. For an entitlement',
+  '  question, look for eligibility, how to use the benefit, or any required documentation. For a process question,',
+  '  look for the next step, a deadline, or an exception. Ask about a distinct fact. If your answer already says',
+  '  when a requirement applies, asking whether it applies repeats that answer. Skip policy ownership unless',
+  '  the latest question asks about ownership. Omit the whole block if nothing useful fits.',
+  '  Each question must be answered by ONE sentence from a passage you cited. Keep the exact names of policy',
+  '  terms and required documents, and name the subject so the question makes sense on its own. No figures.',
+  '  Bullet format: - <question ending in ?> [passage number] "<exact sentence from that passage>"',
 ].join('\n');
 
 export interface HistoryTurn {
@@ -1020,6 +1022,8 @@ const FOLLOW_UP_HEADING = /^\s*(?:[*_]{1,2})?\s*(?:follow[- ]up questions?|you (
 const MAX_FOLLOW_UPS = 3;
 const OPEN_QUESTION = /^(?:what|which|how|when|where|who|is|are|can|could|do|does|may|will|should|am)\b/i;
 const PREMISE = /^why\b|,|\b(?:since|because|given that|as|after|even though|although|still|again|also|too)\b/i;
+const OWNERSHIP = /\b(?:own|owns|owned|owners?|ownership)\b/i;
+const POLICY = /\bpolic(?:y|ies)\b/i;
 
 /** "Question? [n] "exact sentence"" */
 const FOLLOW_UP_LINE = /^(.+?\?)\s*\[(\d+)\]\s*["“„](.+?)["”]\s*\.?\s*$/;
@@ -1060,6 +1064,8 @@ export function extractFollowUps(
     if (q.length > 140 || /[\d[\]<>*_`|#()]|https?:|www\./i.test(q)) continue;
     // An open question only: a "why" or "since/because/given that" question asserts a premise nobody checked.
     if (!OPEN_QUESTION.test(q) || PREMISE.test(q)) continue;
+    // Policy ownership is administrative metadata unless the reader asks about ownership.
+    if (OWNERSHIP.test(q) && (POLICY.test(q) || /\bpolicy owners?\b/i.test(quote!)) && !OWNERSHIP.test(question)) continue;
     // The evidence: a real sentence of that passage, quoted exactly.
     const evidence = norm(quote!);
     const inOneSentence = p.text.split(/(?<=[.!?])\s+|\n+/).some((sentence) => norm(sentence).includes(evidence));

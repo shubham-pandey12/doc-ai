@@ -995,6 +995,29 @@ describe('follow-up suggestions', () => {
     assert.equal(r.answer.trim(), 'You get 18 days [1].');
     assert.deepEqual(r.followUps, ['Can I carry forward unused leave?', 'Who reviews disputed notice period requests?']);
   });
+
+  it('suggests a practical next step for sick leave and skips unsolicited policy ownership', () => {
+    const leave = passage(
+      'Employees get 10 days of sick leave. A medical certificate is required for sick leave. The policy owner for sick leave is the People team.',
+      'Sick Leave',
+    );
+    const raw = [
+      'You get 10 days of sick leave [1].',
+      '',
+      'Follow-up questions:',
+      '- What is the policy owner for sick leave? [1] "The policy owner for sick leave is the People team."',
+      '- Who owns the sick leave policy? [1] "The policy owner for sick leave is the People team."',
+      '- Is a medical certificate required for sick leave? [1] "A medical certificate is required for sick leave."',
+    ].join('\n');
+    assert.deepEqual(extractFollowUps(raw, [leave], 'sick leaves', new Set([1])).followUps, [
+      'Is a medical certificate required for sick leave?',
+    ]);
+    assert.deepEqual(extractFollowUps(raw, [leave], 'Who owns the leave policies?', new Set([1])).followUps, [
+      'What is the policy owner for sick leave?',
+      'Who owns the sick leave policy?',
+      'Is a medical certificate required for sick leave?',
+    ]);
+  });
   it('rejects a question stitched from words of different sentences (the sentence must answer it)', () => {
     // Real cases: "written" is in the exceptions sentence, "notice" only in the section; contractors have no notice rule.
     const r = run([
