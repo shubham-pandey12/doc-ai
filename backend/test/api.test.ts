@@ -6,7 +6,10 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +27,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 class Client {
   cookie = '';
 
+  constructor(private readonly baseUrl = API) {}
+
   async req(method: string, url: string, body?: unknown, signal?: AbortSignal) {
     const isForm = body instanceof FormData;
-    const res = await fetch(API + url, {
+    const res = await fetch(this.baseUrl + url, {
       method,
       signal,
       headers: {
@@ -98,6 +103,84 @@ class Client {
     return { status: res.status, events, body: null };
   }
 }
+
+it('uses embeddings for uploads and calls the generation endpoint only for a question', async (t) => {
+  const generationRequests: string[] = [];
+  let embedded = 0;
+  const provider = createServer(async (req, res) => {
+    let body = '';
+    for await (const part of req) body += String(part);
+    const endpoint = req.url!.split('?')[0]!;
+    if (endpoint.endsWith(':batchEmbedContents')) {
+      const { requests } = JSON.parse(body) as { requests: unknown[] };
+      embedded += requests.length;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ embeddings: requests.map(() => ({ values: Array(1536).fill(1) })) }));
+    } else if (endpoint.endsWith(':streamGenerateContent')) {
+      generationRequests.push(endpoint);
+      const text = 'The escalation contact is Avery [1].';
+      const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
+      res.setHeader('content-type', 'text/event-stream');
+      res.end(`data: ${JSON.stringify(data)}\n\n`);
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  provider.listen(0, '127.0.0.1');
+  t.after(() => { provider.close(); });
+  await once(provider, 'listening');
+  const address = provider.address();
+  assert.ok(address && typeof address !== 'string');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-upload-'));
+  const port = PORT + 400;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: backendDir,
+    env: {
+      ...process.env,
+      DATA_DIR: dir, HOST: '127.0.0.1', PORT: String(port),
+      AI_FAKE: '0', GOOGLE_GEMINI_BASE_URL: `http://127.0.0.1:${address.port}`,
+      GOOGLE_GENAI_USE_VERTEXAI: 'false',
+      ANTHROPIC_API_KEY: '', GEMINI_API_KEY: 'local-stub', GEMINI_CHAT_MODEL: 'test-chat',
+      GEMINI_EMBEDDING_MODEL: 'test-embed', GEMINI_EMBEDDING_DIM: '1536', EMBED_CACHE_PATH: '',
+      RERANKER: 'off', VERIFIER: 'off',
+    },
+    stdio: 'ignore',
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    child.kill();
+    await exited;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const client = new Client(baseUrl);
+  let healthy = false;
+  for (let i = 0; i < 100; i++) {
+    const response = await fetch(`${baseUrl}/api/health`).catch(() => null);
+    if (response?.ok) {
+      healthy = true;
+      break;
+    }
+    await sleep(100);
+  }
+  assert.ok(healthy, 'the backend connected to the local provider stub');
+  await client.signup('upload-test');
+  const upload = await client.upload('operations.txt', Buffer.from('The escalation contact is Avery.'));
+  assert.equal(upload.status, 201);
+  const docs = await client.waitReady();
+  assert.equal(docs.length, 1);
+  assert.ok(embedded > 0);
+  assert.deepEqual(generationRequests, []);
+
+  const answer = await client.ask('Who is the escalation contact?');
+  assert.equal(answer.status, 200);
+  assert.match(answer.body.message.content, /escalation contact is Avery/);
+  assert.equal(answer.body.message.sources[0].filename, 'operations.txt');
+  assert.equal(generationRequests.length, 1);
+  assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
+});
 
 before(async () => {
   server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
@@ -369,8 +452,8 @@ describe('chat API (end to end)', () => {
     assert.equal(hi.body.message.notFound, false);
     assert.equal(hi.body.message.sources.length, 0);
     const lib = await alice.ask('What documents do I have?');
-    assert.match(lib.body.message.content, /sample-policy\.pdf/);
-    assert.match(lib.body.message.content, /sample-notes\.txt/);
+    assert.match(lib.body.message.content, /^- \*\*sample-policy\.pdf\*\* \(\d+ pages?\) — ready$/mu);
+    assert.match(lib.body.message.content, /^- \*\*sample-notes\.txt\*\* \(\d+ pages?\) — ready$/mu);
     assert.match(serverLog, /llm=0, notFound=false, sources=0, intent=meta/);
     // Bob's library is his own.
     assert.doesNotMatch((await bob.ask('list my files')).body.message.content, /sample-policy/);
@@ -382,15 +465,6 @@ describe('chat API (end to end)', () => {
     assert.equal(r.body.message.notFound, false);
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-notes.txt');
     assert.match(serverLog, /intent=wholedoc/);
-  });
-
-  it('enriches documents in the background and searches their questions', async () => {
-    // Logs name documents by id, never by filename or content.
-    const notesLogged = () => serverLog.includes(`[enrich] document ${docIds['sample-notes.txt']}`);
-    for (let i = 0; i < 100 && !notesLogged(); i++) await sleep(100);
-    assert.match(serverLog, new RegExp(`\\[enrich\\] document ${docIds['sample-policy.pdf']}: \\d+ questions`));
-    // The enrichment questions are searched on the search path (small libraries are read whole).
-    if (process.env.WHOLE_CONTEXT_MAX_CHARS === '0') assert.match(serverLog, /"bestQuestion":0\.\d+/);
   });
 
   it('reports the local models in the health check', async () => {

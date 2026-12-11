@@ -121,28 +121,6 @@ function vectorSearch(userId: string, query: Float32Array, k: number): { id: num
   return rows.map((r) => ({ id: Number(r.rowid), similarity: 1 - r.distance }));
 }
 
-/**
- * Searches the questions written for each chunk at upload (enrichment) and returns each chunk's
- * best match. A user's wording often matches one of these far better than the document text.
- */
-function questionSearch(userId: string, query: Float32Array, k: number): { id: number; similarity: number }[] {
-  const hits = db
-    .prepare(
-      `SELECT q.chunk_id AS chunk_id, v.distance AS distance
-       FROM (SELECT rowid, distance FROM questions_vec WHERE embedding MATCH ? AND user_id = ? AND k = ?) v
-       JOIN chunk_questions q ON q.id = v.rowid
-       WHERE q.user_id = ?
-       ORDER BY v.distance`,
-    )
-    .all(new Uint8Array(query.buffer, query.byteOffset, query.byteLength), userId, k, userId) as {
-    chunk_id: number;
-    distance: number;
-  }[];
-  const best = new Map<number, number>();
-  for (const h of hits) if (!best.has(Number(h.chunk_id))) best.set(Number(h.chunk_id), 1 - h.distance);
-  return [...best.entries()].map(([id, similarity]) => ({ id, similarity }));
-}
-
 const STOPWORDS = new Set(
   'a an and are as at be by can do does for from how i in is it its me my of on or our the this to was we what when where which who why will with you your'.split(
     ' ',
@@ -318,7 +296,6 @@ export async function retrievePassages(
   const t1 = Date.now();
 
   const similarity = new Map<number, number>();
-  const questionSimilarity = new Map<number, number>();
   const fused = new Map<number, number>();
   const addList = (ids: number[]) =>
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
@@ -328,9 +305,6 @@ export async function retrievePassages(
     for (const h of vecHits) similarity.set(h.id, Math.max(similarity.get(h.id) ?? 0, h.similarity));
     addList(vecHits.map((h) => h.id));
     addList(keywordSearch(userId, query, k));
-    const qHits = questionSearch(userId, vectors[i]!, k);
-    for (const h of qHits) questionSimilarity.set(h.id, Math.max(questionSimilarity.get(h.id) ?? 0, h.similarity));
-    addList(qHits.map((h) => h.id));
   });
 
   const rows = loadChunks(userId, [...fused.keys()], documentIds);
@@ -361,9 +335,6 @@ export async function retrievePassages(
 
   const finalK = comparing ? COMPARE_K : aggregating ? AGGREGATE_K : FINAL_K;
   const bestSimilarity = Math.max(0, ...pool.map((p) => p.similarity ?? 0));
-  const bestQuestion = Math.max(0, ...pool.map((p) => questionSimilarity.get(p.chunkId) ?? 0));
-  // A near-identical indexed question is strong evidence on its own.
-  const matchesQuestion = bestQuestion >= config.MIN_QUESTION_SCORE;
   let ordered: RetrievedPassage[];
   let confidence: Confidence;
   if (scores) {
@@ -372,12 +343,12 @@ export async function retrievePassages(
     const best = ordered[0]!.relevance!;
     // Refuse without an LLM call only when every signal says the documents are unrelated.
     if (best >= HIGH_RELEVANCE) confidence = 'high';
-    else if (best >= config.MIN_RERANK_SCORE || bestSimilarity >= config.MIN_SCORE || matchesQuestion) confidence = 'medium';
+    else if (best >= config.MIN_RERANK_SCORE || bestSimilarity >= config.MIN_SCORE) confidence = 'medium';
     else confidence = 'none';
   } else {
     // Reranker unavailable: fused order; similarity is the only semantic signal left.
     ordered = pool;
-    confidence = bestSimilarity >= config.MIN_SCORE || matchesQuestion ? 'medium' : 'none';
+    confidence = bestSimilarity >= config.MIN_SCORE ? 'medium' : 'none';
   }
 
   let passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
@@ -398,7 +369,6 @@ export async function retrievePassages(
     confidence,
     ...(coverage ? { coverage, passages: passages.length } : {}),
     bestSimilarity: Number(bestSimilarity.toFixed(3)),
-    bestQuestion: Number(bestQuestion.toFixed(3)),
     top: ordered.slice(0, 3).map((p) => ({
       doc: p.documentId.slice(0, 8),
       sim: p.similarity?.toFixed(3) ?? null,

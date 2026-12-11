@@ -17,17 +17,17 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 - Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
 - The first start downloads two small local models (roughly 100 MB) into `data/models`; answers work while they load (`/api/health` shows `starting`).
 - Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates).
-- Tests: `npm test` (110 unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
+- Tests: `npm test` (unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
 
 ---
 
 ## How it works
 
-**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into chunks that keep their section path and pages (table chunks repeat their header row), embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. A cheap model also writes the questions each chunk answers ("enrichment", on by default; `ENRICHMENT=off` disables it), which helps with paraphrased questions.
+**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into chunks that keep their section path and pages (table chunks repeat their header row), embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction.
 
 **Ask.** A rule-based router decides how to handle the question (greeting, question about your library, summary, comparison, count/list, lookup); it never decides the answer.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
-- Otherwise hybrid search (vectors + keywords + indexed questions, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
+- Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
 - One streamed LLM call writes the answer from the passages, which are wrapped as untrusted evidence. The draft streams to the screen; then the **grounding guard** checks it and the verified answer replaces the draft.
 
 **The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
@@ -59,6 +59,12 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 
 ---
 
+## Design decision
+
+Upload-time question generation was removed. Uploads make 0 LLM calls and still use Gemini for chunk embeddings. On the six-document retrieval eval, recall and mean reciprocal rank before → after were 100% → 100% and 0.20 → 0.20 with default settings, and 98% → 98% and 0.93 → 0.93 with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`). The baseline eval ran with upload-time question generation disabled.
+
+---
+
 ## What we didn't build, and why
 
 - **OCR for scanned PDFs.** Detected and refused with a clear message. OCR adds a large dependency and its errors would undermine "wrong answer is worse than none".
@@ -75,14 +81,14 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 1. **A wrong answer that passes the guard.** The guard checks citations and numbers, and the verifier catches contradictions, but a sentence can cite a real passage and still misread it (wrong person, wrong year, wrong condition). The citation is always shown so the reader can check.
 2. **Untrusted documents.** Document text is passed as evidence, never as instructions, and answers render without remote images or unsafe links; a cleverly written document can still bias how the model words an answer.
 3. **Retrieval misses in large libraries.** Above 24k characters, search decides what the model sees; a fact phrased very differently from the question can be missed and the answer will be "not found" (`npm run eval:retrieval` with `WHOLE_CONTEXT_MAX_CHARS=0`, December 2026: 98% recall on 54 answerable questions over the six sample documents; the one miss is a paraphrase).
-4. **Third-party AI.** Document text goes to Google Gemini (embeddings, answers, and enrichment unless `ENRICHMENT=off`). Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
+4. **Third-party AI.** Gemini receives chunk text for embeddings at upload. The answer provider receives evidence passages when generating an answer. Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
 5. **Single-machine data.** `data/` holds everything; there is no backup.
 
 ---
 
 ## Project map
 
-- `backend/src/ingest` — extraction, chunking, embedding, enrichment, durable queue.
+- `backend/src/ingest` — extraction, chunking, embedding, durable queue.
 - `backend/src/chat` — intent routing, retrieval, reranker, grounding guard, verifier.
 - `backend/src/routes` — auth, documents, chat (JSON and streaming).
 - `frontend/src` — Next.js app: library, chat with citations and source inspector.

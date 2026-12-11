@@ -23,7 +23,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-eval-'));
 process.env.DATA_DIR = tmp;
 process.env.MODELS_DIR ??= path.join(ROOT, 'data', 'models');
-process.env.ENRICHMENT ??= 'off';
 // Sample files only: repeated runs reuse their embeddings instead of spending quota again.
 process.env.EMBED_CACHE_PATH ??= path.join(ROOT, 'data', 'eval-embedding-cache.db');
 const VERBOSE = process.env.EVAL_VERBOSE === '1';
@@ -47,7 +46,6 @@ const { processDocument } = await import('../backend/src/ingest/process.js');
 const { retrievePassages } = await import('../backend/src/chat/retrieve.js');
 const { classifyIntent } = await import('../backend/src/chat/intent.js');
 const { warmUpReranker } = await import('../backend/src/chat/reranker.js');
-const { enrichDocument } = await import('../backend/src/ingest/enrich.js');
 const { rateLimitWaitMs } = await import('../backend/src/ingest/embed.js');
 
 /** The free tier allows ~100 embeddings a minute; the eval waits rather than failing a question. */
@@ -63,7 +61,6 @@ async function paced<T>(fn: () => Promise<T>): Promise<T> {
     }
   }
 }
-const ENRICH = process.env.ENRICHMENT === 'on';
 
 warmUpReranker();
 const userId = crypto.randomUUID();
@@ -78,17 +75,6 @@ for (const file of spec.documents) {
     "INSERT INTO documents (id, user_id, filename, stored_path, status, attempts, created_at) VALUES (?, ?, ?, ?, 'processing', 1, ?)",
   ).run(id, userId, path.basename(file), stored, Date.now());
   await processDocument(id, 1);
-  if (ENRICH) {
-    try {
-      await enrichDocument(id);
-    } catch (err) {
-      console.warn(`enrichment failed for ${file}:`, (err as Error).message);
-    }
-  }
-}
-if (ENRICH) {
-  const n = (db.prepare('SELECT count(*) AS n FROM chunk_questions').get() as { n: number }).n;
-  console.log(`enrichment: ${n} questions indexed`);
 }
 console.log(`indexed ${spec.documents.length} documents in ${Date.now() - t0}ms\n`);
 
@@ -146,7 +132,7 @@ for (const c of spec.cases) {
     const top = r.passages[0];
     console.log(
       `${r.notFound ? 'NOTFOUND' : 'pass    '} ${String(r.confidence).padEnd(6)} ${String(Date.now() - started).padStart(5)}ms  ` +
-        `sim=${String((r.debug as any).bestSimilarity ?? '-').padEnd(5)} qsim=${String((r.debug as any).bestQuestion ?? '-').padEnd(5)} ` +
+        `sim=${String((r.debug as any).bestSimilarity ?? '-').padEnd(5)} ` +
         `${c.type.padEnd(10)} ${c.q}  → ${top ? `${top.filename} rel=${top.relevance?.toFixed(2)}` : '-'}`,
     );
   }

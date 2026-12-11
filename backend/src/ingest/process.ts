@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { config } from '../config.js';
 import { scrubDocumentCitations } from '../chat/citations.js';
 import { EMBED_SPACE, checkpointAfterDelete, db, removeStoredFile, withTransaction } from '../db.js';
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
@@ -82,7 +81,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
   const t2 = Date.now();
 
   // The user may have deleted or replaced the document while we were embedding, or this run's job
-  // may have been reaped and claimed again. (Enrichment runs later, in the background.)
+  // may have been reaped and claimed again.
   if (!ownsJob(docId, attempt)) throw new JobLostError(`document ${docId}: job no longer owned by this run`);
 
   const replaced = withTransaction(() => {
@@ -129,10 +128,9 @@ export async function processDocument(docId: string, attempt: number): Promise<v
     db.prepare(
       `UPDATE documents
        SET status = 'ready', pages = ?, error = NULL, chunker_version = ?, embed_space = ?, updated_at = ?,
-           enrichment = ?, enrich_attempts = 0, next_enrich_at = 0, doc_type = NULL, summary = NULL,
            replaces_id = NULL
        WHERE id = ?`,
-    ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), config.ENRICHMENT === 'on' ? 'pending' : 'none', docId);
+    ).run(extracted.pageCount, CHUNKER_VERSION, EMBED_SPACE, Date.now(), docId);
     return old ?? null;
   });
   if (replaced) {

@@ -43,17 +43,8 @@ export interface GenerateTextInput {
   system: string;
   prompt: string;
   maxTokens: number;
-  /** Abort after this many ms (default 45s). Cancels in-flight requests and pending retries. */
-  timeoutMs?: number;
   /** Caller-side cancellation, e.g. the user closed the page. */
   signal?: AbortSignal;
-  /**
-   * Gemini models to use instead of the answer model and its fallbacks (e.g. a cheaper model for
-   * background indexing, so it never spends the answer model's quota). Ignored for Anthropic.
-   */
-  models?: string[];
-  /** Give up on a model that has sent nothing after this long (default 12s, for interactive answers). */
-  firstTokenTimeoutMs?: number;
   /** Called when the model stopped because it hit maxTokens: the text is incomplete. */
   onTruncated?: () => void;
 }
@@ -133,9 +124,8 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
   let sawQuota = false;
   let lastError: unknown;
 
-  const firstTokenMs = input.firstTokenTimeoutMs ?? FIRST_TOKEN_TIMEOUT_MS;
   const now = Date.now();
-  const models = input.models?.length ? [...new Set(input.models)] : geminiModels();
+  const models = geminiModels();
   const available = models.filter((m) => (cooldowns.get(m)?.until ?? 0) <= now);
   if (available.length === 0) {
     const kinds = models.map((m) => cooldowns.get(m)!.kind);
@@ -152,8 +142,8 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
       const forward = () => attempt$.abort(signal.reason);
       signal.addEventListener('abort', forward, { once: true });
       const stallTimer = setTimeout(
-        () => attempt$.abort(new AiServiceError('busy', `${model} sent nothing for ${firstTokenMs / 1000}s`)),
-        firstTokenMs,
+        () => attempt$.abort(new AiServiceError('busy', `${model} sent nothing for ${FIRST_TOKEN_TIMEOUT_MS / 1000}s`)),
+        FIRST_TOKEN_TIMEOUT_MS,
       );
       try {
         const stream = await gemini.models.generateContentStream({
@@ -188,7 +178,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         // Text already reached the user: switching models now would produce a spliced answer.
         if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
         if (attempt$.signal.aborted) {
-          console.warn(`[llm] ${model}: no response in ${firstTokenMs / 1000}s, trying next model`);
+          console.warn(`[llm] ${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
           lastError = attempt$.signal.reason;
           break;
@@ -320,10 +310,9 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
 /** Streams the model's text. Ends with the full text, or throws an AiServiceError. */
 export async function* streamText(input: GenerateTextInput): AsyncGenerator<string> {
   const controller = new AbortController();
-  const ms = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timer = setTimeout(
-    () => controller.abort(new AiServiceError('timeout', `The AI provider did not answer within ${ms / 1000}s`)),
-    ms,
+    () => controller.abort(new AiServiceError('timeout', `The AI provider did not answer within ${DEFAULT_TIMEOUT_MS / 1000}s`)),
+    DEFAULT_TIMEOUT_MS,
   );
   const onCallerAbort = () => controller.abort(new AiServiceError('failed', 'Request was cancelled'));
   if (input.signal?.aborted) onCallerAbort();
@@ -350,23 +339,5 @@ export async function* streamText(input: GenerateTextInput): AsyncGenerator<stri
   } finally {
     clearTimeout(timer);
     input.signal?.removeEventListener('abort', onCallerAbort);
-  }
-}
-
-/**
- * The whole response as one string. Nobody has seen partial text here, so a response that breaks
- * off midway is simply requested again (once) — unlike a streamed answer, which must not be spliced.
- */
-export async function generateText(input: GenerateTextInput): Promise<string> {
-  for (let attempt = 1; ; attempt++) {
-    let text = '';
-    try {
-      for await (const delta of streamText(input)) text += delta;
-      return text.trim();
-    } catch (err) {
-      const interrupted = err instanceof AiServiceError && err.kind === 'failed' && text.length > 0;
-      if (!interrupted || attempt >= 2 || input.signal?.aborted) throw err;
-      console.warn('[llm] response broke off midway, requesting it again');
-    }
   }
 }

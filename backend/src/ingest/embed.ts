@@ -11,7 +11,7 @@ const MAX_RETRIES = 3;
 /** Per-request ceiling: a hung embedding call fails (and is retried) instead of blocking a worker slot. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
-export type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
+type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
 let client: GoogleGenAI | null = null;
 
@@ -173,13 +173,13 @@ function fakeEmbedding(text: string): Float32Array {
   return vec.map((v) => v / norm);
 }
 
-/** Embeds texts in batches. Questions written at enrichment use RETRIEVAL_QUERY, like user questions. */
-export async function embedTexts(texts: string[], taskType: TaskType = 'RETRIEVAL_DOCUMENT'): Promise<Float32Array[]> {
+/** Embeds document chunks in batches. */
+export async function embedTexts(texts: string[]): Promise<Float32Array[]> {
   if (fakeAi) return texts.map(fakeEmbedding);
   const ai = getClient();
   const vectors: Float32Array[] = [];
   for (const batch of planBatches(texts)) {
-    for (const vec of await embedBatch(ai, batch, taskType, true)) {
+    for (const vec of await embedBatch(ai, batch, 'RETRIEVAL_DOCUMENT', true)) {
       vectors.push(new Float32Array(vec));
     }
   }

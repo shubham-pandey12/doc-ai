@@ -18,7 +18,6 @@ process.env.MODELS_DIR ??= path.join(root, 'data', 'models');
 process.env.JWT_SECRET ??= 'test-only-secret-that-is-at-least-32-characters';
 process.env.DEV_ADMIN_EMAIL = '';
 process.env.DEV_ADMIN_PASSWORD = '';
-process.env.SUMMARIES = 'off';
 
 process.on('exit', () => {
   try {

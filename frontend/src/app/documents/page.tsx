@@ -107,14 +107,7 @@ export default function DocumentsPage() {
     const q = searchQuery.trim().toLowerCase();
     return documents.filter((doc) => {
       if (statusFilter !== 'all' && doc.status !== statusFilter) return false;
-      if (
-        q &&
-        !doc.filename.toLowerCase().includes(q) &&
-        !(doc.summary ?? '').toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
+      return doc.filename.toLowerCase().includes(q);
     });
   }, [documents, searchQuery, statusFilter]);
 
@@ -545,12 +538,6 @@ export default function DocumentsPage() {
                               Uploaded {formatDocDate(doc.createdAt)}
                             </span>
                           </div>
-
-                          {doc.status === 'ready' && doc.summary && (
-                            <p className="mt-2 text-[13.5px] leading-relaxed text-[var(--text-secondary)]">
-                              {doc.summary}
-                            </p>
-                          )}
 
                           {doc.status === 'processing' && (
                             <div className="mt-2.5 space-y-1.5">

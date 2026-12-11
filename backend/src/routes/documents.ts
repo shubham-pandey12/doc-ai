@@ -27,13 +27,12 @@ interface DocumentRow {
   filename: string;
   status: Status;
   pages: number | null;
-  summary: string | null;
   error: string | null;
   created_at: number;
   replaces_id?: string | null;
 }
 
-const DOC_COLUMNS = 'id, filename, status, pages, summary, error, created_at, replaces_id';
+const DOC_COLUMNS = 'id, filename, status, pages, error, created_at, replaces_id';
 
 function serializeDocument(row: DocumentRow) {
   return {
@@ -42,7 +41,6 @@ function serializeDocument(row: DocumentRow) {
     // The UI treats queued and processing the same: "being processed".
     status: row.status === 'queued' ? 'processing' : row.status,
     pages: row.pages,
-    summary: row.summary,
     error: row.error,
     createdAt: row.created_at,
     // A new version being indexed: the live document with this id stays in use until it is ready.
@@ -194,7 +192,6 @@ router.post(
           filename,
           status: 'queued',
           pages: null,
-          summary: null,
           error: null,
           created_at: now,
           replaces_id: result.replacesId,
@@ -232,13 +229,13 @@ router.post('/:id/retry', (req: Request, res: Response, next: NextFunction) => {
     }
 
     db.prepare(
-      `UPDATE documents SET status = 'queued', error = NULL, summary = NULL, pages = NULL,
+      `UPDATE documents SET status = 'queued', error = NULL, pages = NULL,
          attempts = 0, next_attempt_at = 0, updated_at = ?
        WHERE id = ? AND user_id = ?`,
     ).run(Date.now(), doc.id, userId);
     kickWorker();
 
-    res.json({ document: serializeDocument({ ...doc, status: 'queued', error: null, summary: null, pages: null }) });
+    res.json({ document: serializeDocument({ ...doc, status: 'queued', error: null, pages: null }) });
   } catch (err) {
     next(err);
   }

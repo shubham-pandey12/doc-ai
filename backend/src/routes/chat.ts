@@ -129,25 +129,20 @@ interface LibraryRow {
   filename: string;
   status: 'queued' | 'processing' | 'ready' | 'failed';
   pages: number | null;
-  doc_type: string | null;
-  summary: string | null;
 }
 
 /** "What documents do I have?" is answered from the database: exact, instant, no LLM. */
 function describeLibrary(userId: string): string {
   const docs = db
-    .prepare('SELECT filename, status, pages, doc_type, summary FROM documents WHERE user_id = ? ORDER BY filename COLLATE NOCASE')
+    .prepare('SELECT filename, status, pages FROM documents WHERE user_id = ? ORDER BY filename COLLATE NOCASE')
     .all(userId) as unknown as LibraryRow[];
   if (docs.length === 0) return 'You have no documents yet. Upload a PDF or text file to start asking questions.';
   const ready = docs.filter((d) => d.status === 'ready');
   const lines = docs.map((d) => {
-    const facts = [d.doc_type, d.pages ? `${d.pages} page${d.pages === 1 ? '' : 's'}` : null]
-      .filter(Boolean)
-      .join(', ');
+    const pages = d.pages === null ? '' : ` (${d.pages} page${d.pages === 1 ? '' : 's'})`;
     const state =
-      d.status === 'ready' ? '' : d.status === 'failed' ? ' — could not be processed' : ' — still processing';
-    const summary = d.status === 'ready' && d.summary ? `\n  ${d.summary}` : '';
-    return `- **${d.filename}**${facts ? ` (${facts})` : ''}${state}${summary}`;
+      d.status === 'ready' ? ' — ready' : d.status === 'failed' ? ' — could not be processed' : ' — still processing';
+    return `- **${d.filename}**${pages}${state}`;
   });
   return `You have ${docs.length} document${docs.length === 1 ? '' : 's'} (${ready.length} ready to search):\n\n${lines.join('\n')}`;
 }

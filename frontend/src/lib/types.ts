@@ -5,7 +5,6 @@ export interface DocumentItem {
   filename: string;
   status: DocumentStatus;
   pages: number | null;
-  summary: string | null;
   error: string | null;
   createdAt: number;
   /** A new version being indexed: the live document with this id stays in use until it is ready. */

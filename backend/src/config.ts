@@ -39,12 +39,6 @@ const envSchema = z.object({
   /** Local cross-encoder reranker (no API calls). 'off' falls back to fused search order. */
   RERANKER: z.enum(['local', 'off']).optional().default('local'),
   RERANKER_MODEL: z.string().optional().default('Xenova/ms-marco-MiniLM-L-6-v2'),
-  /**
-   * Similarity between the user's question and a question indexed at enrichment at which the
-   * documents count as related on their own (question-to-question similarity runs higher than
-   * question-to-text). Calibrated on eval/questions.json.
-   */
-  MIN_QUESTION_SCORE: z.coerce.number().min(0).max(1).default(0.8),
   /** Local claim verifier (NLI): removes answer sentences their cited passage contradicts. */
   VERIFIER: z.enum(['local', 'off']).optional().default('local'),
   VERIFIER_MODEL: z.string().optional().default('Xenova/nli-deberta-v3-xsmall'),
@@ -73,14 +67,6 @@ const envSchema = z.object({
   EMBED_CACHE_PATH: z.string().optional().default(''),
   /** Where the reranker model is cached (default: <DATA_DIR>/models). */
   MODELS_DIR: z.string().optional().default(''),
-  /**
-   * Upload-time enrichment: the LLM writes a document profile and the questions each chunk answers
-   * (about 1 LLM call per 30k characters, once per upload). Strongly improves paraphrased questions.
-   * Best-effort and retried in the background; turn off to save LLM quota.
-   */
-  ENRICHMENT: z.enum(['on', 'off']).optional().default('on'),
-  /** Gemini model(s) for enrichment, comma-separated: a cheap model with its own quota, never the answer model's. */
-  ENRICHMENT_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
   /** Test-only: deterministic fake embeddings and answers, so the suite runs offline. Ignored unless NODE_ENV=test. */
   AI_FAKE: z.enum(['0', '1']).optional().default('0'),
   DEV_ADMIN_EMAIL: z.string().trim().optional().default(''),

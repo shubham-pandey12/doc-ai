@@ -146,14 +146,12 @@ describe('prompt escaping', () => {
 });
 
 // ---------------------------------------------------------------------------------------------
-// Added with intent routing, layout-aware chunking, enrichment, quota handling and the verifier.
+// Added with intent routing, layout-aware chunking, quota handling and the verifier.
 // ---------------------------------------------------------------------------------------------
 import { classifyIntent } from '../src/chat/intent.js';
 import { citedClaims } from '../src/chat/answer.js';
-import { cleanQuestions, extractJson } from '../src/ingest/enrich.js';
 import { rateLimitWaitMs } from '../src/ingest/embed.js';
 import { quotaWaitMs } from '../src/ingest/worker.js';
-import { AiServiceError } from '../src/llm.js';
 
 describe('intent routing', () => {
   const files = ['sample-contract.txt', 'q3-report.pdf', 'resume.pdf'];
@@ -232,18 +230,6 @@ describe('layout-aware chunking', () => {
   });
 });
 
-describe('enrichment output handling', () => {
-  it('reads JSON wrapped in code fences or prose', () => {
-    assert.deepEqual(extractJson('Here you go:\n```json\n{"chunks": []}\n```'), { chunks: [] });
-    assert.throws(() => extractJson('no json here'));
-  });
-
-  it('keeps only real, distinct questions, at most four', () => {
-    const qs = cleanQuestions(['What is X?', 'what is x?', 'not a question', 'Hi?', ...['A?', 'B?', 'C?', 'D?', 'E?'].map((l) => `What about ${l}`)]);
-    assert.deepEqual(qs, ['What is X?', 'What about A?', 'What about B?', 'What about C?']);
-  });
-});
-
 describe('quota and rate-limit handling', () => {
   const apiError = (message: string) => Object.assign(new Error(message), { status: 429 });
 
@@ -254,9 +240,8 @@ describe('quota and rate-limit handling', () => {
   });
 
   it('treats a used-up quota as a wait, not a failed attempt', () => {
-    assert.equal(quotaWaitMs(new AiServiceError('quota', 'used up')), 60 * 60_000);
+    assert.equal(quotaWaitMs(apiError('daily quota exceeded')), 60 * 60_000);
     assert.equal(quotaWaitMs(apiError('quota exceeded PerDay "retryDelay":"120s"')), 120_000);
-    assert.equal(quotaWaitMs(new AiServiceError('busy', 'overloaded')), null);
     assert.equal(quotaWaitMs(new Error('network down')), null);
   });
 });
