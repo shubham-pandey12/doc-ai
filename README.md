@@ -38,7 +38,7 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 
 **Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
-**Delete.** Deleting a document removes its chunks, vectors and keywords (cascade + triggers), the stored file (failures are retried), and every chat answer that used it together with its question. SQLite `secure_delete`, FTS5 secure-delete and a WAL checkpoint make sure the text is not left in the database file. An answer being written while its document is deleted, or while history is cleared, is not saved.
+**Delete.** Deleting an active document removes its stored file, chunks, vectors and keywords, and discards any pending replacement. Saved answers citing any version and library overviews that listed the file are removed with their questions. The app records the file removal in the same transaction as the deletion so it can retry after an interruption. SQLite `secure_delete`, FTS5 secure-delete and a WAL checkpoint clear the deleted text from the local database. If an answer is being generated when one of its sources or context messages is removed, the app asks the user to retry. Local deletion cannot remove data held by an AI provider.
 
 **Privacy.** Every query is scoped by user id (database, vector partition, keyword index, files). Server logs contain counts and ids, never document text, answers or filenames.
 

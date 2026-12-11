@@ -327,6 +327,11 @@ export function checkpointAfterDelete(): void {
   }
 }
 
+/** Record the unlink in the same transaction that removes the document row. */
+export function queueStoredFileDeletion(filePath: string): void {
+  db.prepare('INSERT OR IGNORE INTO file_deletions (path, created_at) VALUES (?, ?)').run(filePath, Date.now());
+}
+
 /** Removes a stored file; a failure is recorded and retried later, never silently ignored. */
 export async function removeStoredFile(filePath: string): Promise<void> {
   try {

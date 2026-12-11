@@ -104,10 +104,10 @@ const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
 /** One question in flight per user: protects the AI quota from double-submits and parallel tabs. */
 const inFlight = new Set<string>();
 
-function recentHistory(userId: string): HistoryTurn[] {
+function recentHistory(userId: string): (HistoryTurn & { id: string })[] {
   const rows = db
-    .prepare('SELECT role, content FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
-    .all(userId) as unknown as HistoryTurn[];
+    .prepare('SELECT id, role, content FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
+    .all(userId) as unknown as (HistoryTurn & { id: string })[];
   return rows.reverse();
 }
 
@@ -132,11 +132,13 @@ interface LibraryRow {
 }
 
 /** "What documents do I have?" is answered from the database: exact, instant, no LLM. */
-function describeLibrary(userId: string): string {
+function describeLibrary(userId: string): { content: string; filenames: string[] } {
   const docs = db
     .prepare('SELECT filename, status, pages FROM documents WHERE user_id = ? ORDER BY filename COLLATE NOCASE')
     .all(userId) as unknown as LibraryRow[];
-  if (docs.length === 0) return 'You have no documents yet. Upload a PDF or text file to start asking questions.';
+  if (docs.length === 0) {
+    return { content: 'You have no documents yet. Upload a PDF or text file to start asking questions.', filenames: [] };
+  }
   const ready = docs.filter((d) => d.status === 'ready');
   const lines = docs.map((d) => {
     const pages = d.pages === null ? '' : ` (${d.pages} page${d.pages === 1 ? '' : 's'})`;
@@ -144,7 +146,10 @@ function describeLibrary(userId: string): string {
       d.status === 'ready' ? ' — ready' : d.status === 'failed' ? ' — could not be processed' : ' — still processing';
     return `- **${d.filename}**${pages}${state}`;
   });
-  return `You have ${docs.length} document${docs.length === 1 ? '' : 's'} (${ready.length} ready to search):\n\n${lines.join('\n')}`;
+  return {
+    content: `You have ${docs.length} document${docs.length === 1 ? '' : 's'} (${ready.length} ready to search):\n\n${lines.join('\n')}`,
+    filenames: [...new Set(docs.map((doc) => doc.filename))],
+  };
 }
 
 function readyFilenames(userId: string): string[] {
@@ -175,10 +180,15 @@ async function answerTurn(
   let followUps: string[] = [];
   let notFound = true;
   let llmCalls = 0;
+  let libraryFilenames: string[] | undefined;
   let retrieval: Awaited<ReturnType<typeof retrievePassages>> | null = null;
 
   if (intent.kind === 'chat' || intent.kind === 'meta') {
-    content = intent.kind === 'chat' ? CHAT_REPLY : describeLibrary(userId);
+    if (intent.kind === 'chat') {
+      content = CHAT_REPLY;
+    } else {
+      ({ content, filenames: libraryFilenames } = describeLibrary(userId));
+    }
     notFound = false;
     options.onDelta?.(content);
   } else {
@@ -224,6 +234,7 @@ async function answerTurn(
   const payload: StoredCitationsPayload = {
     sources,
     notFound,
+    ...(libraryFilenames?.length ? { libraryFilenames } : {}),
     ...(closestMatches ? { closestMatches } : {}),
     ...(followUps.length > 0 ? { followUps } : {}),
   };
@@ -237,12 +248,14 @@ async function answerTurn(
     const gone = used.filter((id) => !db.prepare('SELECT 1 FROM documents WHERE id = ? AND user_id = ?').get(id, userId));
     const clearedAt = (db.prepare('SELECT history_cleared_at FROM users WHERE id = ?').get(userId) as { history_cleared_at: number } | undefined)
       ?.history_cleared_at ?? 0;
-    if (gone.length > 0 || clearedAt >= started) {
+    const findMessage = db.prepare('SELECT 1 FROM messages WHERE id = ? AND user_id = ?');
+    const historyRemoved = retrieval !== null && history.some((turn) => !findMessage.get(turn.id, userId));
+    if (gone.length > 0 || clearedAt >= started || historyRemoved) {
       throw new ChatError(
         409,
         gone.length > 0
           ? 'A document used for this answer was deleted or replaced while it was being written. Please ask again.'
-          : 'Your chat history was cleared while this answer was being written. Please ask again.',
+          : 'Your chat history changed while this answer was being written. Please ask again.',
         'stale_sources',
       );
     }

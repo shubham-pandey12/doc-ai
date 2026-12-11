@@ -6,7 +6,7 @@ import multer from 'multer';
 import { requireAuth } from '../auth.js';
 import { purgeDocumentFromHistory } from '../chat/citations.js';
 import { aiStatus } from '../config.js';
-import { UPLOADS_DIR, checkpointAfterDelete, db, removeStoredFile, withTransaction } from '../db.js';
+import { UPLOADS_DIR, checkpointAfterDelete, db, queueStoredFileDeletion, removeStoredFile, withTransaction } from '../db.js';
 import { kickWorker } from '../ingest/worker.js';
 
 const router = Router();
@@ -179,6 +179,7 @@ router.post(
           `INSERT INTO documents (id, user_id, filename, stored_path, content_hash, status, created_at, updated_at, replaces_id)
            VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
         ).run(docId, userId, filename, newStoredPath, contentHash, now, now, replacesId);
+        for (const storedPath of filesToRemove) queueStoredFileDeletion(storedPath);
         return { live: live ?? null, replacesId, filesToRemove };
       });
 
@@ -244,27 +245,42 @@ router.post('/:id/retry', (req: Request, res: Response, next: NextFunction) => {
 router.delete('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const userId = req.userId!;
-    const existing = db
-      .prepare('SELECT id, stored_path FROM documents WHERE id = ? AND user_id = ?')
-      .get(req.params.id, userId) as { id: string; stored_path: string } | undefined;
+    const result = withTransaction(() => {
+      const existing = db
+        .prepare('SELECT id, filename, stored_path, replaces_id FROM documents WHERE id = ? AND user_id = ?')
+        .get(req.params.id, userId) as (DocumentRow & { stored_path: string }) | undefined;
+      if (!existing) return null;
+      if (req.query.staged === 'true' && !existing.replaces_id) return 'already_live' as const;
 
-    if (!existing) {
+      // Deleting the live file also cancels its pending replacement. Deleting a staged row
+      // discards only that upload, so a failed replacement can still be removed independently.
+      const staged = existing.replaces_id ? [] : db.prepare(
+        'SELECT id, stored_path FROM documents WHERE user_id = ? AND replaces_id = ?',
+      ).all(userId, existing.id) as { id: string; stored_path: string }[];
+      const documents = [existing, ...staged];
+      const deleteDocument = db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?');
+      const deletedDocumentIds = documents.map((doc) => doc.id);
+      for (const doc of documents) {
+        deleteDocument.run(doc.id, userId);
+        queueStoredFileDeletion(doc.stored_path);
+      }
+      const removedMessages = purgeDocumentFromHistory(
+        userId, new Set(deletedDocumentIds), existing.replaces_id ? undefined : existing.filename,
+      );
+      return { documents, deletedDocumentIds, removedMessages };
+    });
+    if (!result) {
       res.status(404).json({ error: 'Document not found' });
       return;
     }
-
-    // Chunks cascade from the document, and a trigger removes their vector and keyword entries.
-    // Answers that used the document are removed from chat history with it.
-    const removedMessages = withTransaction(() => {
-      db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(existing.id, userId);
-      // A new version waiting to replace this document becomes the live one.
-      db.prepare('UPDATE documents SET replaces_id = NULL WHERE replaces_id = ? AND user_id = ?').run(existing.id, userId);
-      return purgeDocumentFromHistory(userId, existing.id);
-    });
-    await removeStoredFile(existing.stored_path);
+    if (result === 'already_live') {
+      res.status(409).json({ error: 'The replacement is now active. Refresh and confirm deletion of the document.' });
+      return;
+    }
+    for (const doc of result.documents) await removeStoredFile(doc.stored_path);
     checkpointAfterDelete();
 
-    res.json({ ok: true, removedMessages });
+    res.json({ ok: true, removedMessages: result.removedMessages, deletedDocumentIds: result.deletedDocumentIds });
   } catch (err) {
     next(err);
   }

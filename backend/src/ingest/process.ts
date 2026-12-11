@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { scrubDocumentCitations } from '../chat/citations.js';
-import { EMBED_SPACE, checkpointAfterDelete, db, removeStoredFile, withTransaction } from '../db.js';
+import { EMBED_SPACE, checkpointAfterDelete, db, queueStoredFileDeletion, removeStoredFile, withTransaction } from '../db.js';
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { embedTexts } from './embed.js';
 import { UserFacingError, extractDocument } from './extract.js';
@@ -75,6 +75,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
   const texts = chunks.map((c) => contextualText(doc.filename, c));
   const known = previousVectors(docId, doc.filename);
   const missing = [...new Set(texts.filter((t) => !known.has(t)))];
+  if (!ownsJob(docId, attempt)) throw new JobLostError(`document ${docId}: job no longer owned by this run`);
   const fresh = missing.length > 0 ? await embedTexts(missing) : [];
   missing.forEach((t, i) => known.set(t, fresh[i]!));
   const vectors = texts.map((t) => known.get(t)!);
@@ -95,6 +96,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
       : undefined;
     if (old) {
       db.prepare('DELETE FROM documents WHERE id = ? AND user_id = ?').run(old.id, doc.user_id);
+      queueStoredFileDeletion(old.stored_path);
       scrubDocumentCitations(doc.user_id, old.id);
     }
     db.prepare('DELETE FROM chunks WHERE document_id = ?').run(docId);

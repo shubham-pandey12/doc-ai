@@ -18,6 +18,8 @@ export interface StoredCitationsPayload {
   sources: CitationSource[];
   notFound: boolean;
   closestMatches?: CitationSource[];
+  /** Filenames included in a saved library overview. */
+  libraryFilenames?: string[];
   /** Suggested next questions; written from the cited documents, so removed when one is replaced. */
   followUps?: string[];
 }
@@ -35,6 +37,7 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
       notFound: Boolean(parsed.notFound),
       closestMatches: Array.isArray(parsed.closestMatches) ? parsed.closestMatches : undefined,
+      libraryFilenames: Array.isArray(parsed.libraryFilenames) ? parsed.libraryFilenames : undefined,
       followUps: Array.isArray(parsed.followUps) ? parsed.followUps.filter((q): q is string => typeof q === 'string') : undefined,
     };
   } catch {
@@ -43,18 +46,19 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
 }
 
 /**
- * A deleted document leaves nothing behind in chat history: every answer that used it (cited it)
- * is removed together with the question it answered, since the answer text itself is derived from
- * the document. Mentions as "closest passages" of a not-found answer are removed from that answer.
+ * Remove answers citing deleted versions and saved overviews listing the deleted filename,
+ * together with their questions. Remove closest passages from otherwise unrelated answers.
  * Returns the number of messages removed.
  */
-export function purgeDocumentFromHistory(userId: string, documentId: string): number {
+export function purgeDocumentFromHistory(userId: string, documentIds: Set<string>, filename?: string): number {
+  const matches = (source: CitationSource) =>
+    documentIds.has(source.documentId) || (source.outdated === true && source.filename === filename);
   const rows = db
     .prepare(
-      `SELECT id, citations_json, created_at, reply_to FROM messages
+      `SELECT id, content, citations_json, created_at, reply_to FROM messages
        WHERE user_id = ? AND role = 'assistant' AND citations_json IS NOT NULL`,
     )
-    .all(userId) as unknown as { id: string; citations_json: string; created_at: number; reply_to: string | null }[];
+    .all(userId) as unknown as { id: string; content: string; citations_json: string; created_at: number; reply_to: string | null }[];
   const deleteMessage = db.prepare('DELETE FROM messages WHERE id = ? AND user_id = ?');
   const deleteQuestion = db.prepare("DELETE FROM messages WHERE id = ? AND user_id = ? AND role = 'user'");
   // Answers saved before reply_to existed: their question was saved 1 ms earlier (see answerTurn).
@@ -65,13 +69,20 @@ export function purgeDocumentFromHistory(userId: string, documentId: string): nu
   let removed = 0;
   for (const row of rows) {
     const payload = parseCitationsJson(row.citations_json);
-    if (payload.sources.some((s) => s.documentId === documentId)) {
+    // Older library overviews didn't store their filenames separately. Recognize their original format.
+    const isLegacyLibraryOverview = !payload.libraryFilenames && payload.sources.length === 0 &&
+      /^You have \d+ documents? \(\d+ ready to search\):\n\n/.test(row.content);
+    const libraryEntry = filename !== undefined && (
+      payload.libraryFilenames?.includes(filename) || (isLegacyLibraryOverview &&
+        (row.content.includes(`\n- **${filename}** — `) || row.content.includes(`\n- **${filename}** (`)))
+    );
+    if (payload.sources.some(matches) || libraryEntry) {
       deleteMessage.run(row.id, userId);
       const q = row.reply_to ? deleteQuestion.run(row.reply_to, userId) : deleteLegacyQuestion.run(userId, row.created_at - 1);
       removed += 1 + Number(q.changes);
       continue;
     }
-    const closest = payload.closestMatches?.filter((s) => s.documentId !== documentId);
+    const closest = payload.closestMatches?.filter((s) => !matches(s));
     if (closest && closest.length !== payload.closestMatches!.length) {
       update.run(JSON.stringify({ ...payload, closestMatches: closest.length > 0 ? closest : undefined }), row.id, userId);
     }

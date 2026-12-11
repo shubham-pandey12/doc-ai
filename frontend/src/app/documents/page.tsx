@@ -214,13 +214,16 @@ export default function DocumentsPage() {
     setError('');
     setDeletingId(target.id);
     try {
-      await apiFetch<{ ok: boolean }>(`/api/documents/${target.id}`, {
+      const query = target.replacesId ? '?staged=true' : '';
+      const { deletedDocumentIds } = await apiFetch<{ deletedDocumentIds: string[] }>(`/api/documents/${target.id}${query}`, {
         method: 'DELETE',
       });
-      setDocuments((prev) => prev.filter((d) => d.id !== target.id));
+      setDocuments((prev) => prev.filter((d) => !deletedDocumentIds.includes(d.id)));
       setPendingDelete(null);
-      toast(`Deleted ${target.filename}.`, 'info');
+      toast(target.replacesId ? `Discarded the replacement for ${target.filename}.` : `Deleted ${target.filename}.`, 'info');
     } catch (err: unknown) {
+      setPendingDelete(null);
+      await fetchDocuments();
       setError(err instanceof Error ? err.message : 'Delete failed');
     } finally {
       setDeletingId(null);
@@ -599,8 +602,8 @@ export default function DocumentsPage() {
                             type="button"
                             onClick={() => setPendingDelete(doc)}
                             disabled={deletingId === doc.id}
-                            aria-label={`Delete ${doc.filename}`}
-                            title={`Delete ${doc.filename}`}
+                            aria-label={doc.replacesId ? `Discard replacement for ${doc.filename}` : `Delete ${doc.filename}`}
+                            title={doc.replacesId ? `Discard replacement for ${doc.filename}` : `Delete ${doc.filename}`}
                             className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-[var(--text-muted)] transition-colors hover:border-[var(--status-failed-border)] hover:bg-[var(--status-failed-bg)] hover:text-[var(--status-failed-text)] disabled:opacity-50"
                           >
                             {deletingId === doc.id ? (
@@ -642,9 +645,11 @@ export default function DocumentsPage() {
       {/* Delete Confirmation Modal */}
       <ConfirmModal
         open={pendingDelete !== null}
-        title={`Delete ${pendingDelete?.filename ?? 'document'}?`}
-        description="This permanently removes the file, all extracted passages, vector and keyword indexes, and scrubs its excerpts from your saved chat history."
-        confirmLabel="Delete permanently"
+        title={pendingDelete?.replacesId ? `Discard replacement for ${pendingDelete.filename}?` : `Delete ${pendingDelete?.filename ?? 'document'}?`}
+        description={pendingDelete?.replacesId
+          ? 'This removes the replacement upload. The current document stays in your library.'
+          : 'This permanently removes the document, any pending replacement, and saved chat answers that used any version.'}
+        confirmLabel={pendingDelete?.replacesId ? 'Discard replacement' : 'Delete permanently'}
         variant="destructive"
         loading={deletingId !== null}
         onConfirm={() => void confirmDelete()}

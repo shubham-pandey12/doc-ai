@@ -474,6 +474,56 @@ describe('chat API (end to end)', () => {
     }
   });
 
+  it('deletes saved answers and library overviews across all versions of a document', async () => {
+    const owner = new Client();
+    await owner.signup('version-deletion');
+    const filename = 'Versioned Contacts.txt';
+    const question = 'Who is the escalation contact?';
+    const storedFiles = (dir: string) => fs.readdirSync(dir, { recursive: true }).filter((p) => p.endsWith('.txt'));
+    const uploads = path.join(process.env.DATA_DIR!, 'uploads');
+    const before = storedFiles(uploads);
+    for (const marker of ['Hawthorn Wrenbridge', 'Nightjar Foxgrove', 'Goldcrest Mirewood']) {
+      const upload = await owner.upload(filename, Buffer.from(`Contacts\nThe escalation contact is ${marker}.\n`));
+      assert.equal(upload.status, 201);
+      await owner.waitReady();
+      const r = await owner.ask(question, [upload.body.document.id]);
+      assert.equal(r.status, 200);
+      assert.ok(r.body.message.content.includes(marker));
+    }
+    assert.equal((await bob.upload(filename, Buffer.from('Contacts\nThe escalation contact is Bob.\n'))).status, 201);
+    await bob.waitReady();
+    const overview = await owner.ask('What documents do I have?');
+    assert.match(overview.body.message.content, /Versioned Contacts\.txt/);
+    const keep = await owner.ask('hello');
+    const historyBefore = (await owner.json('GET', '/api/chat/history')).body.messages;
+    assert.equal(historyBefore.filter((m: { sources: { outdated?: boolean }[] }) => m.sources.some((s) => s.outdated)).length, 2);
+    const docs = (await owner.json('GET', '/api/documents')).body.documents;
+    const [live] = docs;
+    const discard = await owner.json('DELETE', `/api/documents/${live.id}?staged=true`);
+    assert.equal(discard.status, 409, 'a stale discard cannot delete the active document');
+    const filesBeforeDelete = storedFiles(uploads);
+
+    const deleted = await owner.json('DELETE', `/api/documents/${live.id}`);
+    assert.equal(deleted.status, 200);
+    assert.equal(deleted.body.removedMessages, 8);
+    assert.deepEqual(deleted.body.deletedDocumentIds, [live.id]);
+    assert.deepEqual((await owner.json('GET', '/api/documents')).body.documents, []);
+    const history = (await owner.json('GET', '/api/chat/history')).body.messages;
+    assert.deepEqual(history.map((m: { content: string }) => m.content), ['hello', keep.body.message.content]);
+    const filesAfterDelete = storedFiles(uploads);
+    assert.equal(filesBeforeDelete.length - filesAfterDelete.length, 1);
+    assert.equal(filesAfterDelete.length - before.length, 1, 'the other account still has its file');
+    assert.ok((await bob.json('GET', '/api/documents')).body.documents.some((d: { filename: string }) => d.filename === filename));
+    for (const name of ['app.db', 'app.db-wal']) {
+      const file = path.join(process.env.DATA_DIR!, name);
+      if (!fs.existsSync(file)) continue;
+      const bytes = fs.readFileSync(file);
+      for (const marker of ['Hawthorn', 'Nightjar', 'Goldcrest']) {
+        assert.equal(bytes.includes(Buffer.from(marker)), false, `${marker} remained in ${name}`);
+      }
+    }
+  });
+
   it('a new version that fails keeps the previous version live', async () => {
     const good = fs.readFileSync(path.join(samplesDir, 'sample-policy.pdf'));
     assert.equal((await alice.upload('handbook.pdf', good)).status, 201);
@@ -496,8 +546,17 @@ describe('chat API (end to end)', () => {
     const r = await alice.ask('How much is the home office stipend for new employees?', [live.id]);
     assert.equal(r.body.message.notFound, false);
     // Clean up the failed candidate; the live document is unaffected.
-    assert.equal((await alice.json('DELETE', `/api/documents/${failed.id}`)).status, 200);
-    assert.equal((await alice.json('DELETE', `/api/documents/${live.id}`)).status, 200);
+    const discard = await alice.json('DELETE', `/api/documents/${failed.id}?staged=true`);
+    assert.equal(discard.status, 200);
+    assert.deepEqual(discard.body.deletedDocumentIds, [failed.id]);
+
+    const replacement = await alice.upload('handbook.pdf', Buffer.from('%PDF-1.7\nthis is still not a pdf\n'));
+    assert.equal(replacement.body.staged, true);
+    const deletion = await alice.json('DELETE', `/api/documents/${live.id}`);
+    assert.equal(deletion.status, 200);
+    assert.deepEqual(deletion.body.deletedDocumentIds, [live.id, replacement.body.document.id]);
+    const remaining = (await alice.json('GET', '/api/documents')).body.documents as Doc[];
+    assert.equal(remaining.some((d) => d.filename === 'handbook.pdf'), false);
   });
 
   it('deleted text is gone from the database file and the WAL', async () => {
@@ -539,6 +598,22 @@ describe('chat API (end to end)', () => {
     assert.equal(r.events.at(-1)!.data.code, 'stale_sources');
     const history = (await alice.json('GET', '/api/chat/history')).body.messages;
     assert.ok(history.every((m: { content: string }) => !/zebra/.test(m.content)));
+  });
+
+  it('does not save an answer generated with chat history that was deleted mid-turn', async () => {
+    const up = await alice.upload('retired-contact.txt', Buffer.from('Contacts\nThe escalation contact is Indigo Swift.\n'));
+    await alice.waitReady();
+    const previous = await alice.ask('Who is the escalation contact?', [up.body.document.id]);
+    assert.match(previous.body.message.content, /Indigo Swift/);
+
+    let deletion: Promise<unknown> | null = null;
+    const r = await alice.askStream('How much is the home office stipend for new employees?', undefined, (event) => {
+      if (event === 'delta' && !deletion) deletion = alice.json('DELETE', `/api/documents/${up.body.document.id}`);
+    });
+    await deletion;
+    assert.equal(r.events.at(-1)!.event, 'error');
+    assert.equal(r.events.at(-1)!.data.code, 'stale_sources');
+    assert.match(r.events.at(-1)!.data.error, /history changed/);
   });
 
   it('answers greetings and library questions without search or an LLM call', async () => {
