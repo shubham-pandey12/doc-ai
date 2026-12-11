@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { enforceGrounding, extractFollowUps, splitSentences } from '../src/chat/answer.js';
+import { currentVersionClaims, enforceGrounding, extractFollowUps, splitSentences } from '../src/chat/answer.js';
 import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
@@ -690,6 +690,112 @@ describe('versions in effect', () => {
     assert.doesNotMatch(enforceGrounding(say, [notice], { today, question: 'What is the notice period?' }).content, /45 days/);
     assert.doesNotMatch(enforceGrounding('The notice period is currently 45 days [1].', [notice], { today, question: 'What is the notice period in the updated handbook?' }).content, /45 days/);
   });
+  it('a fact the current version also states keeps its citation to the current version only', () => {
+    const r1 = passage('Revision 1, effective January 1, 2026. Disputed requests are reviewed by the People team within five working days.');
+    const r2 = passage('Revision 2, effective January 1, 2027. Disputed requests are reviewed by the People team within five working days.');
+    const out = ask('Disputed requests are reviewed by the People team within five working days [1][2].', [r1, r2]);
+    assert.match(out, /People team/);
+    assert.match(out, /\[1\]/);
+    assert.doesNotMatch(out, /\[2\]/, 'the not-yet-effective version is not cited for a present-tense claim');
+  });
+  it('still rejects a future figure that only the future version backs, even when both are cited', () => {
+    assert.doesNotMatch(ask('You get **24 days** of annual leave [1][2].', [rev1, rev2]), /24 days/);
+  });
+  it('a verifier vouching for the sentence through the future version does not make it current', () => {
+    const r1 = passage('Revision 1, effective January 1, 2026. Disputed requests are reviewed by the People team.');
+    const r2 = passage('Revision 2, effective January 1, 2027. Disputed requests are reviewed by the Director.');
+    const say = 'Disputed requests are reviewed by the Director [1][2].';
+    const out = enforceGrounding(say, [r1, r2], { today, entailed: new Set([say.replace(/\[\d\]/g, '').trim()]) }).content;
+    assert.doesNotMatch(out, /Director/);
+  });
+  it('a sentence addressed to the reader ("you", "your") is still fully supported by the current version', () => {
+    // Real case: the answer to "What must be submitted to the manager?" cited both handbooks.
+    const n1 = passage('Revision 1. Effective January 1, 2026. Notice period is 60 days. Written notice must be submitted to the manager.');
+    const n2 = passage('Revision 2. Effective January 1, 2027. Notice period is 45 days. Written notice must be submitted to the manager.');
+    assert.match(ask('You must submit written notice to your manager [1][2].', [n1, n2]), /written notice/);
+    assert.doesNotMatch(ask('You must submit written notice to your director [1][2].', [n1, n2]), /director/);
+  });
+  it('a paraphrase of a fact both versions share is kept when the verifier confirms it against the current version', () => {
+    const m1 = passage('Revision 1. Effective January 1, 2026. The limit is 1800 INR per day. Itemized receipts are required for reimbursement.', '04 / Travel meals');
+    const m2 = passage('Revision 2. Effective January 1, 2027. The limit is 1800 INR per day. Itemized receipts are required for reimbursement.', '04 / Travel meals');
+    const say = 'For travel meals reimbursement, you need to provide itemized receipts [1][2].';
+    const plain = say.replace(/\[\d\]/g, '').trim();
+    // The verifier must judge it against the current version only (passage 1 here).
+    const claims = currentVersionClaims(say, [m1, m2], '', today);
+    assert.equal(claims.length, 1);
+    assert.equal(claims[0]!.sentence, plain);
+    // Judged against the current version's sentence(s) most related to the claim, one at a time:
+    // unrelated sentences make the small verifier report false contradictions.
+    assert.deepEqual(claims[0]!.passages, ['Travel meals: Itemized receipts are required for reimbursement.']);
+    const keep = enforceGrounding(say, [m1, m2], { today, entailedCurrent: new Set([plain]) }).content;
+    assert.match(keep, /itemized receipts/);
+    assert.doesNotMatch(keep, /\[2\]/);
+    // Not confirmed (verifier off or unsure): words outside the current text fail closed.
+    assert.doesNotMatch(ask(say, [m1, m2]), /itemized receipts/);
+    // Contradicted by the current version: rejected even if entailed elsewhere.
+    const both = { today, entailedCurrent: new Set([plain]), contradictedCurrent: new Set([plain]) };
+    assert.doesNotMatch(enforceGrounding(say, [m1, m2], both).content, /itemized receipts/);
+  });
+  it('"will" without a date does not mark a 2027-only fact as future', () => {
+    const d1 = passage('Revision 1, effective January 1, 2026. Requests are reviewed by the People team.');
+    const d2 = passage('Revision 2, effective January 1, 2027. Requests are reviewed by the Director.');
+    assert.doesNotMatch(ask('Requests will be reviewed by the Director [1][2].', [d1, d2]), /Director/);
+    assert.doesNotMatch(ask('Annual leave rises to 24 days [1][2].', [rev1, rev2]), /24 days/);
+    assert.match(ask('From 1 January 2027, requests will be reviewed by the Director [2].', [d1, d2]), /Director/);
+  });
+  it('"new" or "next" in the question only means the newer version when it names the version', () => {
+    const say = 'Employees get 24 days of annual leave [1][2].';
+    assert.doesNotMatch(enforceGrounding(say, [rev1, rev2], { today, question: 'How many leave days do new employees get?' }).content, /24 days/);
+    assert.doesNotMatch(enforceGrounding(say, [rev1, rev2], { today, question: 'What is the next step after a dispute?' }).content, /24 days/);
+    assert.match(enforceGrounding('Employees get 24 days of annual leave [2].', [rev1, rev2], { today, question: 'How much annual leave in the new handbook?' }).content, /24 days/);
+  });
+  it('a year only marks the future inside a start phrase', () => {
+    const c1 = passage('Revision 1, effective January 1, 2026. Unused days carried over: up to 3 days. Holidays are approved by the manager.');
+    const c2 = passage('Revision 2, effective January 1, 2027. Unused days carried over: up to 5 days. Holidays are approved by the Director.');
+    assert.doesNotMatch(ask('Unused days can be carried into 2027, up to 5 days [2].', [c1, c2]), /5 days/);
+    assert.doesNotMatch(ask('Requests for 2027 holidays are approved by the Director [2].', [c1, c2]), /Director/);
+    assert.match(ask('Starting January 2027, holidays are approved by the Director [2].', [c1, c2]), /Director/);
+  });
+  it('"new hire policy" is not a question about the newer version', () => {
+    for (const question of ['What is the new hire policy?', 'What does the new employee guide say about leave?', 'new joiner handbook leave']) {
+      assert.doesNotMatch(enforceGrounding('You get 24 days of annual leave [2].', [rev1, rev2], { today, question }).content, /24 days/, question);
+    }
+  });
+  it('a list item with two sentences is judged by the current-version verdicts sentence by sentence', () => {
+    const r1 = passage('Revision 1, effective January 1, 2026. The manager notifies the employee. Requests take five days.');
+    const r2 = passage('Revision 2, effective January 1, 2027. The manager notifies the employee. Requests take five days.');
+    const raw = '- The employee notifies the manager [1][2]. Requests take five days [1][2].';
+    const claims = currentVersionClaims(raw, [r1, r2], '', today).map((c) => c.sentence);
+    // The first sentence on its own is sent to the verifier, keyed as the guard will look it up.
+    const first = claims.find((c) => c.startsWith('The employee notifies the manager') && !c.includes('Requests'));
+    assert.ok(first, JSON.stringify(claims));
+    const out = enforceGrounding(raw, [r1, r2], { today, contradictedCurrent: new Set([first!]) }).content;
+    assert.doesNotMatch(out, /employee notifies the manager/);
+  });
+  it('a narrowed sentence with a computed figure still never admits a future-only word', () => {
+    const t1 = passage('Revision 1, effective January 1, 2026. Allowances: meals 10, travel 20. Approved by the manager.');
+    const t2 = passage('Revision 2, effective January 1, 2027. Allowances: meals 10, travel 20. Approved by the Director.');
+    const out = enforceGrounding('Allowances:\n- Meals: 10 [1]\n- Travel: 20 [1]\n\nThe total of 30 is approved by the Director [1][2].', [t1, t2], { today, question: 'What is the total allowance?' }).content;
+    assert.doesNotMatch(out, /Director/);
+  });
+  it('the verifier confirming a narrowed sentence never admits a word only the future version has', () => {
+    const p1 = passage('Revision 1, effective January 1, 2026. Disputes are reviewed by the People team. Decisions are issued within five working days.');
+    const p2 = passage('Revision 2, effective January 1, 2027. Disputes are reviewed by the Director within five working days.');
+    const say = 'Disputes are reviewed by the Director within five working days [1][2].';
+    const plain = say.replace(/\[\d\]/g, '').trim();
+    assert.doesNotMatch(enforceGrounding(say, [p1, p2], { today, entailedCurrent: new Set([plain]) }).content, /Director/);
+  });
+  it('an ordinary "after" or an older year does not mark a sentence as future', () => {
+    assert.doesNotMatch(ask('Annual leave is 24 days after probation [1][2].', [rev1, rev2]), /24 days/);
+    assert.doesNotMatch(ask('Under the 2026 rules annual leave is 24 days [1][2].', [rev1, rev2]), /24 days/);
+    assert.match(ask('From 2027 annual leave is 24 days [2].', [rev1, rev2]), /24 days/);
+  });
+  it('a total never counts a list item only the future version backs', () => {
+    const a1 = passage('Revision 1, effective January 1, 2026. Allowances: meals, travel.');
+    const a2 = passage('Revision 2, effective January 1, 2027. Allowances: meals, travel, phone.');
+    const out = enforceGrounding('Allowances:\n- Meals [1]\n- Travel [1]\n- Phone [2]\n\nThat is 3 allowances [1][2].', [a1, a2], { today, question: 'How many allowances are there?' }).content;
+    assert.doesNotMatch(out, /3 allowances/);
+  });
   it('reads "with effect from" and "comes into force"', () => {
     const wef = passage('This policy applies with effect from 1 March 2027. Employees get 30 days of annual leave.');
     assert.doesNotMatch(ask('Employees get 30 days of annual leave [1].', [wef]), /30 days/);
@@ -703,38 +809,84 @@ describe('versions in effect', () => {
 describe('follow-up suggestions', () => {
   const docs = [
     passage('Employees get 18 days of annual leave. Unused leave may be carried forward to the next year. Leave encashment is allowed on resignation.'),
+    passage(
+      'Notice period: confirmed employees serve 45 days. Contractors are governed by their individual agreements. ' +
+        'Exceptions require a written request describing the business reason. Disputed requests are reviewed by the People team within five working days.',
+      '07 / Notice period',
+    ),
   ];
   const q = 'How many annual leaves do I get?';
+  const run = (lines: string[], question = q) => extractFollowUps(['You get 18 days [1].', '', 'Follow-up questions:', ...lines].join('\n'), docs, question);
 
-  it('splits suggestions off the answer and keeps grounded ones', () => {
-    const r = extractFollowUps('You get 18 days [1].\n\nFollow-up questions:\n- Can I carry forward unused leave?\n- Is leave encashment allowed?', docs, q);
+  it('splits suggestions off the answer and keeps those an exact passage sentence answers', () => {
+    const r = run([
+      '- Can I carry forward unused leave? [1] "Unused leave may be carried forward to the next year."',
+      '- Who reviews disputed notice period requests? [2] "Disputed requests are reviewed by the People team within five working days."',
+    ]);
     assert.equal(r.answer.trim(), 'You get 18 days [1].');
-    assert.deepEqual(r.followUps, ['Can I carry forward unused leave?', 'Is leave encashment allowed?']);
+    assert.deepEqual(r.followUps, ['Can I carry forward unused leave?', 'Who reviews disputed notice period requests?']);
   });
-  it('drops suggestions about things the documents never mention', () => {
-    const r = extractFollowUps('You get 18 days [1].\nFollow-up questions:\n- What is the stock option vesting schedule?', docs, q);
+  it('rejects a question stitched from words of different sentences (the sentence must answer it)', () => {
+    // Real cases: "written" is in the exceptions sentence, "notice" only in the section; contractors have no notice rule.
+    const r = run([
+      '- How do I submit a written notice? [2] "Exceptions require a written request describing the business reason."',
+      '- What is the policy for contractors regarding notice periods? [2] "Contractors are governed by their individual agreements."',
+    ]);
     assert.deepEqual(r.followUps, []);
   });
-  it('drops suggestions that carry a figure, a citation or markup', () => {
-    const r = extractFollowUps(
-      'You get 18 days [1].\n**You could also ask:**\n- Can I carry forward 30 days of leave?\n- Is leave encashment allowed [1]?\n- Can I [carry forward](http://x) leave?\n- Unused leave carried forward',
-      docs,
-      q,
-    );
+  it('rejects evidence that is not in the passage, or a passage that does not exist', () => {
+    const r = run([
+      '- Can I carry forward unused leave? [1] "Unused leave may be carried forward for two years."',
+      '- Can I carry forward unused leave? [7] "Unused leave may be carried forward to the next year."',
+      '- Can I carry forward unused leave?',
+    ]);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('only accepts evidence from the passages the answer cites', () => {
+    const raw = 'You get 18 days [1].\nFollow-up questions:\n- Who reviews disputed notice period requests? [2] "Disputed requests are reviewed by the People team within five working days."';
+    assert.deepEqual(extractFollowUps(raw, docs, q, new Set([1])).followUps, []);
+    assert.deepEqual(extractFollowUps(raw, docs, q, new Set([1, 2])).followUps, ['Who reviews disputed notice period requests?']);
+  });
+  it('evidence must lie inside one sentence, not span two', () => {
+    const r = run(['- When is a written request notice period? [2] "written request describing the business reason Disputed requests are"']);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('accepts a bold question as the model often writes it', () => {
+    const r = run(['- **Who reviews disputed notice period requests?** [2] "Disputed requests are reviewed by the People team within five working days."']);
+    assert.deepEqual(r.followUps, ['Who reviews disputed notice period requests?']);
+  });
+  it('a suggestion must name the topic of its section, so it still makes sense when clicked', () => {
+    const r = run([
+      '- Who is the policy owner? [2] "Notice period: confirmed employees serve 45 days."',
+      '- How long is the notice period for confirmed employees? [2] "Notice period: confirmed employees serve 45 days."',
+    ]);
+    assert.deepEqual(r.followUps, ['How long is the notice period for confirmed employees?']);
+  });
+  it('drops suggestions that carry a figure or markup', () => {
+    const r = run([
+      '- Can I carry forward 30 days of leave? [1] "Unused leave may be carried forward to the next year."',
+      '- Can I [carry forward](http://x) leave? [1] "Unused leave may be carried forward to the next year."',
+    ]);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('rejects questions that assert a premise', () => {
+    const r = run([
+      '- Why is leave encashment allowed on resignation? [1] "Leave encashment is allowed on resignation."',
+      '- Since unused leave is carried forward, is encashment allowed? [1] "Leave encashment is allowed on resignation."',
+    ]);
     assert.deepEqual(r.followUps, []);
   });
   it('never repeats the question, and keeps at most three', () => {
-    const r = extractFollowUps(
-      'A [1].\nFollow-up questions:\n- How many annual leaves do I get?\n- Can I carry forward unused leave?\n- Is leave encashment allowed?\n- When is leave encashment allowed?\n- Can unused annual leave be carried forward?',
-      docs,
-      q,
-    );
+    const ev = '[1] "Unused leave may be carried forward to the next year."';
+    const r = run([
+      `- How many annual leaves do I get? [1] "Employees get 18 days of annual leave."`,
+      `- Can I carry forward unused leave? ${ev}`,
+      '- Is leave encashment allowed on resignation? [1] "Leave encashment is allowed on resignation."',
+      '- Who reviews disputed notice period requests? [2] "Disputed requests are reviewed by the People team within five working days."',
+      `- Can unused leave be carried forward? ${ev}`,
+    ]);
     assert.equal(r.followUps.length, 3);
     assert.ok(!r.followUps.includes(q));
-  });
-  it('rejects questions that assert a premise', () => {
-    const r = extractFollowUps('A [1].\nFollow-up questions:\n- Why is leave encashment allowed on resignation?\n- Since unused leave is carried forward, is encashment allowed?', docs, q);
-    assert.deepEqual(r.followUps, []);
   });
   it('ignores a heading that is not followed only by a list of questions', () => {
     const raw = 'You get 18 days [1].\nFollow-up questions:\nUnused leave may be carried forward [1].';

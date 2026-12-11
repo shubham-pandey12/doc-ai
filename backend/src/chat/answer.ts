@@ -41,8 +41,12 @@ const SYSTEM_PROMPT = [
   '  and mention its effective date.',
   '- Short: one to three sentences for a simple fact; bullets only for real lists of several items.',
   '- Optionally, after the answer, add a line "Follow-up questions:" and one to three bullets the reader might ask',
-  '  next that these passages can answer. Each is a short question ending in "?", with no figures and no citations.',
-  '  Skip this when nothing useful fits.',
+  '  next. Each must be answered by ONE sentence of a passage you cited, written as: the question, the passage',
+  '  number, then that sentence copied exactly in double quotes, e.g.',
+  '  - Who reviews disputed requests? [2] "Disputed requests are reviewed by the People team within five working days."',
+  '  Use the sentence\'s own words, and name the topic it is about (the section, e.g. "Who owns the notice period',
+  '  policy?", not "Who is the policy owner?"), so the question makes sense on its own. No figures. Skip this when',
+  '  nothing useful fits.',
 ].join('\n');
 
 export interface HistoryTurn {
@@ -151,6 +155,12 @@ export interface GroundingOptions {
   contradicted?: Set<string>;
   /** Sentences a cited passage entails (the verifier vouches for a paraphrase). */
   entailed?: Set<string>;
+  /**
+   * The verifier's verdicts on sentences narrowed to the versions in effect (see
+   * currentVersionClaims): judged against the current passages only.
+   */
+  entailedCurrent?: Set<string>;
+  contradictedCurrent?: Set<string>;
   /** The user's question: counts are only accepted when it asks for one. */
   question?: string;
   /** Today's date for "until present" durations (tests pass a fixed one). */
@@ -512,13 +522,39 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   /** A claim is backed by its cited passages: the verifier entails it, or its words are there. */
   const backed = (plain: string, ids: number[]) => Boolean(options.entailed?.has(plain)) || wordsSupported(plain, sourceText(ids));
   /** A list item (or table row) the guard keeps as it stands: cited, its numbers in its passages, backed. */
+  /**
+   * A sentence narrowed to the versions in effect (another cited version takes effect later). The
+   * usual word check is too weak here, since the other version says something different: "reviewed
+   * by the Director" shares most words with "reviewed by the People team". It is kept only if the
+   * verifier, judging it against the current passages alone, confirms it; or, failing that, if every
+   * word that can carry a fact is in the current text. Contradicted by the current text: rejected.
+   */
+  const fullySupported = (plain: string, ids: number[], futureIds: number[]) => {
+    if (options.contradictedCurrent?.has(plain)) return false;
+    const current = sourceText(ids);
+    // A word only the future version has ("Director") is the future fact: never admitted.
+    const missingNow = unsupportedWords(plain, current).filter((w) => !READER_WORDS.has(w));
+    const future = sourceText(futureIds);
+    if (missingNow.some((w) => unsupportedWords(w, future).length === 0)) return false;
+    if (options.entailedCurrent?.has(plain)) return true;
+    const missing = unsupportedWords(withoutFigures(plain, new Set(numbersIn(plain))), current).filter((w) => !READER_WORDS.has(w));
+    return missing.length === 0 && (!NEGATION.test(plain) || NEGATION.test(current));
+  };
+  /**
+   * The cited passages a sentence may rely on. A version not yet in effect may only be stated as
+   * future: a sentence that says "currently" about it is rejected (null); one that does not say
+   * when it starts is checked and cited against the versions in effect alone, so a fact both
+   * versions share survives and one only the future version backs ("24 days") does not.
+   */
+  const inEffectIds = (plain: string, ids: number[]) => presentVersionIds(plain, ids, passages, question, options.today ?? new Date());
   const itemSupported = (line: string) => {
     const body = line.replace(LIST_ITEM, '');
-    const ids = validIds(body);
     const plain = body.replace(CITATION, '').trim();
-    if (ids.length === 0 || options.contradicted?.has(plain)) return false;
+    const cited = validIds(body);
+    const ids = inEffectIds(plain, cited);
+    if (!ids || ids.length === 0 || options.contradicted?.has(plain)) return false;
     if (!numbersIn(plain).every((n) => ids.some((id) => passageNumbers[id - 1]!.has(n)))) return false;
-    return backed(plain, ids);
+    return ids.length === cited.length ? backed(plain, ids) : fullySupported(plain, ids, cited.filter((id) => !ids.includes(id)));
   };
   /** The list block directly above (or, for a lead-in, below) line i, skipping blank lines. */
   const adjacentList = (i: number): DerivationContext['adjacentList'] => {
@@ -539,7 +575,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   };
 
   const checkSentence = (sentence: string, ctx: DerivationContext): string | null => {
-    const valid = validIds(sentence);
+    let valid = validIds(sentence);
     const plain = sentence.replace(CITATION, '').trim();
     const numbers = numbersIn(NOW_WORDS.test(plain) ? stripToday(plain, options.today ?? new Date()) : plain);
     if (valid.length === 0) {
@@ -551,11 +587,13 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     let computed = false;
     if (options.contradicted?.has(plain)) return null;
     // "Currently 24 days" citing a revision that takes effect next year is a wrong answer.
-    // A version not yet in effect may only be stated as future: the sentence must say when it starts.
-    if (valid.some((id) => notYetInEffect(passages[id - 1]!, options.today ?? new Date()))) {
-      // The question asking about the newer version ("in the updated handbook") frames it already.
-      if (CURRENT_CLAIM.test(plain) || !(FUTURE_MARKER.test(plain) || NEWER_VERSION.test(question))) return null;
-    }
+    const present = inEffectIds(plain, valid);
+    if (present === null) return null;
+    // Narrowed to the versions in effect: the verifier judged the sentence against every cited
+    // passage, the future one included, so its "entailed" no longer vouches for it.
+    const narrowed = present.length !== valid.length;
+    const futureIds = valid.filter((id) => !present.includes(id));
+    valid = present;
     const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
     if (unverified.length > 0) {
       const own = confirmed(plain);
@@ -567,8 +605,9 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
       // ("That is 3 companies" is fine; "3 companies, and he was CEO at each" is not).
       // One naming word ("total cost", "together") may describe the figure; a second unsupported word is a claim.
       const rest = withoutFigures(plain, new Set(unverified));
-      if (!backed(plain, valid) && (NEGATION.test(rest) && !NEGATION.test(sourceText(valid)) || unsupportedWords(rest, sourceText(valid)).length > 1)) return null;
-    } else if (!backed(plain, valid)) {
+      if (narrowed && !fullySupported(plain, valid, futureIds)) return null;
+      if (!(narrowed || backed(plain, valid)) && (NEGATION.test(rest) && !NEGATION.test(sourceText(valid)) || unsupportedWords(rest, sourceText(valid)).length > 1)) return null;
+    } else if (narrowed ? !fullySupported(plain, valid, futureIds) : !backed(plain, valid)) {
       return null;
     }
     valid.forEach((n) => cited.add(n));
@@ -640,9 +679,104 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
 /** A sentence that says something holds today ("currently", "now", "in effect"). */
 const CURRENT_CLAIM = /\b(?:currently|right now|now|at present|presently|in effect|in force|as of today|today)\b/i;
 /** The sentence places a fact in the future ("from 1 January 2027", "will", "effective …"). */
-const FUTURE_MARKER = /\b(?:from|starting|starts|will|effective|with effect|comes? into (?:force|effect)|takes? effect|once|after|beginning)\b/i;
+/** Words that address the reader ("you get", "your manager") and state no fact of their own. */
+const READER_WORDS = new Set(['you', 'your', 'yours', 'yourself', 'we', 'our', 'us', 'me', 'my']);
+
+/**
+ * The cited passages a sentence may rely on. A version not yet in effect may only be stated as
+ * future: a sentence that says "currently" about it is rejected (null); one that does not say when
+ * it starts is checked and cited against the versions in effect alone, so a fact both versions
+ * share survives and one only the future version backs ("24 days") does not.
+ */
+export function presentVersionIds(plain: string, ids: number[], passages: RetrievedPassage[], question: string, today: Date): number[] | null {
+  const future = ids.filter((id) => notYetInEffect(passages[id - 1]!, today));
+  if (future.length === 0) return ids;
+  if (CURRENT_CLAIM.test(plain)) return null;
+  // The question asking about the newer version ("in the updated handbook") frames it already.
+  if (statesFuture(plain, future.map((id) => passages[id - 1]!)) || NEWER_VERSION.test(question)) return ids;
+  const rest = ids.filter((id) => !future.includes(id));
+  return rest.length > 0 ? rest : null;
+}
+
+/**
+ * The sentences (and list items) the guard will narrow to the versions in effect, each with the
+ * current passages only, for the verifier to judge: its verdict on all cited passages also saw
+ * the future version.
+ */
+export function currentVersionClaims(raw: string, passages: RetrievedPassage[], question: string, today: Date): Claim[] {
+  const claims: Claim[] = [];
+  for (const line of raw.split('\n')) {
+    const body = line.slice(line.match(LIST_MARKER)![1]!.length);
+    // List items are judged whole (for totals) and sentence by sentence (as the guard checks them).
+    const units = TABLE_ROW.test(line) ? [body] : LIST_ITEM.test(line) ? [body, ...splitSentences(body)] : splitSentences(body);
+    for (const sentence of [...new Set(units)]) {
+      const ids = [...new Set([...sentence.matchAll(CITATION)].map((m) => Number(m[1])).filter((n) => n >= 1 && n <= passages.length))];
+      const plain = sentence.replace(CITATION, '').trim();
+      if (ids.length === 0 || !plain) continue;
+      const present = presentVersionIds(plain, ids, passages, question, today);
+      if (!present || present.length === ids.length) continue;
+      // One premise per passage sentence, prefixed with its section: the small NLI model misses a
+      // fact inside a long passage (measured: "owned by Sales" not entailed by the whole policy
+      // section, entailed by "The policy owner is Sales."), while still flagging "owned by Finance".
+      const premises = relatedPremises(plain, present.map((n) => passages[n - 1]!));
+      if (premises.length > 0) claims.push({ sentence: plain, passages: premises });
+    }
+  }
+  return claims;
+}
+
+/**
+ * The sentence(s) of the passages most related to a claim (most shared content words, ties kept),
+ * each prefixed with its section topic. The small verifier judges these one at a time: against a
+ * whole section it misses facts, and against unrelated sentences it reports false contradictions
+ * ("Finance owns the sick leave policy" vs "Revision 1."), which would also mask real ones.
+ */
+export function relatedPremises(claim: string, passages: RetrievedPassage[]): string[] {
+  const candidates = passages.flatMap((p) => {
+    const topic = p.headingPath.replace(/^[\d\s./-]+/, '').trim();
+    const topicWords = new Set(contentWords(topic));
+    const words = contentWords(claim).filter((w) => !topicWords.has(w) && !READER_WORDS.has(w));
+    return p.text
+      .split(/(?<=[.!?])\s+|\n+/)
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .map((x) => ({ premise: topic ? `${topic}: ${x}` : x, shared: words.length - unsupportedWords(words.join(' '), x).length }));
+  });
+  const best = Math.max(0, ...candidates.map((c) => c.shared));
+  return best === 0 ? [] : [...new Set(candidates.filter((c) => c.shared === best).map((c) => c.premise))];
+}
+
+const START_PHRASE = new RegExp(
+  String.raw`\b(?:from|starting|beginning|effective|as\s+of|with\s+effect\s+from|on\s+and\s+after|comes?\s+into\s+(?:force|effect)\s+on|takes?\s+effect\s+(?:from|on))\s+` +
+    String.raw`(?:(?:\d{1,2}(?:st|nd|rd|th)?\s+)?(?:${'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?'})\.?\s*(?:\d{1,2}(?:st|nd|rd|th)?,?\s*)?)?((?:19|20)\d{2})\b` +
+    String.raw`|\bthe\s+((?:19|20)\d{2})\s+(?:version|revision|edition|handbook|policy|rules)\b`,
+  'gi',
+);
+
+/**
+ * The sentence says the fact is future: it names a year no earlier than when one of the future
+ * versions starts ("From 1 January 2027, …"). Wording alone is not enough: policies say "will"
+ * and "rises to" all the time, and a bare "after" or an older year ("under the 2026 rules") is
+ * not a date this version starts.
+ */
+function statesFuture(sentence: string, future: RetrievedPassage[]): boolean {
+  const starts = future.flatMap((p) => effectiveDates(`${p.filename} ${p.headingPath} ${p.text}`).map((d) => d.getUTCFullYear()));
+  if (starts.length === 0) return false;
+  // The year must say when the fact starts: "from 1 January 2027", "starting 2027", "the 2027
+  // handbook" — not merely appear ("carried into 2027", "requests for 2027 holidays").
+  const years = [...sentence.matchAll(START_PHRASE)].map((m) => Number(m[1] ?? m[2]));
+  return years.some((y) => y >= Math.min(...starts));
+}
 /** The question asks about the newer version itself. */
-const NEWER_VERSION = /\b(?:updated|new|newer|newest|latest|revised|upcoming|next|future|amended)\b/i;
+const NEWER_VERSION = new RegExp(
+  [
+    // "updated / revised / latest … handbook": a version word, at most two words between
+    String.raw`\b(?:updated|newer|newest|latest|revised|amended|upcoming)\s+(?:[\p{L}-]+\s+){0,2}(?:version|revision|edition|policy|policies|handbook|rules|document|manual|guide|terms)\b`,
+    // "new / next version": directly ("new hire policy" and "new employee guide" are not versions)
+    String.raw`\b(?:new|next)\s+(?:version|revision|edition|handbook)\b`,
+  ].join('|'),
+  'iu',
+);
 const MONTHS_FULL = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
 const EFFECTIVE_DATE = new RegExp(
   String.raw`\b(?:effective(?:\s+(?:from|on|as\s+of|date))?|with\s+effect\s+from|comes?\s+into\s+(?:force|effect)\s+on|takes?\s+effect\s+(?:from|on)|applies\s+from)\s*[:\-–]?\s*` +
@@ -673,30 +807,57 @@ const MAX_FOLLOW_UPS = 3;
 const OPEN_QUESTION = /^(?:what|which|how|when|where|who|is|are|can|could|do|does|may|will|should|am)\b/i;
 const PREMISE = /^why\b|,|\b(?:since|because|given that|as|after|even though|although|still|again|also|too)\b/i;
 
+/** "Question? [n] "exact sentence"" */
+const FOLLOW_UP_LINE = /^(.+?\?)\s*\[(\d+)\]\s*["“„](.+?)["”]\s*\.?\s*$/;
+
 /**
- * Splits the model's suggested next questions off its answer. A suggestion is kept only if it is a
- * short plain question, states no figure (it is never checked as a claim, so it may not carry one),
- * and its topic is in the passages (most of its content words are there), so following it up leads
- * to an answer rather than a dead end. Everything after the heading is never shown as answer text.
+ * Splits the model's suggested next questions off its answer. A suggestion is shown only if a
+ * clicked chip will find an answer:
+ *   - it names one sentence of a passage (cited by the answer, when `allowed` is given) and that
+ *     sentence is really there, word for word;
+ *   - most of the question's content words are in THAT sentence, not merely somewhere in the
+ *     passage (word overlap with the whole passage let questions be stitched from unrelated
+ *     sentences: "How do I submit a written notice?" from "written request" + "Notice period");
+ *   - it is a short open question with no figure, markup or premise ("why", "since").
+ * Everything after the heading is never shown as answer text.
  */
-export function extractFollowUps(raw: string, passages: RetrievedPassage[], question: string): { answer: string; followUps: string[] } {
+export function extractFollowUps(
+  raw: string,
+  passages: RetrievedPassage[],
+  question: string,
+  allowed?: Set<number>,
+): { answer: string; followUps: string[] } {
   const lines = raw.split('\n');
   const at = lines.findIndex((l) => FOLLOW_UP_HEADING.test(l));
   if (at < 0) return { answer: raw, followUps: [] };
   // Only a closing block of list items counts; otherwise the "heading" is answer text and stays.
   if (!lines.slice(at + 1).every((l) => !l.trim() || LIST_ITEM.test(l))) return { answer: raw, followUps: [] };
-  const source = passages.map((p) => `${p.headingPath} ${p.text}`).join('\n');
   const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
   const seen = new Set([norm(question)]);
   const followUps: string[] = [];
   for (const line of lines.slice(at + 1)) {
-    const q = line.replace(LIST_ITEM, '').trim();
-    if (!q) continue;
-    if (!/\?$/.test(q) || q.length > 140 || /[\d[\]<>*_`|#()]|https?:|www\./i.test(q)) continue;
+    const m = FOLLOW_UP_LINE.exec(line.replace(LIST_ITEM, '').replace(/\*\*|__/g, '').trim());
+    if (!m) continue;
+    const [, q0, idText, quote] = m;
+    const q = q0!.trim();
+    const id = Number(idText);
+    const p = passages[id - 1];
+    if (!p || (allowed && !allowed.has(id))) continue;
+    if (q.length > 140 || /[\d[\]<>*_`|#()]|https?:|www\./i.test(q)) continue;
     // An open question only: a "why" or "since/because/given that" question asserts a premise nobody checked.
     if (!OPEN_QUESTION.test(q) || PREMISE.test(q)) continue;
+    // The evidence: a real sentence of that passage, quoted exactly.
+    const evidence = norm(quote!);
+    const inOneSentence = p.text.split(/(?<=[.!?])\s+|\n+/).some((sentence) => norm(sentence).includes(evidence));
+    if (evidence.split(' ').length < 4 || !inOneSentence) continue;
+    // That sentence answers it: at least two thirds of the question's content words are in it.
+    // Clicked, it is asked on its own: it must name its section's topic ("Who owns the notice
+    // period policy?", not "Who is the policy owner?", which every section answers differently).
+    const topic = contentWords(p.headingPath.replace(/^[\d\s./-]+/, ''));
     const words = contentWords(q);
-    if (words.length === 0 || !wordsSupported(q, source) || seen.has(norm(q))) continue;
+    const missing = unsupportedWords(q, `${quote} ${topic.join(' ')}`);
+    if (words.length === 0 || missing.length * 3 > words.length || seen.has(norm(q))) continue;
+    if (topic.length > 0 && unsupportedWords(topic.join(' '), q).length === topic.length) continue;
     seen.add(norm(q));
     followUps.push(q);
     if (followUps.length === MAX_FOLLOW_UPS) break;
@@ -770,7 +931,9 @@ export async function generateGroundedAnswer(
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped: [], followUps: [] };
   }
   // Suggested next questions are split off first: they are never part of the checked answer text.
+  // Checked against the cited passages once the answer is grounded (below).
   const split = extractFollowUps(raw, passages, question);
+  const followUpBlock = raw.slice(split.answer.length);
   raw = split.answer;
   // Each suggestion must be answerable from a passage the answer cites: deleting any document that
   // vouched for it then removes the whole message (see purgeDocumentFromHistory).
@@ -783,7 +946,19 @@ export async function generateGroundedAnswer(
   const entailed = new Set(claims.filter((_, i) => verdicts?.[i]?.entailed).map((c) => c.sentence));
   if (contradicted.size > 0) console.warn(`[answer] verifier removed ${contradicted.size} contradicted sentence(s)`);
 
-  const { content, dropped, cited, derived } = enforceGrounding(raw, passages, { contradicted, entailed, question });
+  // Sentences that cite a version not yet in effect are judged again against the current version alone.
+  const narrowedClaims = currentVersionClaims(inheritCitations(raw, passages), passages, question, new Date());
+  const currentVerdicts = narrowedClaims.length > 0 ? await verifyClaims(narrowedClaims, undefined, { strictContradiction: true }) : null;
+  const entailedCurrent = new Set(narrowedClaims.filter((_, i) => currentVerdicts?.[i]?.entailed).map((c) => c.sentence));
+  const contradictedCurrent = new Set(narrowedClaims.filter((_, i) => currentVerdicts?.[i]?.contradicted).map((c) => c.sentence));
+
+  const { content, dropped, cited, derived } = enforceGrounding(raw, passages, {
+    contradicted,
+    entailed,
+    entailedCurrent,
+    contradictedCurrent,
+    question,
+  });
   if (dropped.length > 0) console.warn(`[answer] grounding guard removed ${dropped.length} unsupported sentence(s)`);
   if (cited.size === 0) {
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped, followUps: [] };
@@ -813,9 +988,5 @@ export async function generateGroundedAnswer(
       };
     });
 
-  return { content: finalContent, sources, notFound: false, dropped, followUps: extractFollowUps(
-    ['Follow-up questions:', ...split.followUps.map((q) => `- ${q}`)].join('\n'),
-    [...cited].map((n) => passages[n - 1]!),
-    question,
-  ).followUps, derived };
+  return { content: finalContent, sources, notFound: false, dropped, followUps: extractFollowUps(followUpBlock, passages, question, cited).followUps, derived };
 }

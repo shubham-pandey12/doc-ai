@@ -310,7 +310,11 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
   // Like a real model, refuse when no line shares a word with the question.
   if (best && best.score === 0) best = undefined;
   // Like a real model, may suggest a next question: here, a question line the evidence itself contains.
-  const next = best ? candidates.find((c) => c.l !== best!.l && /\?\s*$/.test(c.l))?.l.trim() : undefined;
+  // (with the evidence sentence that follows it, as the real prompt asks).
+  const qi = best ? candidates.findIndex((c) => c.l !== best!.l && /\?\s*$/.test(c.l)) : -1;
+  const next = qi >= 0 && candidates[qi + 1]?.id === candidates[qi]!.id
+    ? `${candidates[qi]!.l.trim()} [${candidates[qi]!.id}] "${candidates[qi + 1]!.l.trim()}"`
+    : undefined;
   const answer = best
     ? `${best.l.replace(/[.\s]+$/, '')} [${best.id}].${next ? `\n\nFollow-up questions:\n- ${next}` : ''}`
     : "I couldn't find this in your documents.";

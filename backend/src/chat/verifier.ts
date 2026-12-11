@@ -30,7 +30,12 @@ export interface Verdict {
 }
 
 /** For each claim, whether a cited passage contradicts or entails it. Null when verification could not run. */
-export async function verifyClaims(claims: Claim[], timeoutMs = 3000): Promise<Verdict[] | null> {
+export async function verifyClaims(
+  claims: Claim[],
+  timeoutMs = 3000,
+  /** Contradicted if ANY premise contradicts, even when another entails (one-sentence premises). */
+  options: { strictContradiction?: boolean } = {},
+): Promise<Verdict[] | null> {
   const pairs: [string, string][] = [];
   const owner: number[] = [];
   claims.forEach((c, i) =>
@@ -57,5 +62,5 @@ export async function verifyClaims(claims: Claim[], timeoutMs = 3000): Promise<V
     if (p[iContra]! >= config.CONTRADICTION_THRESHOLD) contradicted[owner[k]!] = true;
     if (p[iEntail]! >= 0.5) supported[owner[k]!] = true;
   });
-  return contradicted.map((c, i) => ({ contradicted: c && !supported[i], entailed: supported[i]! }));
+  return contradicted.map((c, i) => ({ contradicted: options.strictContradiction ? c : c && !supported[i], entailed: supported[i]! }));
 }
