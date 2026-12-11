@@ -18,8 +18,8 @@ import { rerankScores } from './reranker.js';
  *      decides whether the passages answer the question — it understands synonyms and intent
  *      ("college" = "Institute") — and the grounding guard checks what it writes.
  *
- * Whole-document questions ("summarise the contract") read the document's opening sections plus
- * the best search hits; comparisons search each compared item separately.
+ * Whole-document questions read the target documents in order. Search identifies a target only
+ * when the document isn't explicit. Comparisons search each compared item separately.
  *
  * Every query is filtered by user_id twice (index partition + SQL join), and only ready documents
  * indexed in the current embedding space are searchable.
@@ -50,6 +50,11 @@ export interface RetrievalResult {
   confidence: Confidence;
   /** partial: a count/list question whose matching passages did not all fit; the answer says so. */
   coverage?: 'full' | 'partial';
+  summaryCoverage?: {
+    passagesRead: number;
+    totalPassages: number;
+    unindexedPages: number;
+  };
   debug: Record<string, unknown>;
 }
 
@@ -73,10 +78,8 @@ const AGGREGATE_K = 12;
 const AGGREGATE_DOC_CAP = 12;
 const AGGREGATE_SECTIONS = 3;
 const AGGREGATE_CHARS = 16000;
-/** Whole-document questions: how much of each document's opening is read. */
-const WHOLE_DOC_CHUNKS = 6;
-const WHOLE_DOC_CHARS = 7000;
-const WHOLE_DOC_MAX_DOCS = 3;
+/** Bounded input for one summary request, including room for each passage's metadata. */
+const SUMMARY_INPUT_BYTES = 96_000;
 /** Reranker score at which a passage clearly answers the question. */
 const HIGH_RELEVANCE = 0;
 /** Named documents ("in the contract, …") get their chunks moved up the fused ranking. */
@@ -235,29 +238,6 @@ const toPassage = (r: ChunkRow, similarity: number | null): RetrievedPassage => 
   relevance: null,
 });
 
-/** The opening chunks of each document, in reading order, within a character budget. */
-function openingPassages(userId: string, documentIds: string[]): RetrievedPassage[] {
-  const out: RetrievedPassage[] = [];
-  const perDocBudget = Math.floor(WHOLE_DOC_CHARS / Math.max(1, documentIds.length));
-  for (const docId of documentIds) {
-    const rows = db
-      .prepare(
-        `SELECT c.id, c.document_id, d.filename, c.heading_path, c.kind, c.page_start, c.page_end, c.text
-         FROM chunks c JOIN documents d ON d.id = c.document_id
-         WHERE c.document_id = ? AND c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ?
-         ORDER BY c.idx LIMIT ?`,
-      )
-      .all(docId, userId, userId, EMBED_SPACE, WHOLE_DOC_CHUNKS) as unknown as ChunkRow[];
-    let used = 0;
-    for (const r of rows) {
-      if (used > 0 && used + r.text.length > perDocBudget) break;
-      used += r.text.length;
-      out.push(toPassage(r, null));
-    }
-  }
-  return out;
-}
-
 /** Filenames → ids of the user's ready documents (for documents named in the question). */
 function documentIdsByName(userId: string, filenames: string[]): string[] {
   if (filenames.length === 0) return [];
@@ -279,6 +259,19 @@ export async function retrievePassages(
   const { documentIds } = options;
   const intent: Intent = options.intent ?? { kind: 'lookup' };
   const filtered = Boolean(documentIds && documentIds.length > 0);
+  const named = new Set(documentIdsByName(userId, intent.namedDocuments ?? []));
+  const summarizing = intent.kind === 'wholedoc';
+  if (summarizing) {
+    const namedInScope = [...named].filter((id) => !filtered || documentIds!.includes(id));
+    const explicit = namedInScope.length > 0 ? namedInScope : documentIds;
+    if (explicit?.length) return wholeDocument(userId, explicit);
+
+    const available = db.prepare("SELECT id FROM documents WHERE user_id = ? AND status = 'ready' AND embed_space = ? ORDER BY filename COLLATE NOCASE, id")
+      .all(userId, EMBED_SPACE) as { id: string }[];
+    if (available.length <= 1 || /\b(?:documents|files|docs|pdfs)\b/i.test(question)) {
+      return wholeDocument(userId, available.map((d) => d.id));
+    }
+  }
   // A document filter is applied after KNN, so look further when one is set.
   const k = filtered ? CANDIDATES * 4 : CANDIDATES;
   const comparing = intent.kind === 'compare';
@@ -288,7 +281,7 @@ export async function retrievePassages(
   // number of companies" 0.57) and unrelated ones ("his salary" 0.57, "weather today" 0.53) overlap
   // in both vector similarity and reranker score, so any threshold refuses answerable questions.
   // The cost is one LLM call for an unrelated question in a small library.
-  const whole = wholeScope(userId, documentIds, intent.namedDocuments ?? []);
+  const whole = summarizing ? null : wholeScope(userId, documentIds, intent.namedDocuments ?? []);
   if (whole) return whole;
 
   const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
@@ -319,7 +312,6 @@ export async function retrievePassages(
   });
 
   const rows = loadChunks(userId, [...fused.keys()], documentIds);
-  const named = new Set(documentIdsByName(userId, intent.namedDocuments ?? []));
   const score = (id: number) => fused.get(id)! * (named.has(rows.get(id)!.document_id) ? NAMED_DOC_BOOST : 1);
   const ranked: RetrievedPassage[] = [...fused.keys()]
     .filter((id) => rows.has(id))
@@ -331,8 +323,8 @@ export async function retrievePassages(
     ? diversify(ranked, AGGREGATE_POOL, AGGREGATE_DOC_CAP)
     : diversify(ranked, POOL, comparing ? COMPARE_DOC_CAP : PER_DOC_CAP);
 
-  if (intent.kind === 'wholedoc') {
-    return wholeDocument(userId, question, pool, documentIds, named, { queries: queries.length, embedMs: t1 - t0 });
+  if (summarizing) {
+    return wholeDocument(userId, pool[0] ? [pool[0].documentId] : []);
   }
 
   if (pool.length === 0) {
@@ -495,7 +487,7 @@ function wholeScope(userId: string, documentIds: string[] | undefined, namedFile
   const passages: RetrievedPassage[] = [];
   for (const r of rows) {
     const prev = passages[passages.length - 1];
-    const text = prev?.kind === 'prose' && r.kind === 'prose' && prev.documentId === r.document_id
+    const text = prev?.kind === 'prose' && r.kind === 'prose' && prev.documentId === r.document_id && prev.pageEnd === r.page_start
       ? trimOverlap(prev.text, r.text) : r.text;
     if (!text.trim()) continue;
     passages.push({ ...toPassage(r, null), text });
@@ -506,41 +498,67 @@ function wholeScope(userId: string, documentIds: string[] | undefined, namedFile
   return { passages, closestMatches: [], notFound: false, confidence: 'high', debug };
 }
 
-/**
- * Whole-document questions read the target documents from the start (where titles, parties,
- * purpose and summaries usually are) plus the best search hits from anywhere in them.
- * Target: documents named in the question, else the selected ones, else those search ranks best.
- */
-function wholeDocument(
-  userId: string,
-  question: string,
-  pool: RetrievedPassage[],
-  documentIds: string[] | undefined,
-  named: Set<string>,
-  info: Record<string, unknown>,
-): RetrievalResult {
-  const scope = documentIds && documentIds.length > 0 ? new Set(documentIds) : null;
-  let targets = [...named].filter((id) => !scope || scope.has(id));
-  if (targets.length === 0 && scope && scope.size <= WHOLE_DOC_MAX_DOCS) targets = [...scope];
-  if (targets.length === 0) {
-    const ranked = [...new Set(pool.map((p) => p.documentId))];
-    // "What are these documents about?" covers several; otherwise the best match.
-    const plural = /\b(?:documents|files|docs|pdfs)\b/i.test(question);
-    targets = ranked.slice(0, plural ? WHOLE_DOC_MAX_DOCS : 1);
-  }
-  targets = targets.slice(0, WHOLE_DOC_MAX_DOCS);
+function wholeDocument(userId: string, documentIds: string[]): RetrievalResult {
+  const rows = documentIds.length === 0 ? [] : db.prepare(
+    `SELECT c.id, c.document_id, c.page_start, c.page_end, d.pages,
+            length(CAST(c.text AS BLOB)) + length(CAST(c.heading_path AS BLOB)) +
+            length(CAST(d.filename AS BLOB)) + 128 AS bytes
+     FROM chunks c JOIN documents d ON d.id = c.document_id
+     WHERE c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ?
+       AND d.id IN (${documentIds.map(() => '?').join(',')})
+     ORDER BY d.filename COLLATE NOCASE, d.id, c.idx`,
+  ).all(userId, userId, EMBED_SPACE, ...documentIds) as unknown as {
+    id: number; document_id: string; page_start: number | null; page_end: number | null; pages: number | null; bytes: number;
+  }[];
 
-  const opening = openingPassages(userId, targets);
-  const seen = new Set(opening.map((p) => p.chunkId));
-  const hits = pool.filter((p) => targets.includes(p.documentId) && !seen.has(p.chunkId)).slice(0, 2);
-  const passages = [...opening, ...hits];
+  // Measure pages without any indexed text independently of the model's input budget.
+  const indexed = new Map<string, { pages: number; seen: Set<number> }>();
+  for (const row of rows) {
+    if (row.pages == null || row.page_start == null || row.page_end == null) continue;
+    const doc = indexed.get(row.document_id) ?? { pages: row.pages, seen: new Set<number>() };
+    if (!indexed.has(row.document_id)) indexed.set(row.document_id, doc);
+    for (let page = row.page_start; page <= Math.min(row.page_end, doc.pages); page++) doc.seen.add(page);
+  }
+  const unindexedPages = [...indexed.values()].reduce((n, doc) => n + doc.pages - doc.seen.size, 0);
+
+  let selected = rows;
+  if (rows.reduce((n, row) => n + row.bytes, 0) > SUMMARY_INPUT_BYTES) {
+    // Reserve the endpoints, then subdivide the gaps so the sample covers the full length.
+    const chosen = new Set<number>();
+    let remaining = SUMMARY_INPUT_BYTES;
+    const add = (i: number) => {
+      if (chosen.has(i) || rows[i]!.bytes > remaining) return;
+      chosen.add(i);
+      remaining -= rows[i]!.bytes;
+    };
+    add(0);
+    add(rows.length - 1);
+    const gaps = [{ first: 1, last: rows.length - 2 }];
+    for (let i = 0; i < gaps.length && remaining > 128; i++) {
+      const { first, last } = gaps[i]!;
+      if (first > last) continue;
+      const middle = Math.floor((first + last) / 2);
+      add(middle);
+      if (first < middle) gaps.push({ first, last: middle - 1 });
+      if (middle < last) gaps.push({ first: middle + 1, last });
+    }
+    selected = rows.filter((_, i) => chosen.has(i));
+  }
+  const chunks = loadChunks(userId, selected.map((row) => row.id), documentIds);
+  const passages = selected.flatMap((row) => {
+    const chunk = chunks.get(row.id);
+    return chunk ? [toPassage(chunk, null)] : [];
+  });
+  const summaryCoverage = { passagesRead: passages.length, totalPassages: rows.length, unindexedPages };
   const notFound = passages.length === 0;
-  console.log('[retrieve]', JSON.stringify({ intent: 'wholedoc', documents: targets.length, passages: passages.length, ...info }));
+  const debug = { intent: 'wholedoc', documents: documentIds.length, ...summaryCoverage };
+  console.log('[retrieve]', JSON.stringify(debug));
   return {
     passages,
     closestMatches: [],
     notFound,
     confidence: notFound ? 'none' : 'high',
-    debug: { intent: 'wholedoc', documents: targets.length, ...info },
+    summaryCoverage,
+    debug,
   };
 }

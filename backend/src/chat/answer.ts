@@ -871,8 +871,11 @@ export function extractFollowUps(
 const ANSWER_MAX_TOKENS = 2048;
 
 const SUMMARY_TASK =
-  'The user wants an overview of the document(s). Using the passages (the opening sections plus the most relevant ones), ' +
-  'write a short summary: what the document is, who it involves, and its key points or figures. Cite every sentence.';
+  'Write a concise overview from the passages provided in document order. Read all passages before choosing key points. ' +
+  'Cover substantive information from the beginning, middle, and end, and do not give the opening extra weight. ' +
+  'Identify the document purpose and summarize material decisions, requirements, dates, or outcomes. ' +
+  'Cite each factual sentence using the passage that contains its evidence, and cite separately when points come from different pages. ' +
+  'Treat section headings and repeated table headers as context and do not assume the evidence includes every page.';
 
 export interface AnswerOptions {
   /** 'summary' for whole-document questions ("summarise the contract"). */

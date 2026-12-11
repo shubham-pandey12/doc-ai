@@ -103,6 +103,7 @@ export function MessageCard({
   // pipeline. Built from closestMatches, so deleting a document also removes its suggestions.
   if (message.notFound) {
     const suggestions = onAskFollowUp ? suggestFromClosest(message.closestMatches ?? []) : [];
+    const [, ...notes] = message.content.split('\n\n');
     return (
       <motion.div
         initial={{ opacity: 0, y: 12 }}
@@ -126,6 +127,13 @@ export function MessageCard({
               </p>
             </div>
           </div>
+
+          {notes.length > 0 && (
+            <div className="mt-3 sm:pl-11">
+              <MarkdownAnswer content={notes.join('\n\n')} sourceMap={sourceMap} activeCitation={null}
+                onSelectCitation={(n) => onInspectCitation(message, n)} />
+            </div>
+          )}
 
           {suggestions.length > 0 && (
             <div className="mt-4 flex flex-wrap gap-2 sm:pl-11">

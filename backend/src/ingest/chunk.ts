@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 5;
+export const CHUNKER_VERSION = 6;
 
 export interface Chunk {
   idx: number;
@@ -48,7 +48,7 @@ function splitLongLine(line: Line, maxLen: number): Line[] {
 
 const contentLength = (text: string) => text.replace(/\s/g, '').length;
 
-export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
+export function chunkDocument(lines: ExtractedLine[], { keepPagesSeparate = false } = {}): Chunk[] {
   const chunks: Chunk[] = [];
   const stack: { level: number; text: string }[] = [];
 
@@ -56,13 +56,16 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
   let prosePath = '';
   let table: Line[] = [];
   let pdfTableHeader: string | undefined;
+  let page: number | undefined;
+  let pageHeadings: Line[] = [];
+  let firstChunkOnPage = 0;
 
   const currentPath = () => stack.map((h) => h.text).join(' › ');
 
   /** pageLines: the lines whose pages the chunk cites (a table's rows, not its repeated header). */
   const emit = (kind: Chunk['kind'], headingPath: string, body: Line[], pageLines: Line[] = body) => {
     const text = body.map((l) => l.text).join('\n').trim();
-    if (kind === 'prose' && contentLength(text) < MIN_CONTENT_CHARS) return;
+    if (!text || (kind === 'prose' && !keepPagesSeparate && contentLength(text) < MIN_CONTENT_CHARS)) return;
     chunks.push({
       idx: chunks.length,
       kind,
@@ -135,7 +138,19 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
     pdfTableHeader = undefined;
   };
 
+  const flushPage = () => {
+    flushTable();
+    flushProse();
+    if (chunks.length === firstChunkOnPage && pageHeadings.length > 0) emit('prose', '', pageHeadings);
+    pageHeadings = [];
+    firstChunkOnPage = chunks.length;
+  };
+
   for (const line of lines) {
+    if (keepPagesSeparate && line.page !== page) {
+      flushPage();
+      page = line.page;
+    }
     if (line.kind === 'table') {
       if (line.tableHeader !== undefined) {
         flushTable();
@@ -149,6 +164,7 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
     if (table.length > 0) flushTable();
 
     if (line.kind === 'heading') {
+      if (keepPagesSeparate) pageHeadings.push(line);
       const level = line.level ?? 1;
       const proseLen = prose.reduce((n, l) => n + l.text.length, 0);
       const merging = prose.length > 0 && proseLen < MIN_CHARS;
@@ -176,8 +192,7 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
     prose.push({ page: line.page, text: line.text });
   }
 
-  if (table.length > 0) flushTable();
-  flushProse();
+  flushPage();
   // A very short document (one word, one line) is still searchable: one chunk with all of it.
   if (chunks.length === 0) {
     const all = lines.filter((l) => l.text.trim()).map((l) => ({ page: l.page, text: l.text }));

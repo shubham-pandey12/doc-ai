@@ -14,6 +14,7 @@ import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { makeLongTablePdf } from './fixtures/long-table.js';
+import { makeLongSummaryPdf, summaryFacts } from './fixtures/long-summary.js';
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const samplesDir = path.resolve(backendDir, '../samples');
@@ -107,6 +108,7 @@ class Client {
 
 it('uses embeddings for uploads and calls the generation endpoint only for a question', async (t) => {
   const generationRequests: string[] = [];
+  const summaryInputs: { page: number; text: string }[][] = [];
   let embedded = 0;
   const provider = createServer(async (req, res) => {
     let body = '';
@@ -119,7 +121,18 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       res.end(JSON.stringify({ embeddings: requests.map(() => ({ values: Array(1536).fill(1) })) }));
     } else if (endpoint.endsWith(':streamGenerateContent')) {
       generationRequests.push(endpoint);
-      const text = 'The escalation contact is Avery [1].';
+      let text = 'The escalation contact is Avery [1].';
+      const { contents } = JSON.parse(body) as { contents: { parts: { text: string }[] }[] };
+      const prompt = contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
+      if (prompt.includes('<task>')) {
+        const passages = [...prompt.matchAll(/<passage id="(\d+)"[^>]* page="(\d+)"[^>]*>\n([\s\S]*?)\n<\/passage>/g)];
+        summaryInputs.push(passages.map((p) => ({ page: Number(p[2]), text: p[3]! })));
+        // The stub can return a fact only if the request supplied its original cited passage.
+        text = summaryFacts.flatMap((fact) => {
+          const source = passages.find((p) => p[3]!.includes(fact));
+          return source ? [`${fact.slice(0, -1)} [${source[1]}].`] : [];
+        }).join('\n\n') || "I couldn't find this in your documents.";
+      }
       const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
       res.setHeader('content-type', 'text/event-stream');
       res.end(`data: ${JSON.stringify(data)}\n\n`);
@@ -182,6 +195,49 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   assert.equal(answer.body.message.sources[0].filename, 'operations.txt');
   assert.equal(generationRequests.length, 1);
   assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
+
+  await t.test('summarizes a long PDF from start to finish with the three exact source pages', async () => {
+    const uploaded = await client.upload('operations-review.pdf', await makeLongSummaryPdf());
+    assert.equal(uploaded.status, 201);
+    await client.waitReady();
+    const result = await client.ask('Summarize the operations-review.pdf', [uploaded.body.document.id]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const { message } = result.body;
+    assert.equal(message.notFound, false);
+    assert.equal(generationRequests.length, 2, 'one generation call for the whole summary');
+    assert.deepEqual([...new Set(summaryInputs[0]?.map((p) => p.page))], Array.from({ length: 13 }, (_, i) => i + 1));
+    assert.ok(summaryInputs[0]!.reduce((n, p) => n + p.text.length, 0) > 24_000, 'exercises a document beyond the normal lookup budget');
+    assert.deepEqual(message.sources.map((s: { page: number }) => s.page), [1, 7, 13]);
+    for (const [i, fact] of summaryFacts.entries()) {
+      const source = message.sources[i];
+      assert.equal(source.filename, 'operations-review.pdf');
+      assert.equal(source.page, source.pageEnd);
+      assert.ok(source.excerpt.includes(fact));
+      assert.ok(message.content.includes(`${fact.slice(0, -1)} [${source.n}].`));
+    }
+    assert.doesNotMatch(message.content, /coverage is incomplete/i);
+  });
+
+  await t.test('reports the input limit and pages without text in an oversized PDF summary', async () => {
+    const uploaded = await client.upload('expanded-review.pdf', await makeLongSummaryPdf(52, 26));
+    assert.equal(uploaded.status, 201);
+    await client.waitReady();
+    const result = await client.ask('Summarize this document', [uploaded.body.document.id]);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    const { message } = result.body;
+    assert.equal(message.notFound, false);
+    const sent = summaryInputs[1]!;
+    assert.equal(sent[0]?.page, 1);
+    assert.equal(sent.at(-1)?.page, 52);
+    assert.ok(sent.some((p) => p.page >= 24 && p.page <= 29), 'the sample includes the middle');
+    const coverage = /Coverage is incomplete\.\*\* The summary used (\d+) of (\d+) indexed passages/.exec(message.content);
+    assert.ok(coverage, message.content);
+    assert.equal(Number(coverage[1]), sent.length);
+    assert.ok(Number(coverage[1]) < Number(coverage[2]));
+    assert.match(message.content, /One page had no searchable text/);
+    const { body: history } = await client.json('GET', '/api/chat/history');
+    assert.equal(history.messages.find((m: { id: string }) => m.id === message.id)?.content, message.content);
+  });
 });
 
 it('survives provider failures without burning quota: keyword fallback and a per-question call cap', async (t) => {
@@ -660,7 +716,7 @@ describe('chat API (end to end)', () => {
     assert.doesNotMatch((await bob.ask('list my files')).body.message.content, /sample-policy/);
   });
 
-  it('summarises a whole document from its opening sections', async () => {
+  it('summarises a named document using only its own passages', async () => {
     const r = await alice.ask('Summarize the notes');
     assert.equal(r.status, 200);
     assert.equal(r.body.message.notFound, false);

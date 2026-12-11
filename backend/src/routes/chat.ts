@@ -217,6 +217,20 @@ async function answerTurn(
   }
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
 
+  const summary = retrieval?.summaryCoverage;
+  if (summary) {
+    const reasons: string[] = [];
+    if (summary.passagesRead < summary.totalPassages) {
+      reasons.push(`The summary used ${summary.passagesRead} of ${summary.totalPassages} indexed passages, sampled across the document to fit the input limit.`);
+    }
+    if (summary.unindexedPages > 0) {
+      reasons.push(summary.unindexedPages === 1
+        ? 'One page had no searchable text.'
+        : `${summary.unindexedPages} pages had no searchable text.`);
+    }
+    if (reasons.length > 0) content += `\n\n**Coverage is incomplete.** ${reasons.join(' ')}`;
+  }
+
   const nearest = !retrieval ? [] : retrieval.notFound ? retrieval.closestMatches : retrieval.passages.slice(0, 3);
   const closestMatches = notFound && nearest.length > 0 ? nearest.map(toSource) : undefined;
 
@@ -243,7 +257,8 @@ async function answerTurn(
     // A document this answer used may have been deleted or replaced while it was being written,
     // or the history cleared: saving it would bring deleted content back. Checked inside the
     // write transaction, so a delete cannot slip in between the check and the insert.
-    const used = [...new Set([...sources, ...(closestMatches ?? [])].map((s) => s.documentId))];
+    const inputs = retrieval?.summaryCoverage ? retrieval.passages : [...sources, ...(closestMatches ?? [])];
+    const used = [...new Set(inputs.map((s) => s.documentId))];
     // A document being re-indexed still exists (and stays live until its new index is written).
     const gone = used.filter((id) => !db.prepare('SELECT 1 FROM documents WHERE id = ? AND user_id = ?').get(id, userId));
     const clearedAt = (db.prepare('SELECT history_cleared_at FROM users WHERE id = ?').get(userId) as { history_cleared_at: number } | undefined)

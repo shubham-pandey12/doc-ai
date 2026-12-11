@@ -66,7 +66,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
   const t0 = Date.now();
   const ext = path.extname(doc.stored_path).toLowerCase() === '.pdf' ? '.pdf' : '.txt';
   const extracted = await extractDocument(doc.stored_path, ext);
-  const chunks = chunkDocument(extracted.lines);
+  const chunks = chunkDocument(extracted.lines, { keepPagesSeparate: ext === '.pdf' });
   if (chunks.length === 0) {
     throw new UserFacingError('No readable text could be extracted from this document.');
   }

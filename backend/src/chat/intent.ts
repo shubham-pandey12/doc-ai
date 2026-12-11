@@ -6,7 +6,7 @@
  *
  *   chat      greetings / thanks          → short reply, no search, no LLM
  *   meta      about the user's library    → answered from the database, no LLM
- *   wholedoc  summary / overview          → the document's opening sections, not a search
+ *   wholedoc  summary / overview          → the chosen document's passages in reading order
  *   compare   two or more things          → one search per part, more passages
  *   aggregate how many / list all / total   → wider search plus every chunk of the matching sections
  *   lookup    everything else             → hybrid search + rerank
