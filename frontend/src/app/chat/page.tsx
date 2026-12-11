@@ -18,7 +18,6 @@ import {
   ArrowUp,
   BookOpen,
   Calculator,
-  Check,
   FileText,
   ListTree,
   Loader2,
@@ -60,19 +59,22 @@ const SUGGESTED_PROMPTS = [
   },
 ];
 
-const RETRIEVAL_STAGES = [
-  { short: 'Hybrid Search', detail: 'Searching vector & keyword indexes…' },
-  { short: 'Passage Ranking', detail: 'Ranking relevant passages…' },
-  { short: 'Grounding Guard', detail: 'Verifying citations & grounding…' },
+// Friendly progress lines: they say the app is working without naming its internals.
+// They advance once and stay on the last line, so a slow answer never loops back to the start.
+const THINKING_LINES = [
+  'Reading your documents…',
+  'Finding the right pages…',
+  'Double-checking the facts…',
+  'Almost there…',
 ];
 
 function RetrievalThinkingCard() {
-  const [stageIdx, setStageIdx] = useState(0);
+  const [lineIdx, setLineIdx] = useState(0);
 
   useEffect(() => {
     const id = setInterval(() => {
-      setStageIdx((i) => (i + 1) % RETRIEVAL_STAGES.length);
-    }, 2000);
+      setLineIdx((i) => Math.min(i + 1, THINKING_LINES.length - 1));
+    }, 2400);
     return () => clearInterval(id);
   }, []);
 
@@ -84,47 +86,33 @@ function RetrievalThinkingCard() {
       transition={{ duration: 0.22 }}
       className="flex justify-start"
     >
-      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-xs">
-        <div className="p-4">
-          <div className="flex items-center gap-2.5 text-sm">
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent)]" />
-            <AnimatePresence mode="wait">
-              <motion.span
-                key={stageIdx}
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -4 }}
-                transition={{ duration: 0.18 }}
-                className="text-[13.5px] font-medium text-[var(--text-primary)]"
-              >
-                {RETRIEVAL_STAGES[stageIdx].detail}
-              </motion.span>
-            </AnimatePresence>
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            {RETRIEVAL_STAGES.map((stage, i) => {
-              const done = i < stageIdx;
-              const active = i === stageIdx;
-              return (
-                <div
-                  key={stage.short}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                    active
-                      ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                      : done
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                        : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--text-muted)]'
-                  }`}
-                >
-                  {done && <Check className="h-3 w-3" />}
-                  <span>{stage.short}</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-        <div className="vl-shimmer-bar h-1 w-full bg-[var(--bg-subtle)]" />
+      <div
+        role="status"
+        aria-live="polite"
+        className="inline-flex items-center gap-3 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-5 py-4 shadow-xs"
+      >
+        <span className="inline-flex items-center gap-1.5" aria-hidden="true">
+          {[0, 1, 2].map((i) => (
+            <motion.span
+              key={i}
+              className="h-2 w-2 rounded-full bg-[var(--accent)]"
+              animate={{ y: [0, -5, 0], opacity: [0.4, 1, 0.4] }}
+              transition={{ duration: 1.2, repeat: Infinity, ease: 'easeInOut', delay: i * 0.15 }}
+            />
+          ))}
+        </span>
+        <AnimatePresence mode="wait">
+          <motion.span
+            key={lineIdx}
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.2 }}
+            className="text-[14px] text-[var(--text-primary)]"
+          >
+            {THINKING_LINES[lineIdx]}
+          </motion.span>
+        </AnimatePresence>
       </div>
     </motion.div>
   );
