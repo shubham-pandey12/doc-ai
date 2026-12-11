@@ -37,7 +37,7 @@ import { useToast } from '@/components/ToastProvider';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
 import { MessageCard } from '@/components/chat/MessageCard';
 import { SourceInspectorPanel } from '@/components/chat/SourceInspectorPanel';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, apiStream } from '@/lib/api';
 import type { ChatMessage, DocumentItem } from '@/lib/types';
 import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
@@ -216,6 +216,33 @@ function ChatWorkspaceInner() {
     return () => clearInterval(interval);
   }, [user, processingDocs.length]);
 
+  // Documents changed in another tab (deleted, replaced, newly ready): refresh when the user returns.
+  useEffect(() => {
+    if (!user) return;
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      apiFetch<{ documents: DocumentItem[] }>('/api/documents')
+        .then((res) => {
+          setDocuments(res.documents);
+          const live = new Set(res.documents.filter((d) => d.status === 'ready').map((d) => d.id));
+          setSelectedDocIds((prev) => {
+            const kept = prev.filter((id) => live.has(id));
+            if (kept.length === prev.length) return prev;
+            // An empty selection means "all documents": say so rather than widen the scope silently.
+            if (kept.length === 0) toast('The documents you selected were removed. Questions now search all documents.', 'info');
+            return kept;
+          });
+        })
+        .catch(() => {});
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [user]);
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
@@ -255,7 +282,9 @@ function ChatWorkspaceInner() {
         return remaining.length === 0 ? [] : remaining;
       }
       if (prev.includes(id)) {
-        return prev.filter((d) => d !== id);
+        // Unticking the last selected document would mean "no documents", which the API reads
+        // as "all documents": keep at least one selected (use "Reset to all documents" instead).
+        return prev.length === 1 ? prev : prev.filter((d) => d !== id);
       }
       const next = [...prev, id];
       return next.length === readyDocs.length ? [] : next;
@@ -294,6 +323,7 @@ function ChatWorkspaceInner() {
       notFound: false,
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
+    const draftId = `draft-${optimisticUserMsg.id}`;
     if (!overrideText) setInput('');
 
     try {
@@ -304,12 +334,18 @@ function ChatWorkspaceInner() {
         body.documentIds = selectedDocIds;
       }
 
-      const res = await apiFetch<{ message: ChatMessage }>('/api/chat', {
-        method: 'POST',
-        body: JSON.stringify(body),
+      // The draft streams in as the model writes it; the verified answer (citations checked,
+      // unsupported sentences removed) then replaces it.
+      let draft = '';
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, {
+        onDelta: (text) => {
+          draft += text;
+          const draftMsg: ChatMessage = { id: draftId, role: 'assistant', content: draft, sources: [], notFound: false, draft: true };
+          setMessages((prev) => [...prev.filter((m) => m.id !== draftId), draftMsg]);
+        },
       });
 
-      setMessages((prev) => [...prev, res.message]);
+      setMessages((prev) => [...prev.filter((m) => m.id !== draftId), res.message]);
       if (res.message.sources.length > 0) {
         setSelectedMessageId(res.message.id);
         setActiveCitation(res.message.sources[0]?.n ?? null);
@@ -318,7 +354,7 @@ function ChatWorkspaceInner() {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to send question');
       setLastFailedQuestion(trimmed);
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id && m.id !== draftId));
       setInput(trimmed);
     } finally {
       setSending(false);
@@ -733,7 +769,9 @@ function ChatWorkspaceInner() {
               ))
             )}
 
-            <AnimatePresence>{sending && <RetrievalThinkingCard />}</AnimatePresence>
+            <AnimatePresence>
+              {sending && !messages.some((m) => m.draft) && <RetrievalThinkingCard />}
+            </AnimatePresence>
 
             <div ref={bottomRef} />
           </div>

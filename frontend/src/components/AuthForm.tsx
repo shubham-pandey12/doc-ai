@@ -79,7 +79,10 @@ export function AuthForm({ mode }: AuthFormProps) {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      router.replace('/chat');
+      // Back to the page the session expired on (same-site paths only), else the chat.
+      const next = new URLSearchParams(window.location.search).get('next');
+      // Path and simple query only: no "//", backslashes or encoded slashes (no open redirect).
+      router.replace(next && /^\/(?!\/)[\w\-/]*(?:\?[\w\-=&]*)?$/.test(next) ? next : '/chat');
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Something went wrong');
     } finally {

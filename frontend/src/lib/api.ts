@@ -10,6 +10,14 @@ export class ApiError extends Error {
   }
 }
 
+/** A session that expired mid-use: go to sign-in (auth endpoints report their own errors). */
+function onUnauthorized(path: string, status: number): void {
+  if (status !== 401 || path.startsWith('/api/auth/') || typeof window === 'undefined') return;
+  if (!window.location.pathname.startsWith('/login')) {
+    window.location.href = `/login?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
+  }
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
   const headers: HeadersInit = {
@@ -41,6 +49,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     } catch {
       // Ignore JSON parse errors on error responses
     }
+    onUnauthorized(path, res.status);
     throw new ApiError(message, res.status);
   }
 
@@ -82,6 +91,7 @@ export async function apiStream<T>(path: string, body: unknown, handlers: Stream
     } catch {
       // Not JSON
     }
+    onUnauthorized(path, res.status);
     throw new ApiError(message, res.status);
   }
 

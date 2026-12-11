@@ -163,6 +163,11 @@ export function MessageCard({
       className="flex justify-start"
     >
       <article className="w-full overflow-hidden rounded-2xl border border-[var(--border-default)] border-t-2 border-t-[var(--accent)]/80 bg-[var(--bg-surface)] p-5 shadow-xs transition-shadow hover:shadow-sm sm:p-6">
+        {message.draft && (
+          <p className="mb-2 text-xs font-medium text-[var(--text-muted)]" role="status">
+            Draft — checking every sentence against your documents…
+          </p>
+        )}
         <MarkdownAnswer
           content={message.content}
           sourceMap={sourceMap}
@@ -170,7 +175,8 @@ export function MessageCard({
           onSelectCitation={(n) => onInspectCitation(message, n)}
         />
 
-        {/* Answer Footer */}
+        {/* Answer Footer (not for an unverified draft) */}
+        {!message.draft && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           {message.sources.length > 0 ? (
             <button
@@ -207,6 +213,7 @@ export function MessageCard({
             )}
           </button>
         </div>
+        )}
       </article>
     </motion.div>
   );

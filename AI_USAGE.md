@@ -59,3 +59,32 @@ The redesign was driven by the user's comprehensive ViralLens UI/UX Redesign bri
 - **Production Build:** `npm run build` passed cleanly (backend `tsc` + frontend `next build`, 0 TypeScript or ESLint errors).
 - **Browser Visual Verification:** Inspected `/`, `/login`, `/chat`, and `/documents` at `1440×900`, `390×844`, and `360×800`; verified computed Concept B CSS tokens, `Newsreader` + `Inter` typography, password visibility toggle, accessible `ConfirmModal` (`Escape` key), right-hand Source Inspector tabs, mobile slide-over drawer, zero app console errors, and zero horizontal overflow.
 - **Functional Regression Tests:** Executed automated end-to-end API checks covering signup, login, logout, 401 unauthorized rejection, document upload & embedding/indexing, identical re-upload (`unchanged: true`), atomic replacement (`replaced: true`), cross-user isolation (`404` on cross-user delete, 0 visible docs), grounded Q&A, refusal on unanswerable queries, and permanent deletion.
+
+---
+
+## 5. When the AI was wrong: the number check that let wrong totals through
+
+**Context.** The grounding guard drops any sentence whose numbers are not in its cited passage. That also dropped correct computed answers ("That is 4 companies", "a total of $1,450"), so Claude Code (the coding agent used for the RAG work) was asked to allow derived numbers.
+
+**What the AI did.** Its first version accepted a number if it could be *some* sum, count or difference of figures anywhere nearby. The tests it wrote all passed, because they only checked that correct derived answers were now accepted.
+
+**How it was caught.** We asked a second model (Codex) to review the change adversarially, then had independent agents reproduce every finding. The loose rule accepted wrong answers:
+- "Johnson and Johnson" counted as 2 items;
+- a $70 total accepted for a $40 meal plus unrelated figures;
+- partial sums of a list accepted as "the total";
+- a year gap ("4 years") accepted where the question was about awards;
+- counts taken across two different lists.
+
+For a product whose first rule is "a wrong answer is worse than no answer", this was a regression disguised as an improvement.
+
+**The fix.** Derivations became exact and position-based:
+- a total must equal the sum of *all* figures in the adjacent list (or earlier in the same paragraph);
+- a count is allowed only when the question asks for a count, and must equal the number of cited items in the adjacent list;
+- a duration must equal a date range in the cited passage;
+- a difference must be between the two figures in the same sentence.
+
+Each wrong-answer case from the review is now a regression test that must stay rejected (`backend/test/unit.test.ts`, "derived answers").
+
+**Lesson.** Tests written by the same agent that wrote the code tend to confirm its intent. For safety rules, write the *must-reject* cases first, and get a review from a model that did not write the change.
+
+A second, smaller example from the same work: the AI's first schema migration renamed the `documents` table before rebuilding it. SQLite then silently repointed the `chunks` foreign key at the renamed copy, which was dropped, so deleting a document stopped deleting its chunks. The existing tests started from fresh databases and missed it. An independent review caught it. The fix uses the safe rebuild order, adds a startup repair and an index-consistency sweep, and adds tests that migrate real old-format databases.

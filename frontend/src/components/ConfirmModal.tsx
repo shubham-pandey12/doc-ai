@@ -28,21 +28,50 @@ export function ConfirmModal({
   onCancel,
 }: ConfirmModalProps) {
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  /** The element that opened the dialog: focus goes back to it when the dialog closes. */
+  const openerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    openerRef.current = document.activeElement as HTMLElement | null;
     const timer = setTimeout(() => cancelBtnRef.current?.focus(), 20);
+    return () => {
+      clearTimeout(timer);
+      const opener = openerRef.current;
+      // The opener may be gone (a deleted row): then focus the page's main region instead of <body>.
+      setTimeout(() => {
+        if (opener?.isConnected) opener.focus();
+        else document.querySelector<HTMLElement>('main')?.focus({ preventScroll: true });
+      }, 0);
+    };
+  }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
     function handleKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape' && !loading) {
         onCancel();
+        return;
+      }
+      // Keep keyboard focus inside the dialog.
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusable = [...panelRef.current.querySelectorAll<HTMLElement>('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+        if (focusable.length === 0) return;
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const inside = panelRef.current.contains(document.activeElement);
+        if (e.shiftKey && (document.activeElement === first || !inside)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && (document.activeElement === last || !inside)) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     }
     window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      clearTimeout(timer);
-      window.removeEventListener('keydown', handleKeyDown);
-    };
+    return () => window.removeEventListener('keydown', handleKeyDown);
   }, [open, loading, onCancel]);
 
   return (
@@ -65,6 +94,7 @@ export function ConfirmModal({
         >
           <motion.div
             key="confirm-panel"
+            ref={panelRef}
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.96, y: 6 }}

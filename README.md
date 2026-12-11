@@ -1,10 +1,10 @@
 # ViralLens Docs
 
-Private, grounded AI document intelligence platform. Sign up, upload your own PDF, TXT, and Markdown documents, and ask natural-language questions with verifiable inline source citations. When your documents do not contain enough evidence, ViralLens Docs explicitly refuses rather than guessing.
+Ask questions about your own documents and get answers you can check. Every sentence cites the passage it came from; when the documents don't say, the app says so instead of guessing. A wrong answer is treated as worse than no answer.
 
 ---
 
-## Quick Start
+## Run it
 
 Requires **Node.js ≥ 22.13** and a Google Gemini API key (free: https://aistudio.google.com/apikey).
 
@@ -12,70 +12,79 @@ Requires **Node.js ≥ 22.13** and a Google Gemini API key (free: https://aistud
 npm start
 ```
 
-That one command installs dependencies, creates `.env` with a random JWT secret, asks for your Gemini key (or reads `GEMINI_API_KEY` from `.env`), builds both apps and starts them. Open **http://localhost:3000**. Both servers listen on this machine only (`127.0.0.1`). The first start also downloads two small local models (~110 MB) into `data/models`; answers work while they load.
+That one command installs dependencies, creates `.env` with a random JWT secret, asks for your Gemini key (or reads `GEMINI_API_KEY` from `.env`), builds both apps and starts them. Open **http://localhost:3000**, create an account, upload a file from `samples/`, and ask about it.
 
-For development with hot reload: `npm run dev` (needs `.env`; `npm start` creates it).
-
-No Docker or external database is required: data lives in `data/` (SQLite with `sqlite-vec` and `FTS5`, plus per-user uploaded files). An optional development login (`DEV_ADMIN_EMAIL` / `DEV_ADMIN_PASSWORD` in `.env`) is off unless both are set, and never active in production or on a non-local `HOST`.
-
-### Privacy
-
-- Files and the database stay on your machine (`data/`). Every query is scoped to the signed-in user.
-- **Document text is sent to Google Gemini**: all of it once, to create embeddings (and, unless `ENRICHMENT=off`, a summary and the questions each passage answers); for each question, the passages used to answer it. With `ANTHROPIC_API_KEY` set, answers are written by Claude instead.
-- Server logs contain counts and ids, never document text, answers or filenames.
-- Signup does not say whether an email is registered, but a refused signup (409) still implies it: an accepted limit of open signup.
-
-### Production Build & Evaluation
-
-```bash
-npm run build               # Compiles backend TypeScript and Next.js production bundle
-npm test                    # 47 unit + end-to-end tests, offline (no API keys or quota)
-npm run eval:retrieval      # Retrieval/routing metrics per question type over 6 document types (embeddings only)
-npm run eval                # Live RAG evaluation against the real AI providers (requires app running)
-```
+- Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
+- The first start downloads two small local models (roughly 100 MB) into `data/models`; answers work while they load (`/api/health` shows `starting`).
+- Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates).
+- Tests: `npm test` (110 unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
 
 ---
 
-## Implemented Functionality
+## How it works
 
-### Frontend (Next.js App Router + TypeScript + Tailwind CSS v4)
-Designed with **Google Stitch MCP** (`projects/10326272347858608033`, Concept B — *Premium AI Workspace*; see [DESIGN.md](DESIGN.md)):
+**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into chunks that keep their section path and pages (table chunks repeat their header row), embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. A cheap model also writes the questions each chunk answers ("enrichment", on by default; `ENRICHMENT=off` disables it), which helps with paraphrased questions.
 
-- **Landing Page (`/`):** Honest product overview, 3-pane workspace preview, architecture-accurate privacy & grounding principles, and direct Sign in / Get started / Open Workspace navigation.
-- **Authentication (`/login`, `/signup`):** Split desktop layout with value highlights, password visibility toggle, mode-appropriate placeholders, inline error alerts, friendly network-offline messaging, and collapsible Dev Login helper.
-- **3-Pane Chat Workspace (`/chat`):**
-  - *Left Sidebar (collapsible / mobile drawer):* Workspace navigation, Upload shortcut, `Active Context` ready-document scope checkboxes, user profile & sign out.
-  - *Center Grounded Q&A Canvas:* Full Markdown + GFM table rendering (`react-markdown` + `remark-gfm`), clickable inline `[n]` citation pills, copy answer button, suggested starter prompts, visually distinct `Insufficient Evidence` refusal cards with expandable closest passages, retryable error alerts, and accessible Clear Chat modal.
-  - *Right Contextual Inspector (collapsible / mobile drawer):* Segmented `Citations` / `Documents` tabs showing exact filename, section heading breadcrumb, page range, verbatim passage quote with copy button, and deleted-source notices.
-- **Document Library (`/documents`):** Drag-and-drop upload zone (`PDF`, `TXT`, `MD` up to 25 MB), search bar, status filter tabs (`All`, `Ready`, `Processing`, `Failed`), file-type badges, `"Ask in Chat"` scoped link (`/chat?doc=<id>`), Retry failed ingestion, Replace & Delete confirmation modals (replacing `window.confirm`), and toast notifications surfacing `replaced` and `unchanged` upload outcomes.
-- **Responsive Design:** Verified across Desktop (`1440px`), Mobile (`390px`), and Small Mobile (`360px`) with slide-over drawers and zero horizontal overflow.
+**Ask.** A rule-based router decides how to handle the question (greeting, question about your library, summary, comparison, count/list, lookup); it never decides the answer.
+- If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
+- Otherwise hybrid search (vectors + keywords + indexed questions, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
+- One streamed LLM call writes the answer from the passages, which are wrapped as untrusted evidence. The draft streams to the screen; then the **grounding guard** checks it and the verified answer replaces the draft.
 
-### Backend (Express + TypeScript + SQLite)
-- **Durable Ingestion Queue:** SQLite-backed worker with exponential backoff retries, layout-aware PDF extraction (preserving headings and repeating table headers across row-group chunks), and Gemini embeddings.
-- **Understands the question, not just its words:** rule-based intent routing (greetings and "what documents do I have?" need no LLM; summaries read the document's opening; comparisons search each item), hybrid retrieval (per-user `sqlite-vec` KNN + `FTS5` BM25 + KNN over questions indexed at upload, fused via RRF), a **local reranker** for ordering, and **one streamed LLM call** that decides whether the passages answer the question. Off-topic questions are refused without any LLM call.
-- **Upload-time enrichment:** a cheap LLM (its own quota) writes each document's profile and the questions each chunk answers, in everyday words, so "college" finds "Institute of Technology" in any kind of document.
-- **Grounding:** untrusted `<evidence>` prompting, a guard that verifies citations and numbers, and a local NLI **claim verifier** that removes sentences their source contradicts.
-- **Privacy, Replacement & Deletion:** Strict `user_id` scoping across DB, vector index, keyword index, and filesystem; atomic same-filename replacement; permanent deletion with saved chat citation scrubbing.
+**The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
+- sentences without a valid citation (only a short "not mentioned" note may stand alone);
+- numbers that are not in the cited passage, unless derived exactly: a total equal to the sum of the listed figures, a count equal to the listed cited items (only for count questions), a difference of two stated figures, a duration equal to a date range in the cited passage ("Jan 2023 – Present" → 3 years 11 months);
+- sentences that a local NLI model finds contradicted by their source.
+If anything is removed, the answer says so. If nothing survives, the answer is "I couldn't find this in your documents".
 
----
+**Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
-## Known Limitations & Planned Improvements
+**Delete.** Deleting a document removes its chunks, vectors and keywords (cascade + triggers), the stored file (failures are retried), and every chat answer that used it together with its question. SQLite `secure_delete`, FTS5 secure-delete and a WAL checkpoint make sure the text is not left in the database file. An answer being written while its document is deleted, or while history is cleared, is not saved.
 
-These constraints reflect the current backend architecture and are intentionally not faked in the UI:
-
-- **Single Conversation Thread:** Backend stores one chronological chat history per user (`GET/DELETE /api/chat/history`). Multi-conversation threads are a planned improvement.
-- **Draft-then-verified streaming:** answers stream as a draft; the grounding guard runs on the complete text and the verified final answer replaces the draft (sentence-level streaming verification is a possible improvement).
-- **Binary Processing Status:** Ingestion reports `processing`, `ready`, or `failed` without percentage progress.
-- **Atomic Replace (No Version Rollback):** Re-uploading the same filename replaces the previous version immediately without keeping historical snapshots.
-- **No OCR / DOCX Support:** Scanned image-only PDFs are detected and rejected with a clear message; only PDF, TXT, and Markdown are supported.
-- **Free-tier quotas:** about 20 answers per model per day and 1,000 embeddings per day. The backend fails fast with a clear "usage limit" message, uploads wait for the quota instead of failing, and the UI keeps the question with a one-click `Retry`.
+**Privacy.** Every query is scoped by user id (database, vector partition, keyword index, files). Server logs contain counts and ids, never document text, answers or filenames.
 
 ---
 
-## Documentation Index
+## Decisions and trade-offs
 
-- [ARCHITECTURE.md](ARCHITECTURE.md) — Backend RAG architecture, data model, API contracts, and scale path.
-- [UI_AUDIT.md](UI_AUDIT.md) — Pre-redesign UI/UX audit and backend capability inventory.
-- [DESIGN.md](DESIGN.md) — Approved Google Stitch Concept B design system and tokens.
-- [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) — Phased implementation checklist.
-- [AI_USAGE.md](AI_USAGE.md) — AI tools, Stitch project references, genuine AI mistakes caught, and verification results.
+| Decision | Why | Cost |
+|---|---|---|
+| SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
+| Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | An unrelated question in a small library costs one LLM call (the model then refuses) |
+| Rule-based intent routing | Free, instant, testable; a wrong guess only changes how much is retrieved | Unusual phrasings fall back to plain lookup |
+| Verify after generation (draft → verified answer) | The guard needs the whole answer; showing the draft keeps it responsive | The draft can show a sentence the verified answer removes; the UI labels the draft |
+| Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
+| Local reranker and NLI verifier (ONNX, CPU) | No API cost or quota, no document text leaves the machine for them | A one-time model download (roughly 100 MB) and some CPU time per question |
+| Gemini for embeddings and answers (Claude optional for answers) | Free tier is enough to try the app | Document text is sent to Google (see Privacy); free-tier daily limits |
+| Local run, no deployment | A hosted backend would cost money for a take-home | Reviewers run it themselves |
+
+---
+
+## What we didn't build, and why
+
+- **OCR for scanned PDFs.** Detected and refused with a clear message. OCR adds a large dependency and its errors would undermine "wrong answer is worse than none".
+- **Full table reconstruction** (merged cells, multi-page tables with changing columns, complex multi-column layouts). We handle header-repeating tables and simple two-column pages; the rest is read as text in reading order.
+- **Bounded-memory extraction for very large PDFs.** Files are capped at 25 MB; a whole PDF's text is held in memory while it is indexed.
+- **Multiple conversations, version history.** One chat history per user; only the latest version of a file is kept.
+- **Server-side session revocation.** Sessions are signed cookies valid for 7 days; logging out clears the cookie but does not revoke a copied token.
+- **Deployment and CI.** Not needed for a local take-home, and hosting costs money.
+
+---
+
+## Biggest risks
+
+1. **A wrong answer that passes the guard.** The guard checks citations and numbers, and the verifier catches contradictions, but a sentence can cite a real passage and still misread it (wrong person, wrong year, wrong condition). The citation is always shown so the reader can check.
+2. **Untrusted documents.** Document text is passed as evidence, never as instructions, and answers render without remote images or unsafe links; a cleverly written document can still bias how the model words an answer.
+3. **Retrieval misses in large libraries.** Above 24k characters, search decides what the model sees; a fact phrased very differently from the question can be missed and the answer will be "not found" (`npm run eval:retrieval` with `WHOLE_CONTEXT_MAX_CHARS=0`, December 2026: 98% recall on 54 answerable questions over the six sample documents; the one miss is a paraphrase).
+4. **Third-party AI.** Document text goes to Google Gemini (embeddings, answers, and enrichment unless `ENRICHMENT=off`). Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
+5. **Single-machine data.** `data/` holds everything; there is no backup.
+
+---
+
+## Project map
+
+- `backend/src/ingest` — extraction, chunking, embedding, enrichment, durable queue.
+- `backend/src/chat` — intent routing, retrieval, reranker, grounding guard, verifier.
+- `backend/src/routes` — auth, documents, chat (JSON and streaming).
+- `frontend/src` — Next.js app: library, chat with citations and source inspector.
+- `eval/` — question set and retrieval eval. `samples/` — test documents.
+- [CLAUDE.md](CLAUDE.md) — how AI coding agents should work in this repo. [AI_USAGE.md](AI_USAGE.md) — how AI was used, including where it was wrong. [ARCHITECTURE.md](ARCHITECTURE.md) — data model and API.

@@ -176,6 +176,25 @@ export function MarkdownAnswer({
           h3: ({ children }) => <h3>{wrap(children)}</h3>,
           strong: ({ children }) => <strong>{wrap(children)}</strong>,
           em: ({ children }) => <em>{wrap(children)}</em>,
+          // Answers repeat document text, which may be hostile: never load a remote image
+          // (it would leak that the answer was viewed), and open links safely, showing their domain.
+          img: ({ alt }) => <span className="text-[var(--text-muted)]">[image{alt ? `: ${alt}` : ''} not loaded]</span>,
+          a: ({ href, children }) => {
+            let host = '';
+            try {
+              const url = new URL(href ?? '', 'http://invalid.local');
+              if (!['http:', 'https:', 'mailto:'].includes(url.protocol)) return <span>{children}</span>;
+              host = url.host;
+            } catch {
+              return <span>{children}</span>;
+            }
+            return (
+              <a href={href} target="_blank" rel="noopener noreferrer nofollow">
+                {children}
+                {host && host !== 'invalid.local' && <span className="ml-1 text-xs text-[var(--text-muted)]">({host})</span>}
+              </a>
+            );
+          },
           table: ({ children }) => (
             <div className="my-3 w-full overflow-x-auto rounded-lg">
               <table>{children}</table>

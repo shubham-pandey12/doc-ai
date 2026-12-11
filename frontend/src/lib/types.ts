@@ -34,4 +34,6 @@ export interface ChatMessage {
   notFound: boolean;
   closestMatches?: CitationSource[];
   createdAt?: number;
+  /** Streaming draft, not yet verified: replaced by the final answer. */
+  draft?: boolean;
 }
