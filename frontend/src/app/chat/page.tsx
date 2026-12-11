@@ -757,7 +757,7 @@ function ChatWorkspaceInner() {
                 </div>
               </motion.div>
             ) : (
-              messages.map((msg) => (
+              messages.map((msg, idx) => (
                 <MessageCard
                   key={msg.id}
                   message={msg}
@@ -765,6 +765,8 @@ function ChatWorkspaceInner() {
                   activeCitation={activeCitation}
                   onInspectCitation={handleInspectCitation}
                   onOpenSources={handleOpenSources}
+                  onAskFollowUp={idx === messages.length - 1 ? (q) => void submitQuestion(q) : undefined}
+                  busy={sending}
                 />
               ))
             )}

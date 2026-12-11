@@ -305,7 +305,11 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
   }
   // Like a real model, refuse when no line shares a word with the question.
   if (best && best.score === 0) best = undefined;
-  const answer = best ? `${best.l.replace(/[.\s]+$/, '')} [${best.id}].` : "I couldn't find this in your documents.";
+  // Like a real model, may suggest a next question: here, a question line the evidence itself contains.
+  const next = best ? candidates.find((c) => c.l !== best!.l && /\?\s*$/.test(c.l))?.l.trim() : undefined;
+  const answer = best
+    ? `${best.l.replace(/[.\s]+$/, '')} [${best.id}].${next ? `\n\nFollow-up questions:\n- ${next}` : ''}`
+    : "I couldn't find this in your documents.";
   for (const word of answer.split(/(?<= )/)) {
     if (signal.aborted) throw abortError(signal);
     await new Promise((r) => setTimeout(r, 2));

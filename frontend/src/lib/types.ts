@@ -33,6 +33,8 @@ export interface ChatMessage {
   sources: CitationSource[];
   notFound: boolean;
   closestMatches?: CitationSource[];
+  /** Suggested next questions the documents can answer. */
+  followUps?: string[];
   createdAt?: number;
   /** Streaming draft, not yet verified: replaced by the final answer. */
   draft?: boolean;

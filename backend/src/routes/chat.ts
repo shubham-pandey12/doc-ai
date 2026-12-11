@@ -36,6 +36,8 @@ export interface AssistantMessage {
   sources: CitationSource[];
   notFound: boolean;
   closestMatches?: CitationSource[];
+  /** Suggested next questions the documents can answer. */
+  followUps?: string[];
   createdAt: number;
 }
 
@@ -175,6 +177,7 @@ async function answerTurn(
 
   let content = NOT_FOUND_MESSAGE;
   let sources: CitationSource[] = [];
+  let followUps: string[] = [];
   let notFound = true;
   let llmCalls = 0;
   let retrieval: Awaited<ReturnType<typeof retrievePassages>> | null = null;
@@ -191,9 +194,16 @@ async function answerTurn(
         ...options,
         mode: intent.kind === 'wholedoc' ? 'summary' : 'answer',
       });
-      ({ content, sources, notFound } = answer);
-      // Only where completeness matters: an answer that is a list, or a count.
-      const isListOrCount = /^\s*(?:[-*•]|\d+[.)])\s/m.test(content) || /\b(?:how many|number of|in total|total)\b/i.test(question);
+      ({ content, sources, notFound, followUps } = answer);
+      // Only where completeness matters: an answer that is a list, or a figure it counted or added up.
+      // A figure copied from a passage ("18 days") is complete as stated, however long the documents.
+      // A count question still gets the note unless its figure was copied whole from a stated value
+      // with a unit ("18 days"): a count the model made of items it saw may look copied by chance.
+      const statedMeasure = /\*{0,2}\d[\d,.]*\*{0,2}\s*(?:days?|weeks?|months?|years?|hours?|%|percent)\b/i.test(content);
+      const isListOrCount =
+        /^\s*(?:[-*•]|\d+[.)])\s/m.test(content) ||
+        Boolean(answer.derived) ||
+        (/\b(?:how many|number of|in total|total)\b/i.test(question) && !statedMeasure);
       if (!notFound && retrieval.coverage === 'partial' && isListOrCount) {
         content +=
           '\n\n_This may not include every item: the documents are long, so only the most relevant sections were read. Select a single document, or ask about one section, for a complete count._';
@@ -213,9 +223,15 @@ async function answerTurn(
     sources,
     notFound,
     ...(closestMatches ? { closestMatches } : {}),
+    ...(followUps.length > 0 ? { followUps } : {}),
     createdAt: now + 1,
   };
-  const payload: StoredCitationsPayload = { sources, notFound, ...(closestMatches ? { closestMatches } : {}) };
+  const payload: StoredCitationsPayload = {
+    sources,
+    notFound,
+    ...(closestMatches ? { closestMatches } : {}),
+    ...(followUps.length > 0 ? { followUps } : {}),
+  };
 
   withTransaction(() => {
     // A document this answer used may have been deleted or replaced while it was being written,
@@ -392,6 +408,7 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
         sources: parsed.sources,
         notFound: parsed.notFound,
         ...(parsed.closestMatches ? { closestMatches: parsed.closestMatches } : {}),
+        ...(parsed.followUps ? { followUps: parsed.followUps } : {}),
         createdAt: row.created_at,
       };
     });

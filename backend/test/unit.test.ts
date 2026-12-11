@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { enforceGrounding, splitSentences } from '../src/chat/answer.js';
+import { enforceGrounding, extractFollowUps, splitSentences } from '../src/chat/answer.js';
 import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
@@ -674,5 +674,92 @@ describe('Phase 6 review: no false claim rides on a correct figure', () => {
     assert.doesNotMatch(ask('She is currently at Acme since 2026 [1].', [passage('Acme 2019 - 2021.')]), /2026/);
     assert.doesNotMatch(ask('Currently, 12 people work there, as of December 11, 2026 [1].', [passage('People work there.')]), /12 people/);
     assert.match(ask('Acme: 2019 – 2026, currently [1].', [passage('Acme 2019 - present.')]), /2026/);
+  });
+});
+
+describe('versions in effect', () => {
+  const today = new Date('2026-12-11T12:00:00Z');
+  const rev1 = passage('Employee Handbook Revision 1, effective January 1, 2026. Employees get 18 days of annual leave.');
+  const rev2 = passage('Employee Handbook Revision 2, effective 1 January 2027. Employees get 24 days of annual leave.');
+  const ask = (raw: string, p: RetrievedPassage[]) => enforceGrounding(raw, p, { today }).content;
+
+  it('keeps "currently" for a version already in effect', () => {
+    assert.match(ask('You currently get **18 days** of annual leave [1].', [rev1, rev2]), /18 days/);
+  });
+  it('rejects calling a version that takes effect later "current"', () => {
+    assert.doesNotMatch(ask('You currently get **24 days** of annual leave [2].', [rev1, rev2]), /24 days/);
+    assert.doesNotMatch(ask('Employees now get 24 days of annual leave [2].', [rev1, rev2]), /24 days/);
+    assert.doesNotMatch(ask('The handbook in effect gives 24 days of annual leave [2].', [rev1, rev2]), /24 days/);
+  });
+  it('keeps a future version stated as future', () => {
+    assert.match(ask('From 1 January 2027, employees get 24 days of annual leave [2].', [rev1, rev2]), /24 days/);
+  });
+  it('rejects a future version stated in the present tense without saying when it starts', () => {
+    assert.doesNotMatch(ask('You get **24 days** of annual leave [2].', [rev1, rev2]), /24 days/);
+    assert.match(ask('Under Revision 2, effective 1 January 2027, you will get 24 days of annual leave [2].', [rev1, rev2]), /24 days/);
+  });
+  it('accepts the present tense when the question asks about the updated version', () => {
+    const notice = passage('Employee Handbook Revision 2, effective 1 January 2027. Confirmed employees must serve a notice period of 45 days.');
+    const say = 'Confirmed employees must serve a notice period of **45 days** [1].';
+    assert.match(enforceGrounding(say, [notice], { today, question: 'What is the notice period in the updated handbook?' }).content, /45 days/);
+    assert.doesNotMatch(enforceGrounding(say, [notice], { today, question: 'What is the notice period?' }).content, /45 days/);
+    assert.doesNotMatch(enforceGrounding('The notice period is currently 45 days [1].', [notice], { today, question: 'What is the notice period in the updated handbook?' }).content, /45 days/);
+  });
+  it('reads "with effect from" and "comes into force"', () => {
+    const wef = passage('This policy applies with effect from 1 March 2027. Employees get 30 days of annual leave.');
+    assert.doesNotMatch(ask('Employees get 30 days of annual leave [1].', [wef]), /30 days/);
+  });
+  it('reads ISO effective dates', () => {
+    const iso = passage('Revision 3, effective from 2027-06-01. Employees get 30 days of annual leave.');
+    assert.doesNotMatch(ask('Employees currently get 30 days of annual leave [1].', [iso]), /30 days/);
+  });
+});
+
+describe('follow-up suggestions', () => {
+  const docs = [
+    passage('Employees get 18 days of annual leave. Unused leave may be carried forward to the next year. Leave encashment is allowed on resignation.'),
+  ];
+  const q = 'How many annual leaves do I get?';
+
+  it('splits suggestions off the answer and keeps grounded ones', () => {
+    const r = extractFollowUps('You get 18 days [1].\n\nFollow-up questions:\n- Can I carry forward unused leave?\n- Is leave encashment allowed?', docs, q);
+    assert.equal(r.answer.trim(), 'You get 18 days [1].');
+    assert.deepEqual(r.followUps, ['Can I carry forward unused leave?', 'Is leave encashment allowed?']);
+  });
+  it('drops suggestions about things the documents never mention', () => {
+    const r = extractFollowUps('You get 18 days [1].\nFollow-up questions:\n- What is the stock option vesting schedule?', docs, q);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('drops suggestions that carry a figure, a citation or markup', () => {
+    const r = extractFollowUps(
+      'You get 18 days [1].\n**You could also ask:**\n- Can I carry forward 30 days of leave?\n- Is leave encashment allowed [1]?\n- Can I [carry forward](http://x) leave?\n- Unused leave carried forward',
+      docs,
+      q,
+    );
+    assert.deepEqual(r.followUps, []);
+  });
+  it('never repeats the question, and keeps at most three', () => {
+    const r = extractFollowUps(
+      'A [1].\nFollow-up questions:\n- How many annual leaves do I get?\n- Can I carry forward unused leave?\n- Is leave encashment allowed?\n- When is leave encashment allowed?\n- Can unused annual leave be carried forward?',
+      docs,
+      q,
+    );
+    assert.equal(r.followUps.length, 3);
+    assert.ok(!r.followUps.includes(q));
+  });
+  it('rejects questions that assert a premise', () => {
+    const r = extractFollowUps('A [1].\nFollow-up questions:\n- Why is leave encashment allowed on resignation?\n- Since unused leave is carried forward, is encashment allowed?', docs, q);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('ignores a heading that is not followed only by a list of questions', () => {
+    const raw = 'You get 18 days [1].\nFollow-up questions:\nUnused leave may be carried forward [1].';
+    const r = extractFollowUps(raw, docs, q);
+    assert.equal(r.answer, raw);
+    assert.deepEqual(r.followUps, []);
+  });
+  it('leaves an answer without suggestions untouched', () => {
+    const r = extractFollowUps('You get 18 days [1].', docs, q);
+    assert.equal(r.answer, 'You get 18 days [1].');
+    assert.deepEqual(r.followUps, []);
   });
 });

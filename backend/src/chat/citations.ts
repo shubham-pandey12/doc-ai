@@ -18,6 +18,8 @@ export interface StoredCitationsPayload {
   sources: CitationSource[];
   notFound: boolean;
   closestMatches?: CitationSource[];
+  /** Suggested next questions; written from the cited documents, so removed when one is replaced. */
+  followUps?: string[];
 }
 
 export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
@@ -33,6 +35,7 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
       notFound: Boolean(parsed.notFound),
       closestMatches: Array.isArray(parsed.closestMatches) ? parsed.closestMatches : undefined,
+      followUps: Array.isArray(parsed.followUps) ? parsed.followUps.filter((q): q is string => typeof q === 'string') : undefined,
     };
   } catch {
     return { sources: [], notFound: false };
@@ -107,6 +110,7 @@ export function scrubDocumentCitations(userId: string, documentId: string): void
 
     scrubList(payload.sources);
     scrubList(payload.closestMatches);
+    if (changed && payload.followUps && payload.sources.some((s) => s.documentId === documentId)) delete payload.followUps;
 
     if (changed) {
       updateStmt.run(JSON.stringify(payload), row.id, userId);

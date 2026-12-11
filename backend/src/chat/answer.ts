@@ -21,12 +21,28 @@ const SYSTEM_PROMPT = [
   '   "years between two dates"): you MAY count, add or subtract items and figures the evidence states. First list',
   '   every item or figure you used, each with its citation, then give the result in a sentence citing the same',
   '   passages, e.g. "That is 2 companies [1]." Read ALL passages first: one list can be spread over several.',
-  '   For any other question, do not add a count or total.',
+  '   For any other question, do not add a count or total. If the evidence states the figure asked for, just give it.',
   '3. End EVERY sentence that states a fact with its citation, e.g. [1] or [2][3]. A sentence without a citation will be deleted.',
   `4. Only if no part of the question is answered by the evidence, reply exactly: "${NOT_FOUND_MESSAGE}"`,
-  '5. If the evidence only partly answers it, answer that part and say what is missing.',
+  '5. If the evidence only partly answers it, answer that part and say plainly what is missing.',
   '6. If passages disagree, say so and cite each side.',
-  '7. Copy figures, dates and names exactly as written. Be concise; use short bullet lists for multiple items.',
+  '7. Copy figures, dates and names exactly as written.',
+  '8. Keep every condition the passage attaches to a fact (who it applies to, probation, grade, tenure, "up to").',
+  '',
+  'Style: you are a friendly, helpful chat assistant talking to the person who asked.',
+  '- Start with the direct answer in one sentence, the key figure in **bold**. No preamble such as',
+  '  "Based on the available documents": the citations already show the source.',
+  '- Speak to the reader ("You get **18 days** of annual leave a year [1].") and name things plainly.',
+  '  Never use stock phrases such as "the standard entitlement or limit for".',
+  '- Versions (revisions, policies with effective dates): unless the question names a version, first give the one',
+  '  in effect on <today>, in its own sentence, then any later one in a separate sentence that says when it starts',
+  '  ("From 1 January 2027, this goes up to **24 days** [2]."). Never say "currently", "now" or "in effect" about a',
+  '  version whose effective date is after <today>. If the question names a version ("updated", "new"), answer for it',
+  '  and mention its effective date.',
+  '- Short: one to three sentences for a simple fact; bullets only for real lists of several items.',
+  '- Optionally, after the answer, add a line "Follow-up questions:" and one to three bullets the reader might ask',
+  '  next that these passages can answer. Each is a short question ending in "?", with no figures and no citations.',
+  '  Skip this when nothing useful fits.',
 ].join('\n');
 
 export interface HistoryTurn {
@@ -40,6 +56,10 @@ export interface GroundedAnswer {
   notFound: boolean;
   /** Sentences removed by the grounding checks (logged, useful for evaluation). */
   dropped: string[];
+  /** Suggested next questions, checked against the passages (empty when none fit). */
+  followUps: string[];
+  /** The answer states a figure it computed (a count, total or duration), not one copied from a passage. */
+  derived?: boolean;
 }
 
 const escapeEvidence = escapeXml;
@@ -474,6 +494,7 @@ export function derivedNumbers(sentence: string, ownFigures: Figure[], ctx: Deri
 export function enforceGrounding(raw: string, passages: RetrievedPassage[], options: GroundingOptions = {}) {
   const dropped: string[] = [];
   const cited = new Set<number>();
+  let anyDerived = false;
   const passageNumbers = passages.map(
     (p) => new Set(numbersIn([p.text, p.headingPath, p.filename, pageLabel(p)].join(' '))),
   );
@@ -527,13 +548,21 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
       if (numbers.length === 0 && (/:$/.test(plain) || pureNote)) return sentence;
       return null;
     }
+    let computed = false;
     if (options.contradicted?.has(plain)) return null;
+    // "Currently 24 days" citing a revision that takes effect next year is a wrong answer.
+    // A version not yet in effect may only be stated as future: the sentence must say when it starts.
+    if (valid.some((id) => notYetInEffect(passages[id - 1]!, options.today ?? new Date()))) {
+      // The question asking about the newer version ("in the updated handbook") frames it already.
+      if (CURRENT_CLAIM.test(plain) || !(FUTURE_MARKER.test(plain) || NEWER_VERSION.test(question))) return null;
+    }
     const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
     if (unverified.length > 0) {
       const own = confirmed(plain);
       const citedText = valid.map((id) => passages[id - 1]!.text).join('\n');
       const derived = derivedNumbers(plain, own, { ...ctx, citedText, today: options.today });
       if (unverified.some((n) => !derived.has(n))) return null;
+      computed = true;
       // The computed figure was checked exactly; the rest of the sentence still needs support
       // ("That is 3 companies" is fine; "3 companies, and he was CEO at each" is not).
       // One naming word ("total cost", "together") may describe the figure; a second unsupported word is a claim.
@@ -543,6 +572,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
       return null;
     }
     valid.forEach((n) => cited.add(n));
+    if (computed) anyDerived = true;
     return sentence.replace(CITATION, (m, n: string) => (valid.includes(Number(n)) ? m : ''));
   };
 
@@ -604,7 +634,74 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   }
 
   const content = result.join('\n').replace(/\n{3,}/g, '\n\n').trim();
-  return { content, dropped, cited };
+  return { content, dropped, cited, derived: anyDerived };
+}
+
+/** A sentence that says something holds today ("currently", "now", "in effect"). */
+const CURRENT_CLAIM = /\b(?:currently|right now|now|at present|presently|in effect|in force|as of today|today)\b/i;
+/** The sentence places a fact in the future ("from 1 January 2027", "will", "effective …"). */
+const FUTURE_MARKER = /\b(?:from|starting|starts|will|effective|with effect|comes? into (?:force|effect)|takes? effect|once|after|beginning)\b/i;
+/** The question asks about the newer version itself. */
+const NEWER_VERSION = /\b(?:updated|new|newer|newest|latest|revised|upcoming|next|future|amended)\b/i;
+const MONTHS_FULL = 'jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?';
+const EFFECTIVE_DATE = new RegExp(
+  String.raw`\b(?:effective(?:\s+(?:from|on|as\s+of|date))?|with\s+effect\s+from|comes?\s+into\s+(?:force|effect)\s+on|takes?\s+effect\s+(?:from|on)|applies\s+from)\s*[:\-–]?\s*` +
+    String.raw`(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)?\s+(${MONTHS_FULL})\.?,?\s+(\d{4})|(${MONTHS_FULL})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4}))`,
+  'gi',
+);
+
+/** Effective dates a text states ("effective January 1, 2027", "effective from 2027-06-01"), as UTC days. */
+export function effectiveDates(text: string): Date[] {
+  const month = (m: string) => MONTH_NAMES.indexOf(m.slice(0, 3).toLowerCase());
+  const out: Date[] = [];
+  for (const m of text.matchAll(EFFECTIVE_DATE)) {
+    const [y, mo, d] = m[1] ? [+m[1], +m[2]! - 1, +m[3]!] : m[4] ? [+m[6]!, month(m[5]!), +m[4]] : [+m[9]!, month(m[7]!), +m[8]!];
+    if (mo >= 0 && mo < 12 && d >= 1 && d <= 31) out.push(new Date(Date.UTC(y, mo, d)));
+  }
+  return out;
+}
+
+/** The passage states effective dates and all of them are after today. Without a date, nothing is decided. */
+function notYetInEffect(p: RetrievedPassage, today: Date): boolean {
+  const dates = effectiveDates(`${p.filename} ${p.headingPath} ${p.text}`);
+  const day = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return dates.length > 0 && dates.every((d) => d.getTime() > day);
+}
+
+const FOLLOW_UP_HEADING = /^\s*(?:[*_]{1,2})?\s*(?:follow[- ]up questions?|you (?:could|might|may) also ask)\s*:?\s*(?:[*_]{1,2})?\s*:?\s*$/i;
+const MAX_FOLLOW_UPS = 3;
+const OPEN_QUESTION = /^(?:what|which|how|when|where|who|is|are|can|could|do|does|may|will|should|am)\b/i;
+const PREMISE = /^why\b|,|\b(?:since|because|given that|as|after|even though|although|still|again|also|too)\b/i;
+
+/**
+ * Splits the model's suggested next questions off its answer. A suggestion is kept only if it is a
+ * short plain question, states no figure (it is never checked as a claim, so it may not carry one),
+ * and its topic is in the passages (most of its content words are there), so following it up leads
+ * to an answer rather than a dead end. Everything after the heading is never shown as answer text.
+ */
+export function extractFollowUps(raw: string, passages: RetrievedPassage[], question: string): { answer: string; followUps: string[] } {
+  const lines = raw.split('\n');
+  const at = lines.findIndex((l) => FOLLOW_UP_HEADING.test(l));
+  if (at < 0) return { answer: raw, followUps: [] };
+  // Only a closing block of list items counts; otherwise the "heading" is answer text and stays.
+  if (!lines.slice(at + 1).every((l) => !l.trim() || LIST_ITEM.test(l))) return { answer: raw, followUps: [] };
+  const source = passages.map((p) => `${p.headingPath} ${p.text}`).join('\n');
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const seen = new Set([norm(question)]);
+  const followUps: string[] = [];
+  for (const line of lines.slice(at + 1)) {
+    const q = line.replace(LIST_ITEM, '').trim();
+    if (!q) continue;
+    if (!/\?$/.test(q) || q.length > 140 || /[\d[\]<>*_`|#()]|https?:|www\./i.test(q)) continue;
+    // An open question only: a "why" or "since/because/given that" question asserts a premise nobody checked.
+    if (!OPEN_QUESTION.test(q) || PREMISE.test(q)) continue;
+    const words = contentWords(q);
+    if (words.length === 0 || !wordsSupported(q, source) || seen.has(norm(q))) continue;
+    seen.add(norm(q));
+    followUps.push(q);
+    if (followUps.length === MAX_FOLLOW_UPS) break;
+  }
+  return { answer: lines.slice(0, at).join('\n').trimEnd(), followUps };
 }
 
 /** Room for long lists (every skill, every row); a cut-off answer is marked as such. */
@@ -670,8 +767,13 @@ export async function generateGroundedAnswer(
   raw = raw.trim();
   // Only a reply that is entirely the refusal counts as "not found"; partial answers go through the guard.
   if (raw.replace(/[*_"'.\s]/g, '') === NOT_FOUND_MESSAGE.replace(/[*_"'.\s]/g, '')) {
-    return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped: [] };
+    return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped: [], followUps: [] };
   }
+  // Suggested next questions are split off first: they are never part of the checked answer text.
+  const split = extractFollowUps(raw, passages, question);
+  raw = split.answer;
+  // Each suggestion must be answerable from a passage the answer cites: deleting any document that
+  // vouched for it then removes the whole message (see purgeDocumentFromHistory).
 
   // Sentences a cited passage clearly contradicts are removed along with the other grounding checks.
   // The verifier checks the answer as the reader will see it, inherited citations included.
@@ -681,10 +783,10 @@ export async function generateGroundedAnswer(
   const entailed = new Set(claims.filter((_, i) => verdicts?.[i]?.entailed).map((c) => c.sentence));
   if (contradicted.size > 0) console.warn(`[answer] verifier removed ${contradicted.size} contradicted sentence(s)`);
 
-  const { content, dropped, cited } = enforceGrounding(raw, passages, { contradicted, entailed, question });
+  const { content, dropped, cited, derived } = enforceGrounding(raw, passages, { contradicted, entailed, question });
   if (dropped.length > 0) console.warn(`[answer] grounding guard removed ${dropped.length} unsupported sentence(s)`);
   if (cited.size === 0) {
-    return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped };
+    return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped, followUps: [] };
   }
 
   // Never hide that something was removed: the reader should know the answer may be incomplete.
@@ -711,5 +813,9 @@ export async function generateGroundedAnswer(
       };
     });
 
-  return { content: finalContent, sources, notFound: false, dropped };
+  return { content: finalContent, sources, notFound: false, dropped, followUps: extractFollowUps(
+    ['Follow-up questions:', ...split.followUps.map((q) => `- ${q}`)].join('\n'),
+    [...cited].map((n) => passages[n - 1]!),
+    question,
+  ).followUps, derived };
 }

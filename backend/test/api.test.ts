@@ -242,6 +242,29 @@ describe('chat API (end to end)', () => {
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-policy.pdf');
   });
 
+  it('suggests grounded follow-up questions, kept with the answer and gone with its document', async () => {
+    const doc = Buffer.from(
+      'Leave Handbook\nEmployees get 18 days of annual leave each year.\nCan unused annual leave be carried forward?\n' +
+        'Unused annual leave can be carried forward to the next year.\nWhat is the vesting schedule for stock options?\n',
+    );
+    const up = await alice.upload('leave-handbook.txt', doc);
+    assert.equal(up.status, 201);
+    await alice.waitReady();
+    const r = await alice.ask('How many days of annual leave do employees get each year?');
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.match(r.body.message.content, /18 days/);
+    assert.doesNotMatch(r.body.message.content, /Follow-up questions/, 'suggestions are not part of the answer text');
+    assert.doesNotMatch(r.body.message.content, /may not include every item/, 'a stated figure needs no completeness note');
+    assert.deepEqual(r.body.message.followUps, ['Can unused annual leave be carried forward?']);
+    const hist = await alice.json('GET', '/api/chat/history');
+    const saved = hist.body.messages.find((m: { id: string }) => m.id === r.body.message.id);
+    assert.deepEqual(saved.followUps, r.body.message.followUps);
+
+    assert.equal((await alice.json('DELETE', `/api/documents/${up.body.document.id}`)).status, 200);
+    const after = await alice.json('GET', '/api/chat/history');
+    assert.ok(!after.body.messages.some((m: { id: string }) => m.id === r.body.message.id), 'deleting the document removes the answer and its suggestions');
+  });
+
   it('a re-uploaded file replaces the old version', async () => {
     const v1 = Buffer.from('Pricing Sheet\nThe Enterprise plan costs $4,800 per year.\n');
     const v2 = Buffer.from('Pricing Sheet\nThe Enterprise plan costs $6,250 per year.\n');
