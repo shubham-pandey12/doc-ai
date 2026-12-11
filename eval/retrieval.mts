@@ -140,7 +140,7 @@ for (const c of spec.cases) {
 
 const pct = (a: number, b: number) => (b === 0 ? '   -' : `${Math.round((100 * a) / b)}%`.padStart(4));
 console.log('type        n  recall  MRR   refused(bad)  passed-to-LLM  routed');
-const total = { n: 0, ans: 0, recall: 0, refused: 0, ref: 0, passed: 0 };
+const total = { n: 0, ans: 0, recall: 0, rr: 0, refused: 0, ref: 0, passed: 0, routed: 0, routable: 0 };
 for (const r of rows.values()) {
   const answerable = r.type === 'refuse' || r.type === 'meta' || r.type === 'chat' ? 0 : r.n;
   const refusable = r.type === 'refuse' ? r.n : 0;
@@ -150,6 +150,9 @@ for (const r of rows.values()) {
   total.refused += r.refused;
   total.ref += refusable;
   total.passed += r.passed;
+  total.rr += r.rr;
+  total.routed += r.routed;
+  total.routable += r.routable;
   console.log(
     `${r.type.padEnd(10)} ${String(r.n).padStart(2)}   ${pct(r.recall, answerable)}  ${answerable ? (r.rr / answerable).toFixed(2) : '   -'}` +
       `   ${pct(r.refused, answerable)}          ${pct(r.passed, refusable)}           ${pct(r.routed, r.routable)}`,
@@ -163,10 +166,35 @@ console.log(
 );
 if (failures.length) console.log(`\nmisses:\n  ${failures.join('\n  ')}`);
 
+// Regression gate: CLAUDE.md allows no retrieval regressions, so the eval fails when any overall
+// metric is worse than the recorded baseline for this mode (eval/retrieval-baseline.json).
+const mode = process.env.WHOLE_CONTEXT_MAX_CHARS === '0' ? 'search' : 'default';
+const measured = {
+  recall: total.ans ? total.recall / total.ans : 1,
+  mrr: total.ans ? total.rr / total.ans : 1,
+  falseRefusals: total.ans ? total.refused / total.ans : 0,
+  unanswerablePassed: total.ref ? total.passed / total.ref : 0,
+  routed: total.routable ? total.routed / total.routable : 1,
+};
+const baseline = JSON.parse(fs.readFileSync(path.join(ROOT, 'eval/retrieval-baseline.json'), 'utf8'))[mode] as
+  | Record<keyof typeof measured, number>
+  | undefined;
+const EPS = 1e-9;
+const regressions: string[] = [];
+if (!baseline) regressions.push(`no baseline recorded for mode "${mode}"`);
+else
+  for (const key of Object.keys(measured) as (keyof typeof measured)[]) {
+    const higherIsBetter = key !== 'falseRefusals' && key !== 'unanswerablePassed';
+    const worse = higherIsBetter ? measured[key] < baseline[key] - EPS : measured[key] > baseline[key] + EPS;
+    if (worse) regressions.push(`${key}: ${measured[key].toFixed(3)} (baseline ${baseline[key].toFixed(3)})`);
+  }
+console.log(`\nmode ${mode}: ${JSON.stringify(Object.fromEntries(Object.entries(measured).map(([k, v]) => [k, +v.toFixed(3)])))}`);
+console.log(regressions.length ? `\nREGRESSION vs baseline:\n  ${regressions.join('\n  ')}` : '\nno regression vs baseline');
+
 db.close();
 try {
   fs.rmSync(tmp, { recursive: true, force: true });
 } catch {
   // Windows may hold the file briefly.
 }
-process.exit(0);
+process.exit(regressions.length ? 1 : 0);

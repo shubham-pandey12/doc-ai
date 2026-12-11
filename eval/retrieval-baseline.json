@@ -1,0 +1,4 @@
+{
+  "default": { "recall": 1, "mrr": 0.198, "falseRefusals": 0, "unanswerablePassed": 1, "routed": 1 },
+  "search": { "recall": 0.981, "mrr": 0.928, "falseRefusals": 0, "unanswerablePassed": 0.546, "routed": 1 }
+}
