@@ -229,7 +229,7 @@ function ChatWorkspaceInner() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [user]);
+  }, [user, toast]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -753,7 +753,7 @@ function ChatWorkspaceInner() {
             )}
 
             <AnimatePresence>
-              {sending && !messages.some((m) => m.draft) && <RetrievalThinkingCard />}
+              {sending && <RetrievalThinkingCard />}
             </AnimatePresence>
 
             <div ref={bottomRef} />

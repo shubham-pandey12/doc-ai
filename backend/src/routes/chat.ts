@@ -94,12 +94,6 @@ const toSource = (p: RetrievedPassage, idx: number): CitationSource => ({
   pageEnd: p.pageEnd,
   section: p.headingPath || undefined,
   excerpt: p.text,
-  // Relevance as 0..1 (sigmoid of the reranker logit), or cosine similarity without a reranker.
-  ...(p.relevance != null
-    ? { score: Number((1 / (1 + Math.exp(-p.relevance))).toFixed(3)) }
-    : p.similarity != null
-      ? { score: Number(p.similarity.toFixed(3)) }
-      : {}),
 });
 
 /** One question in flight per user: protects the AI quota from double-submits and parallel tabs. */

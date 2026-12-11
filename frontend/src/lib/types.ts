@@ -22,7 +22,6 @@ export interface CitationSource {
   deleted?: boolean;
   /** The document was replaced by a newer version after this answer. */
   outdated?: boolean;
-  score?: number;
 }
 
 export interface ChatMessage {
@@ -35,6 +34,4 @@ export interface ChatMessage {
   /** Suggested next questions the documents can answer. */
   followUps?: string[];
   createdAt?: number;
-  /** Streaming draft, not yet verified: replaced by the final answer. */
-  draft?: boolean;
 }

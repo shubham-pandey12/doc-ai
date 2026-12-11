@@ -11,7 +11,6 @@ export interface CitationSource {
   deleted?: boolean;
   /** The document was replaced by a newer version after this answer. */
   outdated?: boolean;
-  score?: number;
 }
 
 export interface StoredCitationsPayload {
