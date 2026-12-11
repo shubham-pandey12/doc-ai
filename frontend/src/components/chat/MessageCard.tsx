@@ -3,7 +3,6 @@
 import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
-  AlertCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -11,6 +10,7 @@ import {
   Copy,
   FileSearch,
   MessageCircleQuestion,
+  SearchX,
 } from 'lucide-react';
 import { MarkdownAnswer } from '@/components/chat/MarkdownAnswer';
 import { useToast } from '@/components/ToastProvider';
@@ -32,6 +32,25 @@ function formatPage(src: CitationSource): string {
   if (src.page == null) return '';
   if (src.pageEnd != null && src.pageEnd !== src.page) return ` · Pages ${src.page}–${src.pageEnd}`;
   return ` · Page ${src.page}`;
+}
+
+/**
+ * Questions about the topics the search came closest to, from the passages' section headings
+ * (passages without a heading are skipped). At most three, no duplicates across document versions.
+ */
+export function suggestFromClosest(matches: CitationSource[]): string[] {
+  const out: string[] = [];
+  for (const m of matches) {
+    if (m.deleted || m.excerpt === null) continue;
+    const heading = (m.section ?? '').split(' \u203a ').pop()?.replace(/^[\d\s.)/-]+/, '').trim() ?? '';
+    const topic = heading.length >= 3 && heading.length <= 60 ? heading : '';
+    // Topic only: naming the file in the question narrows retrieval to a name match and can miss.
+    if (!topic) continue;
+    const q = `What do my documents say about ${topic.toLowerCase()}?`;
+    if (!out.some((x) => x.toLowerCase() === q.toLowerCase())) out.push(q);
+    if (out.length === 3) break;
+  }
+  return out;
 }
 
 export function MessageCard({
@@ -79,8 +98,11 @@ export function MessageCard({
     }
   }
 
-  // Insufficient evidence / refusal card
+  // Nothing in the documents answers the question: a plain reply, then questions about the topics
+  // the search came closest to. Suggestions are only questions; asking one runs the full grounded
+  // pipeline. Built from closestMatches, so deleting a document also removes its suggestions.
   if (message.notFound) {
+    const suggestions = onAskFollowUp ? suggestFromClosest(message.closestMatches ?? []) : [];
     return (
       <motion.div
         initial={{ opacity: 0, y: 12 }}
@@ -88,39 +110,50 @@ export function MessageCard({
         transition={{ duration: 0.24, ease: 'easeOut' }}
         className="flex justify-start"
       >
-        <div className="w-full rounded-2xl border border-[var(--status-processing-border)] bg-[var(--status-processing-bg)] p-5 text-amber-950 shadow-2xs">
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-800">
-            <AlertCircle className="h-4 w-4 shrink-0 text-amber-600" />
-            <span>Insufficient Evidence</span>
+        <article className="w-full rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5 shadow-xs sm:p-6">
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+              <SearchX className="h-4 w-4" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-[15px] font-medium leading-relaxed text-[var(--text-primary)]">
+                I couldn&apos;t find an answer to that in your documents.
+              </p>
+              <p className="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">
+                {suggestions.length > 0
+                  ? 'Your documents don\u2019t seem to cover this. Here are related topics they do cover:'
+                  : 'Your documents don\u2019t seem to cover this. Try different wording, or upload a document that covers this topic.'}
+              </p>
+            </div>
           </div>
 
-          <p className="mt-2.5 text-[15px] leading-relaxed text-amber-950">
-            {message.content}
-          </p>
-
-          <p className="mt-2 text-xs text-amber-800/90">
-            Try rephrasing your question, expanding your document scope, or uploading a document that covers this topic.
-          </p>
+          {suggestions.length > 0 && (
+            <div className="mt-4 flex flex-wrap gap-2 sm:pl-11">
+              {suggestions.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAskFollowUp?.(q)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] px-3 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0" />
+                  {q}
+                </button>
+              ))}
+            </div>
+          )}
 
           {message.closestMatches && message.closestMatches.length > 0 && (
-            <div className="mt-4 border-t border-amber-200/80 pt-3">
+            <div className="mt-4 border-t border-[var(--border-subtle)] pt-3">
               <button
                 type="button"
                 onClick={() => setShowClosest((v) => !v)}
                 aria-expanded={showClosest}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-900 hover:underline"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)] hover:underline"
               >
-                {showClosest ? (
-                  <>
-                    <ChevronUp className="h-3.5 w-3.5" />
-                    Hide closest passages ({message.closestMatches.length})
-                  </>
-                ) : (
-                  <>
-                    <ChevronDown className="h-3.5 w-3.5" />
-                    Inspect closest passages found ({message.closestMatches.length})
-                  </>
-                )}
+                {showClosest ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                {showClosest ? 'Hide' : 'Show'} the closest passages I found ({message.closestMatches.length})
               </button>
 
               <AnimatePresence initial={false}>
@@ -135,7 +168,7 @@ export function MessageCard({
                     {message.closestMatches.map((m, i) => (
                       <li
                         key={`${m.documentId}-${i}`}
-                        className="rounded-xl border border-amber-200/80 bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
+                        className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-3 text-xs text-[var(--text-primary)]"
                       >
                         <div className="font-medium text-[var(--text-primary)]">
                           {m.filename}
@@ -156,7 +189,7 @@ export function MessageCard({
               </AnimatePresence>
             </div>
           )}
-        </div>
+        </article>
       </motion.div>
     );
   }
