@@ -191,10 +191,27 @@ function repairChunkForeignKey(): void {
   });
 }
 
-/** Chunks whose document is gone (possible while the foreign key was broken) are removed with their index entries. */
+/**
+ * Keeps the indexes in step with their tables: chunks whose document is gone, then keyword and
+ * vector entries whose chunk (or indexed question) is gone. Such leftovers would keep deleted text
+ * searchable, and block new chunks that reuse their row ids. (Seen after the faulty v4 migration
+ * left chunks without a working foreign key for a while.)
+ */
 function removeOrphanChunks(): void {
   const r = db.prepare('DELETE FROM chunks WHERE document_id NOT IN (SELECT id FROM documents)').run();
   if (Number(r.changes) > 0) console.warn(`[db] removed ${r.changes} chunk(s) of deleted documents`);
+  const sweep = (index: string, table: string) => {
+    const ids = (db.prepare(`SELECT rowid AS id FROM ${index} WHERE rowid NOT IN (SELECT id FROM ${table})`).all() as { id: number }[]).map(
+      (x) => BigInt(x.id),
+    );
+    if (ids.length === 0) return;
+    const del = db.prepare(`DELETE FROM ${index} WHERE rowid = ?`);
+    withTransaction(() => ids.forEach((id) => del.run(id)));
+    console.warn(`[db] removed ${ids.length} stale ${index} entr${ids.length === 1 ? 'y' : 'ies'}`);
+  };
+  sweep('chunks_fts', 'chunks');
+  sweep('chunks_vec', 'chunks');
+  sweep('questions_vec', 'chunk_questions');
 }
 
 function ensureVectorTable(): void {

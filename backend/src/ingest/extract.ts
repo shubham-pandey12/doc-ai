@@ -47,11 +47,15 @@ function looksLikeHeading(text: string, sizeRatio: number): boolean {
 
 // ---------- PDF ----------
 
-interface RawLine {
+export interface RawLine {
   page: number;
   text: string;
   fontSize: number;
   isTable: boolean;
+  /** The line's gap-separated cells and where each starts (for two-column detection). */
+  cells: { text: string; x: number }[];
+  /** Right edge of the line's last item. */
+  right: number;
 }
 
 interface PositionedItem {
@@ -91,47 +95,99 @@ function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
   const lines: RawLine[] = [];
   for (const group of groups) {
     group.items.sort((a, b) => a.x - b.x);
-    let text = '';
-    let cells = 1;
+    const cells: { text: string; x: number }[] = [];
     for (let i = 0; i < group.items.length; i++) {
       const curr = group.items[i]!;
       const piece = curr.str.trim();
-      if (!text) {
-        text = piece;
+      const cell = cells[cells.length - 1];
+      if (!cell) {
+        cells.push({ text: piece, x: curr.x });
         continue;
       }
       const prev = group.items[i - 1]!;
       const gap = curr.x - (prev.x + prev.width);
-      // A wide horizontal gap separates table cells; keep rows together as "a | b | c".
+      // A wide horizontal gap separates table cells (or page columns): a new cell.
       if (gap > ((prev.charWidth + curr.charWidth) / 2) * 2) {
-        text += ' | ' + piece;
-        cells++;
+        cells.push({ text: piece, x: curr.x });
       } else {
-        text += (gap > 0.5 || /\s$/.test(prev.str) ? ' ' : '') + piece;
+        cell.text += (gap > 0.5 || /\s$/.test(prev.str) ? ' ' : '') + piece;
       }
     }
-    text = text.replace(/\s{2,}/g, ' ').trim();
+    for (const c of cells) c.text = c.text.replace(/\s{2,}/g, ' ').trim();
+    const kept = cells.filter((c) => c.text);
+    // Rows are kept together as "a | b | c".
+    const text = kept.map((c) => c.text).join(' | ');
     if (text) {
+      const last = group.items[group.items.length - 1]!;
       lines.push({
         page,
         text,
         fontSize: Math.max(...group.items.map((i) => i.fontSize)),
-        isTable: cells >= 2,
+        isTable: kept.length >= 2,
+        cells: kept,
+        right: last.x + last.width,
       });
     }
   }
   return lines;
 }
 
-/** Lines repeated at the top/bottom of most pages are running headers/footers, not content. */
-function stripHeadersAndFooters(pages: RawLine[][]): RawLine[][] {
+/**
+ * A page laid out in two text columns: most lines split into exactly two cells at the same x,
+ * near the middle, and the left cells are prose (long), not a key/value table's short labels.
+ * Read left column then right column, instead of zipping both into fake "a | b" table rows.
+ */
+export function splitTwoColumns(lines: RawLine[]): RawLine[] {
+  const two = lines.filter((l) => l.cells.length === 2);
+  if (lines.length < 8 || two.length < lines.length * 0.5) return lines;
+  const width = Math.max(...lines.map((l) => l.right)) - Math.min(...lines.map((l) => l.cells[0]!.x));
+  const left = Math.min(...lines.map((l) => l.cells[0]!.x));
+  const splits = two.map((l) => l.cells[1]!.x).sort((a, b) => a - b);
+  const split = splits[Math.floor(splits.length / 2)]!;
+  const aligned = splits.filter((x) => Math.abs(x - split) <= width * 0.03).length;
+  const middle = (split - left) / width;
+  // Both sides must be prose: a table ("Description | Amount") has a long left cell too, but its
+  // right cells are short figures, and splitting it would separate every amount from its item.
+  const avg = (i: number) => two.reduce((n, l) => n + l.cells[i]!.text.length, 0) / two.length;
+  const figures = two.filter((l) => /^[\s$€£¥₹%.,()\d-]+$/.test(l.cells[1]!.text)).length;
+  if (aligned < two.length * 0.8 || middle < 0.35 || middle > 0.65 || avg(0) < 25 || avg(1) < 25 || figures > two.length * 0.2) {
+    return lines;
+  }
+
+  const leftCol: RawLine[] = [];
+  const rightCol: RawLine[] = [];
+  const asLine = (l: RawLine, c: { text: string; x: number }): RawLine => ({ ...l, text: c.text, isTable: false, cells: [c] });
+  for (const l of lines) {
+    if (l.cells.length === 2 && Math.abs(l.cells[1]!.x - split) <= width * 0.03) {
+      leftCol.push(asLine(l, l.cells[0]!));
+      rightCol.push(asLine(l, l.cells[1]!));
+    } else if (l.cells.length === 1 && l.cells[0]!.x >= split - width * 0.03) {
+      rightCol.push(l);
+    } else {
+      leftCol.push(l);
+    }
+  }
+  return [...leftCol, ...rightCol];
+}
+
+/** A footer's page counter ("Acme Corp · Page 3 of 10") varies; the rest of the line must match exactly. */
+const PAGE_COUNTER =
+  /\s*(?:[-–—|·•,]\s*(?:page\s*)?\d+(?:\s*(?:of|\/)\s*\d+)?|page\s*\d+(?:\s*(?:of|\/)\s*\d+)?|\d+\s*(?:of|\/)\s*\d+)\s*$/i;
+
+/**
+ * Lines repeated at the top/bottom of most pages are running headers/footers, not content.
+ * They must match exactly (digits included, so "Revenue 2023" and "Revenue 2024" stay), apart
+ * from a trailing page counter. Table rows are never removed: a header row repeated on each page
+ * belongs to its table.
+ */
+export function stripHeadersAndFooters(pages: RawLine[][]): RawLine[][] {
   if (pages.length < 3) {
     return pages.map((lines) => lines.filter((l) => !PAGE_NUMBER_LINE.test(l.text)));
   }
-  const norm = (t: string) => t.toLowerCase().replace(/\d+/g, '#').trim();
+  const norm = (t: string) => t.toLowerCase().replace(PAGE_COUNTER, '').replace(/\s+/g, ' ').trim();
   const counts = new Map<string, number>();
   for (const lines of pages) {
-    const edges = new Set([...lines.slice(0, 2), ...lines.slice(-2)].map((l) => norm(l.text)));
+    const edges = new Set([...lines.slice(0, 2), ...lines.slice(-2)].filter((l) => !l.isTable).map((l) => norm(l.text)));
     for (const key of edges) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const repeated = new Set([...counts].filter(([, n]) => n >= Math.ceil(pages.length * 0.5)).map(([k]) => k));
@@ -140,7 +196,7 @@ function stripHeadersAndFooters(pages: RawLine[][]): RawLine[][] {
     lines.filter((l, i) => {
       if (PAGE_NUMBER_LINE.test(l.text)) return false;
       const atEdge = i < 2 || i >= lines.length - 2;
-      return !(atEdge && repeated.has(norm(l.text)));
+      return !(atEdge && !l.isTable && norm(l.text) && repeated.has(norm(l.text)));
     }),
   );
 }
@@ -194,13 +250,14 @@ async function extractPdf(filePath: string): Promise<ExtractedDocument> {
     for (let n = 1; n <= pdf.numPages; n++) {
       const page = await pdf.getPage(n);
       const content = await page.getTextContent();
-      const lines = reconstructLines(content.items, n);
+      const lines = splitTwoColumns(reconstructLines(content.items, n));
       totalChars += lines.reduce((sum, l) => sum + l.text.replace(/\s/g, '').length, 0);
       pages.push(lines);
       page.cleanup();
     }
 
-    if (pdf.numPages === 0 || totalChars / pdf.numPages < 20) {
+    // Scanned: (almost) no text at all. A short real PDF (a one-line note, a cover letter) is fine.
+    if (pdf.numPages === 0 || totalChars < 3 * pdf.numPages) {
       throw new UserFacingError('This looks like a scanned PDF with no text layer. OCR is not supported yet.');
     }
 

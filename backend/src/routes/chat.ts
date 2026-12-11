@@ -50,7 +50,7 @@ class ChatError extends Error {
   }
 }
 
-function errorKind(err: unknown): 'quota' | 'busy' | 'timeout' | 'failed' {
+function errorKind(err: unknown): 'quota' | 'busy' | 'timeout' | 'too_long' | 'failed' {
   if (err instanceof AiServiceError) return err.kind;
   // Embedding (Gemini) errors arrive as raw API errors.
   const status = (err as { status?: number })?.status;
@@ -70,6 +70,12 @@ function toChatError(err: unknown): ChatError {
       );
     case 'busy':
       return new ChatError(503, 'The AI service is busy right now. Please try again in a moment.', 'ai_busy');
+    case 'too_long':
+      return new ChatError(
+        413,
+        'This question needs more document text than the AI model accepts at once. Select fewer documents, or ask about one section.',
+        'ai_too_long',
+      );
     case 'timeout':
       return new ChatError(504, 'The AI service took too long to respond. Please try again.', 'ai_timeout');
     default:
@@ -186,6 +192,12 @@ async function answerTurn(
         mode: intent.kind === 'wholedoc' ? 'summary' : 'answer',
       });
       ({ content, sources, notFound } = answer);
+      // Only where completeness matters: an answer that is a list, or a count.
+      const isListOrCount = /^\s*(?:[-*•]|\d+[.)])\s/m.test(content) || /\b(?:how many|number of|in total|total)\b/i.test(question);
+      if (!notFound && retrieval.coverage === 'partial' && isListOrCount) {
+        content +=
+          '\n\n_This may not include every item: the documents are long, so only the most relevant sections were read. Select a single document, or ask about one section, for a complete count._';
+      }
     }
   }
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');

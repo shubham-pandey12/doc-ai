@@ -75,9 +75,9 @@ for (const file of spec.documents) {
   const stored = path.join(tmp, path.basename(file));
   fs.copyFileSync(path.join(ROOT, file), stored);
   db.prepare(
-    "INSERT INTO documents (id, user_id, filename, stored_path, status, created_at) VALUES (?, ?, ?, ?, 'processing', ?)",
+    "INSERT INTO documents (id, user_id, filename, stored_path, status, attempts, created_at) VALUES (?, ?, ?, ?, 'processing', 1, ?)",
   ).run(id, userId, path.basename(file), stored, Date.now());
-  await processDocument(id);
+  await processDocument(id, 1);
   if (ENRICH) {
     try {
       await enrichDocument(id);
@@ -93,7 +93,7 @@ if (ENRICH) {
 console.log(`indexed ${spec.documents.length} documents in ${Date.now() - t0}ms\n`);
 
 const docNames = spec.documents.map((d) => path.basename(d));
-const intentFor: Record<string, string> = { meta: 'meta', chat: 'chat', wholedoc: 'wholedoc' };
+const intentFor: Record<string, string> = { meta: 'meta', chat: 'chat', wholedoc: 'wholedoc', aggregate: 'aggregate' };
 
 interface Row {
   type: string;
@@ -120,7 +120,7 @@ for (const c of spec.cases) {
     row.routable++;
     if (intent.kind === intentFor[c.type]) row.routed++;
     else failures.push(`[${c.type}] routed as ${intent.kind}: ${c.q}`);
-    if (c.type !== 'wholedoc') continue;
+    if (c.type !== 'wholedoc' && c.type !== 'aggregate') continue;
   }
 
   const started = Date.now();

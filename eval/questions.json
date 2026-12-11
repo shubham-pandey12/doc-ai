@@ -62,6 +62,11 @@
     { "type": "wholedoc", "q": "What is the runbook about?", "expect": ["Payments API"], "file": "sample-runbook.txt" },
     { "type": "wholedoc", "q": "Give me an overview of Jordan Rivera's resume", "expect": ["Harborline"], "file": "sample-resume.pdf" },
 
+    { "type": "aggregate", "q": "How many alerts are defined in the runbook?", "expect": ["PaymentsHighErrorRate", "PaymentsLatencyP99", "PaymentsQueueBacklog"], "file": "sample-runbook.txt" },
+    { "type": "aggregate", "q": "List all the incident response steps", "expect": ["Acknowledge the page", "every 30 minutes"], "file": "sample-runbook.txt" },
+    { "type": "aggregate", "q": "What is the total amount budgeted in Q1 for Datadog, Figma and the LLM provider?", "expect": ["14,300", "5,100", "18,900"], "file": "sample-table.pdf" },
+    { "type": "lookup", "q": "How many pods does the service overview say the Payments API runs?", "expect": ["8 pods"], "file": "sample-runbook.txt" },
+    { "type": "lookup", "q": "What does the Service Overview section say about read replicas?", "expect": ["two read replicas"], "file": "sample-runbook.txt" },
     { "type": "compare", "q": "Compare the AWS and GitHub budgets", "expect": ["42,500", "8,400"], "file": "sample-table.pdf" },
     { "type": "compare", "q": "What's the difference between the internet and coworking reimbursements?", "expect": ["$100", "$250"], "file": "sample-policy.pdf" },
 

@@ -17,7 +17,16 @@ import { aiStatus, config } from './config.js';
  * A fallback is only possible before any text has been streamed to the user.
  */
 
-export type AiErrorKind = 'quota' | 'busy' | 'timeout' | 'failed';
+export type AiErrorKind = 'quota' | 'busy' | 'timeout' | 'too_long' | 'failed';
+
+/**
+ * A 400 caused by what we sent (input over the model's limit), not by the model: every other model
+ * would refuse it too, so trying them only wastes time and quota.
+ */
+export const OUR_REQUEST_TOO_LONG =
+  /(?:input|prompt)\b[^.]{0,40}\b(?:too long|tokens?\b[^.]{0,40}\b(?:exceeds?|maximum|limit))|input token count|request payload size|too many (?:input )?tokens|prompt is too long/i;
+/** Anthropic reports an empty balance as a 400, not a 429. */
+const BILLING = /credit balance|billing|insufficient (?:funds|credit)|quota/i;
 
 export class AiServiceError extends Error {
   constructor(
@@ -209,6 +218,9 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           attempt--;
           continue;
         }
+        if (status === 400 && OUR_REQUEST_TOO_LONG.test(messageOf(err))) {
+          throw new AiServiceError('too_long', `Request too long for ${model}`, err);
+        }
         if (status === 400 || status === 404) {
           // The model itself is the problem (unsupported parameter, unknown or retired): try the next one.
           console.warn(`[llm] ${model}: ${status} ${messageOf(err)}; trying next model`);
@@ -252,8 +264,17 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
   } catch (err) {
     if (signal.aborted) throw abortError(signal);
     const status = statusOf(err);
+    const msg = messageOf(err);
     const kind: AiErrorKind =
-      status === 429 ? (isLongQuota(err) ? 'quota' : 'busy') : typeof status === 'number' && status >= 500 ? 'busy' : 'failed';
+      status === 429
+        ? isLongQuota(err) ? 'quota' : 'busy'
+        : (status === 400 || status === 402 || status === 403) && BILLING.test(msg)
+          ? 'quota'
+          : status === 400 && OUR_REQUEST_TOO_LONG.test(msg)
+            ? 'too_long'
+            : typeof status === 'number' && status >= 500 || status === 529
+              ? 'busy'
+              : 'failed';
     throw new AiServiceError(emitted ? 'failed' : kind, `Claude request failed: ${messageOf(err)}`, err);
   }
   if (!emitted) throw new AiServiceError('failed', 'Claude returned no text');

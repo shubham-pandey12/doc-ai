@@ -131,6 +131,8 @@ export interface GroundingOptions {
   contradicted?: Set<string>;
   /** The user's question: counts are only accepted when it asks for one. */
   question?: string;
+  /** Today's date for "until present" durations (tests pass a fixed one). */
+  today?: Date;
 }
 
 const LIST_ITEM = /^\s*(?:[-*•]|\d+[.)])\s+/;
@@ -200,6 +202,42 @@ export interface DerivationContext {
   question: string;
   /** The answer says "present"/"now": the current year is an end point for durations. */
   answerMentionsNow: boolean;
+  /** Text of the passages the sentence cites: month-year date ranges in it make durations verifiable. */
+  citedText?: string;
+  /** Today's date (tests pass a fixed one). */
+  today?: Date;
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTH_DATE = String.raw`(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(\d{4})|(0?[1-9]|1[0-2])\s*[/.-]\s*(\d{4}))`;
+const DATE_RANGE = new RegExp(
+  `${MONTH_DATE}\\s*(?:-|–|—|to|until|till)\\s*(?:${MONTH_DATE}|(present|current|now|today|ongoing|date))`,
+  'gi',
+);
+/** "3 years and 11 months", "3 yrs 11 mos", "11 months". */
+const YEARS_MONTHS = /\b(\d+)\s*(?:years?|yrs?)(?:,?\s*(?:and\s*)?(\d+)\s*(?:months?|mos?))?\b|\b(\d+)\s*(?:months?|mos?)\b/gi;
+
+/** Month counts of the date ranges in a text ("Jan 2023 – Present"), each range and the whole span. */
+export function monthSpans(text: string, today: Date): number[] {
+  const index = (m: RegExpExecArray, at: number): number | null => {
+    if (m[at]) return Number(m[at + 1]) * 12 + MONTHS.indexOf(m[at]!.toLowerCase().slice(0, 3));
+    if (m[at + 2]) return Number(m[at + 3]) * 12 + Number(m[at + 2]) - 1;
+    return null;
+  };
+  const nowIndex = today.getFullYear() * 12 + today.getMonth();
+  const ranges: [number, number][] = [];
+  DATE_RANGE.lastIndex = 0;
+  for (const m of text.matchAll(DATE_RANGE)) {
+    const start = index(m, 1);
+    const end = m[9] ? nowIndex : index(m, 5);
+    if (start !== null && end !== null && end >= start) ranges.push([start, end]);
+  }
+  if (ranges.length === 0) return [];
+  const spans = ranges.map(([s, e]) => e - s);
+  spans.push(Math.max(...ranges.map((r) => r[1])) - Math.min(...ranges.map((r) => r[0])));
+  // Counting both end months ("Jan–Dec" = 12 months) is also correct, but is allowed only for a
+  // single range: with several, two conventions would accept too many different figures.
+  return [...new Set(ranges.length === 1 ? spans.flatMap((n) => [n, n + 1]) : spans)];
 }
 
 const sumOf = (v: number[]) => normaliseNumber(String(Number(v.reduce((a, b) => a + b, 0).toFixed(6))));
@@ -221,6 +259,31 @@ export function derivedNumbers(sentence: string, ownFigures: number[], ctx: Deri
   }
   if (DIFFERENCE_CUE.test(sentence) && ownFigures.length === 2) {
     out.add(normaliseNumber(String(Math.abs(ownFigures[0]! - ownFigures[1]!))));
+  }
+  // "Until present (2026-12-11)": today's date is a known figure, but only in a sentence that
+  // itself says present/now (never "she joined on 2026-12-11" because another line says "present").
+  if (NOW_WORDS.test(sentence)) {
+    const today = ctx.today ?? new Date();
+    for (const n of [today.getFullYear(), today.getMonth() + 1, today.getDate()]) {
+      out.add(String(n));
+      out.add(String(n).padStart(2, '0'));
+    }
+  }
+  // Month-precise durations: "3 years and 11 months" must equal a date range in the cited passages.
+  const spans = ctx.citedText ? monthSpans(ctx.citedText, ctx.today ?? new Date()) : [];
+  if (spans.length > 0) {
+    for (const m of sentence.matchAll(YEARS_MONTHS)) {
+      const years = m[1] !== undefined ? Number(m[1]) : 0;
+      const months = m[2] !== undefined ? Number(m[2]) : m[3] !== undefined ? Number(m[3]) : null;
+      const ok =
+        months === null
+          ? spans.some((s) => Math.floor(s / 12) === years) // "3 years" for 3 y 11 m: whole years
+          : spans.includes(years * 12 + months);
+      if (ok) {
+        if (m[1] !== undefined) out.add(String(years));
+        if (months !== null) out.add(String(months));
+      }
+    }
   }
   if (DURATION.test(sentence)) {
     DURATION.lastIndex = 0;
@@ -280,7 +343,8 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
     if (unverified.length > 0) {
       const own = numbers.filter((n) => allNumbers.has(n)).map(Number);
-      const derived = derivedNumbers(plain, own, ctx);
+      const citedText = valid.map((id) => passages[id - 1]!.text).join('\n');
+      const derived = derivedNumbers(plain, own, { ...ctx, citedText, today: options.today });
       if (unverified.some((n) => !derived.has(n))) return null;
     }
     valid.forEach((n) => cited.add(n));

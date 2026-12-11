@@ -114,6 +114,20 @@ describe('schema migrations', () => {
   });
 });
 
+describe('index consistency at startup', () => {
+  it('removes keyword and vector entries whose chunk is gone, so new chunks can reuse the ids', () => {
+    const dir = makeDb(V3_DOCUMENTS, chunksReferencing('documents'));
+    openWithApp(dir); // creates the indexes
+    const db = openApp(dir);
+    db.exec("INSERT INTO chunks_fts (rowid, text, heading_path, filename, user_id) VALUES (99, 'deleted secret text', '', 'x', 'u1')");
+    db.close();
+    openWithApp(dir);
+    const after = openApp(dir);
+    assert.equal((after.prepare('SELECT COUNT(*) AS n FROM chunks_fts WHERE rowid = 99').get() as { n: number }).n, 0);
+    after.close();
+  });
+});
+
 describe('startup configuration (Phase 3)', () => {
   const start = (env: Record<string, string>) =>
     spawnSync(process.execPath, ['--import', 'tsx', '-e', "await import('./src/config.ts')"], {

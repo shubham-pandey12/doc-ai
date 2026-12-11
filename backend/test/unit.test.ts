@@ -419,3 +419,156 @@ describe('short questions are not follow-ups', () => {
     assert.equal(buildSearchQueries('what about his skills?', history).length, 2);
   });
 });
+
+describe('Phase 4: retrieval coverage', () => {
+  it('routes count / list / total questions to the aggregate intent (#12)', async () => {
+    const { classifyIntent } = await import('../src/chat/intent.js');
+    for (const q of ['How many companies has he worked at?', 'List all vendors under review', 'What is the total amount budgeted for Q1?', 'How much in total for AWS?']) {
+      assert.equal(classifyIntent(q).kind, 'aggregate', q);
+    }
+    for (const q of ['What is the Q1 budget for Datadog?', 'What is the total cost of the Enterprise plan?', 'Does every employee get a laptop?', 'What is the count of retries before failover?']) {
+      assert.equal(classifyIntent(q).kind, 'lookup', q);
+    }
+  });
+
+  it('a summary word inside another question is not a summary request (#20)', async () => {
+    const { classifyIntent } = await import('../src/chat/intent.js');
+    assert.equal(classifyIntent('What is the deadline for the executive summary?').kind, 'lookup');
+    assert.equal(classifyIntent('Which page has the overview table?').kind, 'lookup');
+    assert.equal(classifyIntent('Who signs the summary of findings?').kind, 'lookup');
+    assert.equal(classifyIntent('what does the summary of changes table say about v2').kind, 'lookup');
+    assert.equal(classifyIntent('What is the summary of the contract?').kind, 'wholedoc');
+    for (const q of ['Summarize the contract', 'Give me a short overview', 'Key points of the policy?', 'summary of the runbook', 'TL;DR']) {
+      assert.equal(classifyIntent(q).kind, 'wholedoc', q);
+    }
+  });
+
+  it('a pronoun with its referent in the question is not a follow-up (#20)', () => {
+    const history = [{ role: 'user' as const, content: 'What is the vacation policy?' }];
+    assert.equal(buildSearchQueries('When does the refund policy apply and what does it cover?', history).length, 1);
+    assert.equal(buildSearchQueries('what is his name?', history).length, 2);
+    assert.equal(buildSearchQueries('and for contractors?', history).length, 2);
+  });
+
+  it('near-duplicate passages with different figures are both kept (#13)', async () => {
+    const { diversify } = await import('../src/chat/retrieve.js');
+    const a = { ...passage('The Enterprise plan costs $4,800 per year for up to 50 seats.'), chunkId: 1 };
+    const b = { ...passage('The Enterprise plan costs $6,250 per year for up to 50 seats.'), chunkId: 2, documentId: 'd2' };
+    const c = { ...passage('The Enterprise plan costs $4,800 per year for up to 50 seats.'), chunkId: 3, documentId: 'd3' };
+    assert.deepEqual(diversify([a, b, c], 10).map((p) => p.chunkId), [1, 2]);
+  });
+
+  it('overlap trimming never empties a chunk (#19)', () => {
+    const prev = 'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron.';
+    const next = 'eta theta iota kappa lambda mu nu xi omicron.';
+    assert.ok(prev.endsWith(next));
+    assert.equal(trimOverlap(prev, next), next, 'a chunk wholly repeated is kept, not emptied');
+    assert.equal(trimOverlap(prev, 'lambda mu nu xi omicron. And the next part follows here.'), 'And the next part follows here.');
+  });
+});
+
+describe('Phase 4: ingestion quality', () => {
+  type Raw = import('../src/ingest/extract.js').RawLine;
+  const raw = (page: number, text: string, extra: Partial<Raw> = {}): Raw => ({
+    page,
+    text,
+    fontSize: 10,
+    isTable: false,
+    cells: [{ text, x: 50 }],
+    right: 500,
+    ...extra,
+  });
+
+  it('running headers must match exactly; table rows and changing figures stay (#15, M5)', async () => {
+    const { stripHeadersAndFooters } = await import('../src/ingest/extract.js');
+    const pages = [1, 2, 3].map((n) => [
+      raw(n, 'Acme Corp Confidential'),
+      raw(n, `Revenue ${2022 + n}`),
+      raw(n, `Body text of page ${n} goes here.`),
+      raw(n, 'Item | Amount', { isTable: true }),
+      raw(n, `Acme Corp · Page ${n} of 3`),
+    ]);
+    const kept = stripHeadersAndFooters(pages).flat().map((l) => l.text);
+    assert.ok(!kept.includes('Acme Corp Confidential'));
+    assert.ok(!kept.some((t) => t.startsWith('Acme Corp · Page')));
+    assert.ok(kept.includes('Revenue 2023') && kept.includes('Revenue 2025'), 'different years are content');
+    assert.equal(kept.filter((t) => t === 'Item | Amount').length, 3, 'table header rows are kept');
+  });
+
+  it('reads a two-column page column by column, not as table rows (#16)', async () => {
+    const { splitTwoColumns } = await import('../src/ingest/extract.js');
+    const lines = Array.from({ length: 10 }, (_, i) => {
+      const l = `Left column sentence number ${i} continues here`;
+      const r = `Right column sentence number ${i} continues here`;
+      return raw(1, `${l} | ${r}`, { isTable: true, cells: [{ text: l, x: 50 }, { text: r, x: 310 }], right: 560 });
+    });
+    const out = splitTwoColumns(lines);
+    assert.equal(out.length, 20);
+    assert.ok(out.slice(0, 10).every((l) => l.text.startsWith('Left') && !l.isTable));
+    assert.ok(out.slice(10).every((l) => l.text.startsWith('Right')));
+    // A key/value table (short labels) is left alone.
+    const kv = Array.from({ length: 10 }, (_, i) =>
+      raw(1, `Key ${i} | Value ${i}`, { isTable: true, cells: [{ text: `Key ${i}`, x: 50 }, { text: `Value ${i}`, x: 310 }], right: 560 }),
+    );
+    assert.equal(splitTwoColumns(kv), kv);
+    // Nor is a table with long descriptions and amounts.
+    const invoice = Array.from({ length: 10 }, (_, i) => {
+      const d = `Professional services rendered for phase ${i} migration`;
+      return raw(1, `${d} | $1000.00`, { isTable: true, cells: [{ text: d, x: 50 }, { text: '$1000.00', x: 300 }], right: 560 });
+    });
+    assert.equal(splitTwoColumns(invoice), invoice);
+  });
+
+  it('a one-word file still produces a chunk (#16)', () => {
+    const chunks = chunkDocument([{ page: 1, text: 'Approved', kind: 'text' }]);
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0]!.text, 'Approved');
+  });
+
+  it("table chunks cite their rows' pages and split oversized rows (#25)", () => {
+    const lines: ExtractedLine[] = [
+      { page: 1, text: 'Vendor | Notes | Cost', kind: 'table' },
+      ...Array.from({ length: 30 }, (_, i): ExtractedLine => ({
+        page: i < 15 ? 1 : 2,
+        text: `Vendor ${i} | Some notes about vendor ${i} here | $${i}00`,
+        kind: 'table',
+      })),
+      { page: 3, text: `Big | ${'very long cell text '.repeat(120)}| $1`, kind: 'table' },
+    ];
+    const tables = chunkDocument(lines).filter((c) => c.kind === 'table');
+    assert.ok(tables.some((c) => c.pageStart === 2), "a chunk of page-2 rows cites page 2, not the header's page 1");
+    assert.ok(tables.every((c) => c.text.startsWith('Vendor | Notes | Cost')));
+    assert.ok(tables.every((c) => c.text.length <= 1300), 'no chunk is oversized');
+  });
+});
+
+describe('Phase 4: month-precise durations and request errors', () => {
+  const today = new Date(2026, 11, 11);
+  const resume = passage('Software Engineer, Moresand Technologies, Jan 2023 – Present. Intern, MAQ Software, Jun 2022 – Dec 2022.');
+
+  it('accepts a duration that equals a date range, rejects one that does not', () => {
+    const ok = enforceGrounding('He has worked at Moresand for 3 years and 11 months [1].', [resume], { today });
+    assert.match(ok.content, /3 years and 11 months/);
+    const bad = enforceGrounding('He has worked at Moresand for 5 years and 2 months [1].', [resume], { today });
+    assert.doesNotMatch(bad.content, /5 years/);
+    const total = enforceGrounding('In total he has 4 years and 6 months of experience [1].', [resume], { today });
+    assert.match(total.content, /4 years and 6 months/);
+    const now = enforceGrounding('Moresand: Jan 2023 to Present (2026-12-11) [1].', [resume], { today });
+    assert.match(now.content, /2026-12-11/, "today's date is verifiable when the answer is about the present");
+    const notNow = enforceGrounding('He joined Moresand on 2026-12-11 [1].', [resume], { today });
+    assert.doesNotMatch(notNow.content, /2026-12-11/, 'but not as a claim about the past');
+    const elsewhere = enforceGrounding('He is at Moresand until present [1].\nHe joined on 2026-12-11 [1].', [resume], { today });
+    assert.doesNotMatch(elsewhere.content, /2026-12-11/, '"present" in another sentence does not vouch for the date');
+    const twoConventions = enforceGrounding('Overall he has 4 years and 0 months of experience [1].', [resume], { today });
+    assert.doesNotMatch(twoConventions.content, /4 years and 0 months/, 'with several ranges, only the exact span counts');
+  });
+
+  it('recognises a request that is too long for any model (#27)', async () => {
+    const { OUR_REQUEST_TOO_LONG } = await import('../src/llm.js');
+    assert.ok(OUR_REQUEST_TOO_LONG.test('The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).'));
+    assert.ok(OUR_REQUEST_TOO_LONG.test('prompt is too long: 250000 tokens > 200000 maximum'));
+    assert.ok(!OUR_REQUEST_TOO_LONG.test('Unsupported parameter: thinking_level'));
+    assert.ok(!OUR_REQUEST_TOO_LONG.test("Invalid value at 'generation_config.temperature', context: maximum allowed is 2"));
+    assert.ok(!OUR_REQUEST_TOO_LONG.test('max_output_tokens exceeds limit'));
+  });
+});

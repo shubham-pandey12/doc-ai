@@ -8,10 +8,11 @@
  *   meta      about the user's library    → answered from the database, no LLM
  *   wholedoc  summary / overview          → the document's opening sections, not a search
  *   compare   two or more things          → one search per part, more passages
+ *   aggregate how many / list all / total   → wider search plus every chunk of the matching sections
  *   lookup    everything else             → hybrid search + rerank
  */
 
-export type IntentKind = 'chat' | 'meta' | 'wholedoc' | 'compare' | 'lookup';
+export type IntentKind = 'chat' | 'meta' | 'wholedoc' | 'compare' | 'aggregate' | 'lookup';
 
 export interface Intent {
   kind: IntentKind;
@@ -34,9 +35,24 @@ const META_FILLER = new Set(
   ).split(' '),
 );
 
-/** Asks for the gist of a document wherever the words appear ("summarise the contract", "key points of X"). */
-const WHOLE_DOC =
-  /\b(?:summari[sz]e|summary|summari[sz]ation|overview|tl;?dr|gist|outline|key (?:points|takeaways)|main (?:points|ideas|topics))\b/i;
+/**
+ * Asks for the gist of a document: the summary is the thing requested ("summarise the contract",
+ * "give me an overview", "key points of X"), not a word inside another question ("what is the
+ * deadline for the executive summary?", "which section has the overview table?").
+ */
+const GIST = '(?:summary|summari[sz]ation|overview|tl;?dr|gist|outline|key (?:points|takeaways)|main (?:points|ideas|topics))';
+const WHOLE_DOC = new RegExp(
+  [
+    // "summarise X", "please summarize", "can you summarise this"
+    String.raw`\bsummari[sz]e\b`,
+    // starts with the request: "summary of X", "give me a quick overview", "TL;DR?", "key points please"
+    String.raw`^(?:so\s+)?(?:(?:can|could|would) you |please )?(?:give me |write |provide |show me |i (?:want|need) )?(?:an? |the )?(?:short |brief |quick |high[- ]level |one[- ]paragraph )?${GIST}\b`,
+    // "what is the overview of X", "what are the key points in the policy" (a request form, not
+    // "who signs the summary of findings?" or "what does the summary of changes table say")
+    String.raw`^(?:so\s+)?(?:what(?:'s| is| are| were)|give(?: me)?|show(?: me)?|tell me|provide|share)\s+(?:me\s+)?(?:an? |the )?(?:short |brief |quick |high[- ]level )?${GIST} (?:of|for|in|from)\b(?!.*\b(?:table|section|page|chapter|heading)s?\b)`,
+  ].join('|'),
+  'i',
+);
 /**
  * "What is X about?" / "What does X cover?" only when nothing follows: "What does the policy say
  * about personal devices?" is a specific question, not a request for a summary.
@@ -49,6 +65,10 @@ const WHOLE_DOC_ABOUT = [
 const TELL_ME_ABOUT = /^(?:can you |please )?tell me (?:about|what'?s in) (?:this|that|the|my|these) ([\w .'-]{1,40}?)\s*[?.!]*$/i;
 const DOC_NOUN =
   /\b(?:document|doc|file|pdf|report|contract|agreement|policy|resume|cv|runbook|notes|paper|article|book|manual|guide|handbook|presentation|deck|spec|proposal|invoice|statement|letter|memo|minutes|transcript|plan)s?\b/i;
+
+/** Questions whose answer is spread over many passages: counts, totals, complete lists. */
+const AGGREGATE =
+  /\b(?:how many|number of|in total|altogether|sum of|total (?:number|amount|count|of all)|list (?:all|every|each)|all (?:the |of the )?\w+ (?:listed|mentioned|named))\b/i;
 
 const COMPARE = /\b(?:compare|comparison|comparing|difference(?:s)? between|differ(?:s|ence)?|versus|vs\.?|contrast)\b/i;
 
@@ -123,6 +143,7 @@ export function classifyIntent(question: string, filenames: string[] = []): Inte
     const parts = compareParts(q);
     if (parts.length >= 2) return { kind: 'compare', parts, namedDocuments: named };
   }
+  if (AGGREGATE.test(q)) return { kind: 'aggregate', namedDocuments: named };
   return { kind: 'lookup', namedDocuments: named };
 }
 

@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 3;
+export const CHUNKER_VERSION = 4;
 
 export interface Chunk {
   idx: number;
@@ -58,15 +58,16 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
 
   const currentPath = () => stack.map((h) => h.text).join(' › ');
 
-  const emit = (kind: Chunk['kind'], headingPath: string, body: Line[]) => {
+  /** pageLines: the lines whose pages the chunk cites (a table's rows, not its repeated header). */
+  const emit = (kind: Chunk['kind'], headingPath: string, body: Line[], pageLines: Line[] = body) => {
     const text = body.map((l) => l.text).join('\n').trim();
     if (contentLength(text) < MIN_CONTENT_CHARS) return;
     chunks.push({
       idx: chunks.length,
       kind,
       headingPath,
-      pageStart: Math.min(...body.map((l) => l.page)),
-      pageEnd: Math.max(...body.map((l) => l.page)),
+      pageStart: Math.min(...pageLines.map((l) => l.page)),
+      pageEnd: Math.max(...pageLines.map((l) => l.page)),
       text,
     });
   };
@@ -119,7 +120,9 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
       table[0] = { page: table[0]!.page, text: `${caption}\n${table[0]!.text}` };
     }
     // The first row of a table block is its header; repeat it in every chunk so rows keep their meaning.
-    const [header, ...rows] = table;
+    const [header, ...longRows] = table;
+    // A row longer than a chunk (a cell holding a paragraph) is split, each part under the header.
+    const rows = longRows.flatMap((r) => splitLongLine(r, TARGET_CHARS - Math.min(header!.text.length, TARGET_CHARS / 2)));
     const path = currentPath();
     if (rows.length === 0) {
       emit('table', path, [header!]);
@@ -128,14 +131,14 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
       let len = header!.text.length;
       for (const row of rows) {
         if (group.length > 0 && len + row.text.length + 1 > TARGET_CHARS) {
-          emit('table', path, [header!, ...group]);
+          emit('table', path, [header!, ...group], group);
           group = [];
           len = header!.text.length;
         }
         group.push(row);
         len += row.text.length + 1;
       }
-      emit('table', path, [header!, ...group]);
+      emit('table', path, [header!, ...group], group);
     }
     table = [];
   };
@@ -179,6 +182,20 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
 
   if (table.length > 0) flushTable();
   flushProse();
+  // A very short document (one word, one line) is still searchable: one chunk with all of it.
+  if (chunks.length === 0) {
+    const all = lines.filter((l) => l.text.trim()).map((l) => ({ page: l.page, text: l.text }));
+    if (all.length > 0) {
+      chunks.push({
+        idx: 0,
+        kind: 'prose',
+        headingPath: '',
+        pageStart: Math.min(...all.map((l) => l.page)),
+        pageEnd: Math.max(...all.map((l) => l.page)),
+        text: all.map((l) => l.text).join('\n').slice(0, MAX_CHARS),
+      });
+    }
+  }
   return chunks;
 }
 

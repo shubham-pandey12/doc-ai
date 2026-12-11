@@ -48,6 +48,8 @@ export interface RetrievalResult {
   notFound: boolean;
   /** high: a passage clearly answers it; medium: related passages, the answer model decides. */
   confidence: Confidence;
+  /** partial: a count/list question whose matching passages did not all fit; the answer says so. */
+  coverage?: 'full' | 'partial';
   debug: Record<string, unknown>;
 }
 
@@ -65,6 +67,12 @@ const PER_DOC_CAP = 4;
 /** Comparisons need passages for every compared item. */
 const COMPARE_K = 8;
 const COMPARE_DOC_CAP = 6;
+/** Count / list / total questions: more passages, and whole sections around the best hits. */
+const AGGREGATE_POOL = 24;
+const AGGREGATE_K = 12;
+const AGGREGATE_DOC_CAP = 12;
+const AGGREGATE_SECTIONS = 3;
+const AGGREGATE_CHARS = 16000;
 /** Whole-document questions: how much of each document's opening is read. */
 const WHOLE_DOC_CHUNKS = 6;
 const WHOLE_DOC_CHARS = 7000;
@@ -172,8 +180,26 @@ function keywordSearch(userId: string, query: string, k: number): number[] {
   }
 }
 
-const FOLLOW_UP =
-  /^(and|but|also|so|then|what about|how about|same for|why|how come)\b|\b(it|its|that|this|those|these|they|them|their|there|he|she|his|her|him|former|latter|above|previous)\b/i;
+/** Openers that continue the previous question ("and for contractors?", "what about Q2?"). */
+const FOLLOW_UP_START = /^(and|but|also|so|then|what about|how about|same for|why|how come)\b/i;
+const PRONOUN = /\b(it|its|that|this|those|these|they|them|their|there|he|she|his|her|him|former|latter|above|previous)\b/i;
+const QUESTION_WORDS = new Set(
+  ('what which who whom whose when where why how is are was were do does did can could would should will the a an of ' +
+    'to in on for from with about and or does me tell give show list it its that this those these they them their there ' +
+    'he she his her him former latter above previous much many').split(' '),
+);
+
+/**
+ * A pronoun makes a question a follow-up only when the question has no referent of its own:
+ * "what is his name?" (nothing but the pronoun) is; "when does the refund policy apply and what
+ * does it cover?" ("it" = the refund policy) is not.
+ */
+function isFollowUp(question: string): boolean {
+  if (FOLLOW_UP_START.test(question.trim())) return true;
+  if (!PRONOUN.test(question)) return false;
+  const content = (question.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? []).filter((w) => w.length > 2 && !QUESTION_WORDS.has(w));
+  return content.length <= 2;
+}
 
 /**
  * Follow-ups ("and for AWS?", "when does it start?") are searched with the previous question as
@@ -182,7 +208,7 @@ const FOLLOW_UP =
 export function buildSearchQueries(question: string, history: HistoryTurn[]): string[] {
   const previous = [...history].reverse().find((m) => m.role === 'user')?.content.trim();
   // Only real follow-ups: a short standalone question ("name", "skills") is not one.
-  if (!previous || !FOLLOW_UP.test(question)) return [question];
+  if (!previous || !isFollowUp(question)) return [question];
   return [question, `${previous.slice(0, 500)}\n${question}`];
 }
 
@@ -190,21 +216,25 @@ function tokens(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
 }
 
+const numbersOf = (text: string) => [...new Set(text.match(/\d[\d,.]*/g) ?? [])].sort().join(' ');
+
 function overlap(a: Set<string>, b: Set<string>): number {
   let shared = 0;
   for (const t of a) if (b.has(t)) shared++;
   return shared / Math.max(1, Math.min(a.size, b.size));
 }
 
-function diversify(candidates: RetrievedPassage[], limit: number, perDocCap = PER_DOC_CAP): RetrievedPassage[] {
-  const kept: { p: RetrievedPassage; t: Set<string> }[] = [];
+export function diversify(candidates: RetrievedPassage[], limit: number, perDocCap = PER_DOC_CAP): RetrievedPassage[] {
+  const kept: { p: RetrievedPassage; t: Set<string>; n: string }[] = [];
   const perDoc = new Map<string, number>();
   for (const p of candidates) {
     if ((perDoc.get(p.documentId) ?? 0) >= perDocCap) continue;
     const t = tokens(p.text);
-    // Overlapping chunks repeat the same text; keep the better-ranked one only.
-    if (kept.some((k) => overlap(k.t, t) > 0.85)) continue;
-    kept.push({ p, t });
+    const n = numbersOf(p.text);
+    // Overlapping chunks repeat the same text; keep the better-ranked one only. Near-identical
+    // passages with different figures (two versions of a price table, Q1 vs Q2 rows) are both kept.
+    if (kept.some((k) => k.n === n && overlap(k.t, t) > 0.85)) continue;
+    kept.push({ p, t, n });
     perDoc.set(p.documentId, (perDoc.get(p.documentId) ?? 0) + 1);
     if (kept.length >= limit) break;
   }
@@ -311,7 +341,10 @@ export async function retrievePassages(
     .sort((a, b) => score(b) - score(a))
     .map((id) => toPassage(rows.get(id)!, similarity.get(id) ?? null));
 
-  const pool = diversify(ranked, POOL, comparing ? COMPARE_DOC_CAP : PER_DOC_CAP);
+  const aggregating = intent.kind === 'aggregate';
+  const pool = aggregating
+    ? diversify(ranked, AGGREGATE_POOL, AGGREGATE_DOC_CAP)
+    : diversify(ranked, POOL, comparing ? COMPARE_DOC_CAP : PER_DOC_CAP);
 
   if (intent.kind === 'wholedoc') {
     return wholeDocument(userId, question, pool, documentIds, named, { queries: queries.length, embedMs: t1 - t0 });
@@ -326,7 +359,7 @@ export async function retrievePassages(
   const scores = await rerankScores(followUp ? queries[1]! : question, pool.map(rerankText));
   const t2 = Date.now();
 
-  const finalK = comparing ? COMPARE_K : FINAL_K;
+  const finalK = comparing ? COMPARE_K : aggregating ? AGGREGATE_K : FINAL_K;
   const bestSimilarity = Math.max(0, ...pool.map((p) => p.similarity ?? 0));
   const bestQuestion = Math.max(0, ...pool.map((p) => questionSimilarity.get(p.chunkId) ?? 0));
   // A near-identical indexed question is strong evidence on its own.
@@ -347,7 +380,13 @@ export async function retrievePassages(
     confidence = bestSimilarity >= config.MIN_SCORE || matchesQuestion ? 'medium' : 'none';
   }
 
-  const passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
+  let passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
+  let coverage: RetrievalResult['coverage'];
+  if (aggregating && passages.length > 0) {
+    const expanded = expandSections(userId, passages, ordered.slice(finalK));
+    passages = expanded.passages;
+    coverage = expanded.partial ? 'partial' : 'full';
+  }
   const notFound = passages.length === 0;
 
   const debug = {
@@ -357,6 +396,7 @@ export async function retrievePassages(
     pool: pool.length,
     reranked: Boolean(scores),
     confidence,
+    ...(coverage ? { coverage, passages: passages.length } : {}),
     bestSimilarity: Number(bestSimilarity.toFixed(3)),
     bestQuestion: Number(bestQuestion.toFixed(3)),
     top: ordered.slice(0, 3).map((p) => ({
@@ -368,14 +408,74 @@ export async function retrievePassages(
   };
   console.log('[retrieve]', JSON.stringify(debug));
 
-  return { passages, closestMatches: notFound ? ordered.slice(0, 3) : [], notFound, confidence, debug };
+  return { passages, closestMatches: notFound ? ordered.slice(0, 3) : [], notFound, confidence, coverage, debug };
+}
+
+/**
+ * Count / list / total questions: items are usually spread over a whole section (a table split
+ * into row groups, a list across chunks). The sections of the best hits are read whole, in
+ * reading order, then the other hits, within a character budget. Partial when something relevant
+ * did not fit, so the answer can say it may be incomplete.
+ */
+function expandSections(
+  userId: string,
+  top: RetrievedPassage[],
+  rest: RetrievedPassage[],
+): { passages: RetrievedPassage[]; partial: boolean } {
+  const sections: { documentId: string; headingPath: string }[] = [];
+  for (const p of top) {
+    if (sections.length >= AGGREGATE_SECTIONS) break;
+    if (!sections.some((s) => s.documentId === p.documentId && s.headingPath === p.headingPath)) {
+      sections.push({ documentId: p.documentId, headingPath: p.headingPath });
+    }
+  }
+  const out: RetrievedPassage[] = [];
+  const seen = new Set<number>();
+  let used = 0;
+  let partial = false;
+  const add = (p: RetrievedPassage): boolean => {
+    if (seen.has(p.chunkId)) return true;
+    if (used + p.text.length > AGGREGATE_CHARS) return false;
+    seen.add(p.chunkId);
+    used += p.text.length;
+    out.push(p);
+    return true;
+  };
+  // The best hits first, then the rest of their sections in reading order.
+  for (const p of top.slice(0, AGGREGATE_SECTIONS)) add(p);
+  for (const s of sections) {
+    const rows = db
+      .prepare(
+        `SELECT c.id, c.document_id, d.filename, c.heading_path, c.kind, c.page_start, c.page_end, c.text
+         FROM chunks c JOIN documents d ON d.id = c.document_id
+         WHERE c.document_id = ? AND c.heading_path = ? AND c.user_id = ? AND d.user_id = ?
+           AND d.status = 'ready' AND d.embed_space = ?
+         ORDER BY c.idx`,
+      )
+      .all(s.documentId, s.headingPath, userId, userId, EMBED_SPACE) as unknown as ChunkRow[];
+    let prev: RetrievedPassage | null = null;
+    for (const r of rows) {
+      const base = toPassage(r, null);
+      const p = prev && prev.kind === 'prose' && base.kind === 'prose' ? { ...base, text: trimOverlap(prev.text, base.text) } : base;
+      if (!add(p)) {
+        partial = true;
+        break;
+      }
+      prev = base;
+    }
+  }
+  for (const p of top) if (!add(p)) partial = true;
+  // Hits that were relevant but beyond the passage limit: coverage is not complete.
+  if (rest.some((p) => !seen.has(p.chunkId) && (p.relevance ?? -Infinity) >= config.MIN_RERANK_SCORE)) partial = true;
+  return { passages: out, partial };
 }
 
 /** Removes the start of `next` that repeats the end of `prev` (chunks overlap by up to ~200 chars). */
 export function trimOverlap(prev: string, next: string): string {
   const max = Math.min(prev.length, next.length, 400);
   for (let n = max; n >= 20; n--) {
-    if (prev.endsWith(next.slice(0, n))) return next.slice(n).trimStart();
+    // Never empties a chunk: one wholly repeated in the previous one is kept as it is.
+    if (prev.endsWith(next.slice(0, n))) return next.slice(n).trimStart() || next;
   }
   return next;
 }
@@ -401,7 +501,9 @@ function wholeScope(userId: string, documentIds: string[] | undefined, namedFile
     n: number;
     c: number;
   };
-  if (size.c === 0 || size.n > limit) return null;
+  // Overlap between chunks is removed before measuring, so the check counts what is actually sent.
+  // (Overlap is at most ~200 characters per chunk: anything above that cannot fit.)
+  if (size.c === 0 || size.n - size.c * 400 > limit) return null;
 
   const rows = db
     .prepare(
@@ -416,6 +518,7 @@ function wholeScope(userId: string, documentIds: string[] | undefined, namedFile
     if (!text.trim()) continue;
     passages.push({ ...toPassage(r, null), text });
   }
+  if (passages.reduce((n, p) => n + p.text.length, 0) > limit) return null;
   const debug = { intent: 'whole-scope', documents: new Set(rows.map((r) => r.document_id)).size, passages: passages.length, chars: size.n };
   console.log('[retrieve]', JSON.stringify(debug));
   return { passages, closestMatches: [], notFound: false, confidence: 'high', debug };
