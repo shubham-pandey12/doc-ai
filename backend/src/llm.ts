@@ -45,6 +45,8 @@ export interface GenerateTextInput {
   models?: string[];
   /** Give up on a model that has sent nothing after this long (default 12s, for interactive answers). */
   firstTokenTimeoutMs?: number;
+  /** Called when the model stopped because it hit maxTokens: the text is incomplete. */
+  onTruncated?: () => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -157,6 +159,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           },
         });
         for await (const chunk of stream) {
+          if (chunk.candidates?.[0]?.finishReason === 'MAX_TOKENS') input.onTruncated?.();
           const text = chunk.text;
           if (text) {
             if (!emitted) clearTimeout(stallTimer);
@@ -240,6 +243,7 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
       { signal },
     );
     for await (const event of stream) {
+      if (event.type === 'message_delta' && event.delta.stop_reason === 'max_tokens') input.onTruncated?.();
       if (event.type === 'content_block_delta' && event.delta.type === 'text_delta' && event.delta.text) {
         emitted = true;
         yield event.delta.text;
@@ -260,18 +264,27 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
  * passage, cited [1], streamed word by word, or the not-found reply when there is no passage.
  */
 async function* streamFake(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
-  // Test double: answers with the line of passage 1 that shares the most words with the question.
-  const match = /<passage id="1"([^>]*)>\n([\s\S]*?)\n<\/passage>/.exec(input.prompt);
-  // A table's first line is its header row, never an answer.
-  const passage = match && /type="table"/.test(match[1]!) ? match[2]!.split('\n').slice(1).join('\n') : match?.[2];
+  // Test double: answers with the passage line that shares the most words with the question,
+  // cited with that passage's number (a table's first line is its header row, never an answer).
   const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
-  const words = (t: string) => new Set(t.toLowerCase().match(/[a-z0-9$,]{3,}/g) ?? []);
+  const common = new Set(['the', 'for', 'and', 'what', 'is', 'are', 'how', 'much', 'many', 'of', 'in', 'to', 'do', 'does', 'get']);
+  const words = (t: string) => new Set((t.toLowerCase().match(/[a-z0-9$,]{2,}/g) ?? []).filter((w) => !common.has(w)));
   const q = words(question);
-  const best = (passage?.split('\n') ?? [])
-    .filter((l) => l.trim().length > 0)
-    .map((l) => ({ l, score: [...words(l)].filter((w) => q.has(w)).length }))
-    .sort((a, b) => b.score - a.score)[0]?.l;
-  const answer = best ? `${best.replace(/[.\s]+$/, '')} [1].` : "I couldn't find this in your documents.";
+  const candidates: { l: string; id: string; w: Set<string> }[] = [];
+  for (const m of input.prompt.matchAll(/<passage id="(\d+)"([^>]*)>\n([\s\S]*?)\n<\/passage>/g)) {
+    const lines = /type="table"/.test(m[2]!) ? m[3]!.split('\n').slice(1) : m[3]!.split('\n');
+    for (const l of lines) if (l.trim()) candidates.push({ l, id: m[1]!, w: words(l) });
+  }
+  // Rare question words count more (like a real model, "Datadog" beats "budget").
+  const df = (w: string) => candidates.filter((c) => c.w.has(w)).length;
+  let best: { l: string; id: string; score: number } | undefined;
+  for (const c of candidates) {
+    const score = [...c.w].filter((w) => q.has(w)).reduce((sum, w) => sum + 1 / df(w), 0);
+    if (!best || score > best.score) best = { l: c.l, id: c.id, score };
+  }
+  // Like a real model, refuse when no line shares a word with the question.
+  if (best && best.score === 0) best = undefined;
+  const answer = best ? `${best.l.replace(/[.\s]+$/, '')} [${best.id}].` : "I couldn't find this in your documents.";
   for (const word of answer.split(/(?<= )/)) {
     if (signal.aborted) throw abortError(signal);
     await new Promise((r) => setTimeout(r, 2));

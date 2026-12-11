@@ -274,31 +274,119 @@ describe('derived answers', () => {
   const resume = [
     passage('Moresand Technologies | Bengaluru. Software Development Engineer 2 | Mar 2025 - Present', 'Work Experience'),
     passage('MAQ Software | Noida. Software Engineer 1 | Apr 2024 - Feb 2025', 'Work Experience'),
+    passage('Techolution | Remote. Full Stack Developer | Jul 2023 - Mar 2024', 'Work Experience'),
   ];
+  const ask = (raw: string, p: RetrievedPassage[], question: string) => enforceGrounding(raw, p, { question }).content;
 
-  it('keeps a count that matches the listed items and drops one that does not', () => {
-    const ok = enforceGrounding('- Moresand Technologies [1]\n- MAQ Software [2]\n\nThat is 2 companies [1][2].', resume);
-    assert.match(ok.content, /2 companies/);
-    const bad = enforceGrounding('- Moresand Technologies [1]\n- MAQ Software [2]\n\nThat is 7 companies [1][2].', resume);
-    assert.doesNotMatch(bad.content, /7 companies/);
+  it('accepts a count of the cited items the answer lists, when the question asks for one', () => {
+    const raw = '- Moresand Technologies [1]\n- MAQ Software [2]\n- Techolution [3]\n\nThat is 3 companies [1][2][3].';
+    assert.match(ask(raw, resume, 'total number of companies'), /3 companies/);
+    assert.doesNotMatch(ask(raw.replace('3 companies', '7 companies'), resume, 'total number of companies'), /7 companies/);
+    // Not asked for a count: a number that is not in the passages is not accepted.
+    assert.doesNotMatch(ask(raw, resume, 'where did he work'), /3 companies/);
   });
 
-  it('accepts a count of items named in the same sentence', () => {
-    const r = enforceGrounding('He worked at 2 companies: Moresand Technologies and MAQ Software [1][2].', resume);
-    assert.match(r.content, /2 companies/);
+  it('never counts the "and" inside a name (Codex #1)', () => {
+    const p = [passage('The sole contractor is Johnson and Johnson.')];
+    assert.doesNotMatch(ask('There are 2 companies: Johnson and Johnson [1].', p, 'how many companies signed'), /2 companies/);
   });
 
-  it('accepts sums and year differences of cited figures', () => {
-    const p = [passage('Hardware: $1,200. Software: $300. Joined in 2020, left in 2024.')];
-    assert.match(enforceGrounding('The total is $1,500 [1].', p).content, /1,500/);
-    assert.match(enforceGrounding('That is 4 years [1].', p).content, /4 years/);
-    assert.doesNotMatch(enforceGrounding('The total is $9,999 [1].', p).content, /9,999/);
+  it('does not count an unrelated list unless its items are cited', () => {
+    const p = [passage('Eligible country: India.')];
+    const raw = '- France\n- Spain\n\nThere are 2 eligible countries [1].';
+    assert.doesNotMatch(ask(raw, p, 'how many eligible countries'), /2 eligible/);
   });
 
-  it('lets list items inherit the citation their list closes with', () => {
-    const r = enforceGrounding('Employers:\n- Moresand Technologies\n- MAQ Software [1][2]', resume);
-    assert.match(r.content, /Moresand Technologies/);
-    assert.match(r.content, /MAQ Software/);
+  it('accepts totals of figures the answer states, repeats and 3+ terms included (Codex #14)', () => {
+    const p = [passage('Permit: $50. Parking: $50. Inspection: $20.')];
+    assert.match(ask('Permit $50 and parking $50 [1]. The total is $100 [1].', p, 'cost together'), /\$100/);
+    assert.match(ask('Permit $50, parking $50 and inspection $20 [1]. Together that is $120 [1].', p, 'total'), /\$120/);
+  });
+
+  it('rejects a sum stated as a single fact, or a sign flip (Codex #2)', () => {
+    const meal = [passage('Meal: $40. Parking: $30.')];
+    assert.doesNotMatch(ask('The meal reimbursement is $70 [1].', meal, 'meal reimbursement'), /\$70/);
+    const ledger = [passage('Closing balance: -500.')];
+    assert.doesNotMatch(ask('The closing balance is 500 [1].', ledger, 'final balance'), /500/);
+    assert.match(ask('The closing balance is -500 [1].', ledger, 'final balance'), /-500/);
+  });
+
+  it('accepts a duration between cited dates, and to "present" only when the answer says so', () => {
+    const p = [passage('Joined in 2020, left in 2024.')];
+    assert.match(ask('He joined in 2020 and left in 2024, so 4 years [1].', p, 'how long'), /4 years/);
+    assert.doesNotMatch(ask('He worked there 9 years [1].', p, 'how long'), /9 years/);
+  });
+
+  it('inherits a list citation only for items the cited passage supports (Codex #3)', () => {
+    const p = [passage('Rail travel is eligible for reimbursement.')];
+    const r = enforceGrounding('Eligible travel:\n- Airfare is eligible\n- Rail travel is eligible [1]', p);
+    assert.doesNotMatch(r.content, /Airfare/);
+    assert.match(r.content, /Rail travel/);
+    const ok = enforceGrounding('Employers:\n- Moresand Technologies\n- MAQ Software [1][2]', resume);
+    assert.match(ok.content, /Moresand Technologies/);
+  });
+
+  it('drops an uncited claim hidden behind a missing-information note (Codex #3)', () => {
+    const p = [passage('Employees get 20 days of leave.')];
+    const r = enforceGrounding('The policy does not mention bonuses, but employees get a company car.', p);
+    assert.doesNotMatch(r.content, /company car/);
+    assert.match(enforceGrounding('The policy does not mention bonuses.', p).content, /does not mention bonuses/);
+  });
+
+  it('keeps a markdown table header when its data rows are cited (Codex #21)', () => {
+    const p = [passage('Meal: $40. Parking: $30.')];
+    const r = enforceGrounding('| Item | Amount |\n|---|---|\n| Meal | $40 [1] |\n| Parking | $30 [1] |', p);
+    assert.match(r.content, /\| Item \| Amount \|/);
+    assert.match(r.content, /\|---\|---\|/);
+    assert.match(r.content, /Parking/);
+    const none = enforceGrounding('| Item | Amount |\n|---|---|\n| Taxi | $99 |', p);
+    assert.equal(none.content, '');
+  });
+
+  it('rejects a total that leaves out a listed figure (review #1)', () => {
+    const p = [passage('Tuition $500. Housing $300. Books $200. Lab $100.')];
+    const raw = 'Fees:\n- Tuition $500 [1]\n- Housing $300 [1]\n- Books $200 [1]\n- Lab $100 [1]\n\nThe total fees are $1,000 [1].';
+    assert.doesNotMatch(ask(raw, p, 'total fees'), /1,000/);
+    assert.match(ask(raw.replace('$1,000', '$1,100'), p, 'total fees'), /1,100/);
+  });
+
+  it('rejects a number that merely equals a gap between two years (review #2)', () => {
+    const p = [passage('Joined in 2019. Promoted in 2023.')];
+    assert.doesNotMatch(ask('Between 2019 and 2023 he earned 4 awards [1].', p, 'awards'), /4 awards/);
+  });
+
+  it('accepts a duration only as the span of the listed years', () => {
+    const p = [passage('2019: joined. 2021: promoted. 2023: left.')];
+    assert.match(ask('He joined in 2019 and left in 2023, so 4 years [1].', p, 'how long'), /4 years/);
+    assert.doesNotMatch(ask('He joined in 2019 and left in 2023, so 2 years [1].', p, 'how long'), /2 years/);
+  });
+
+  it('drops a missing-information note that carries a claim (review #3)', () => {
+    const p = [passage('Employees get 20 days of leave.')];
+    assert.doesNotMatch(enforceGrounding('The CEO is not mentioned, so it is Bob.', p).content, /Bob/);
+    assert.doesNotMatch(enforceGrounding('No information on salary and he earns well.', p).content, /earns well/);
+  });
+
+  it('counts only the list next to the count, and not for "total" questions (review #4)', () => {
+    const p = [passage('Companies: Alpha, Beta. Skills: Rust.')];
+    const raw = 'Companies:\n- Alpha [1]\n- Beta [1]\n\nSkills:\n- Rust [1]\n\nThat is 3 companies [1].';
+    assert.doesNotMatch(ask(raw, p, 'how many companies'), /3 companies/);
+    const ok = 'Companies:\n- Alpha [1]\n- Beta [1]\n\nThat is 2 firms [1].';
+    assert.match(ask(ok, p, 'how many companies'), /2 firms/);
+    assert.doesNotMatch(ask(ok, p, 'what is the total salary'), /2 firms/);
+  });
+
+  it('adds up more than 14 listed figures (review #5)', () => {
+    const items = Array.from({ length: 16 }, (_, i) => (i + 1) * 10);
+    const p = [passage(items.map((v, i) => 'Item' + (i + 1) + ': $' + v + '.').join(' '))];
+    const raw = items.map((v, i) => '- Item' + (i + 1) + ': $' + v + ' [1]').join('\n') + '\n\nThe total is $1,360 [1].';
+    assert.match(ask(raw, p, 'total'), /1,360/);
+  });
+
+  it('inherits citations by whole words, and for short items (review #6, #7)', () => {
+    const p = [passage('Javascript expertise. Clients: AWS, IBM.')];
+    assert.doesNotMatch(enforceGrounding('Skills:\n- Java expert\n- Javascript expertise [1]', p).content, /Java expert/);
+    assert.match(enforceGrounding('Clients:\n- AWS\n- IBM [1]', p).content, /AWS/);
   });
 
   it('notes when unverifiable statements were removed', () => {

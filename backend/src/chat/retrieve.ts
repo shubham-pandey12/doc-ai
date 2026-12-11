@@ -275,6 +275,11 @@ export async function retrievePassages(
   const k = filtered ? CANDIDATES * 4 : CANDIDATES;
   const comparing = intent.kind === 'compare';
 
+  // Small scopes are read whole and the answer model decides whether they answer the question.
+  // No pre-LLM refusal here: measured on a resume, related short questions ("skills" 0.58, "total
+  // number of companies" 0.57) and unrelated ones ("his salary" 0.57, "weather today" 0.53) overlap
+  // in both vector similarity and reranker score, so any threshold refuses answerable questions.
+  // The cost is one LLM call for an unrelated question in a small library.
   const whole = wholeScope(userId, documentIds, intent.namedDocuments ?? []);
   if (whole) return whole;
 

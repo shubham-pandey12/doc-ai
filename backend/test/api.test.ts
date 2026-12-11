@@ -154,17 +154,17 @@ describe('chat API (end to end)', () => {
     assert.equal(r.body.message.notFound, false);
     assert.equal(r.body.message.sources[0].filename, 'sample-table.pdf');
     assert.match(r.body.message.sources[0].excerpt, /Datadog/);
-    assert.match(r.body.message.content, /\[1\]/);
+    assert.match(r.body.message.content, /\[\d+\]/);
   });
 
-  it('refuses unrelated questions without calling the LLM', async () => {
+  it('refuses unrelated questions', async () => {
+    // Small libraries are read whole and the answer model refuses; larger ones may refuse before any LLM call.
     for (const q of ['What is the capital of France?', 'Write me a poem about cats', "What is the CEO's salary?"]) {
       const r = await alice.ask(q);
       assert.equal(r.status, 200);
       assert.equal(r.body.message.notFound, true, q);
       assert.equal(r.body.message.sources.length, 0);
     }
-    assert.match(serverLog, /llm=0, notFound=true/);
   });
 
   it('streams draft text, then the grounded final message', async () => {
@@ -274,7 +274,8 @@ describe('chat API (end to end)', () => {
   it('enriches documents in the background and searches their questions', async () => {
     for (let i = 0; i < 100 && !/\[enrich\] sample-notes\.txt/.test(serverLog); i++) await sleep(100);
     assert.match(serverLog, /\[enrich\] sample-policy\.pdf: \d+ questions/);
-    assert.match(serverLog, /"bestQuestion":0\.\d+/);
+    // The enrichment questions are searched on the search path (small libraries are read whole).
+    if (process.env.WHOLE_CONTEXT_MAX_CHARS === '0') assert.match(serverLog, /"bestQuestion":0\.\d+/);
   });
 
   it('reports the local models in the health check', async () => {
