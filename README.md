@@ -23,7 +23,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 ## How it works
 
-**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into chunks that keep their section path and pages (table chunks repeat their header row), embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction.
+**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. For PDF tables with consistent columns, later pages inherit the column headers when the PDF omits them. Each table passage cites the page containing its data rows.
 
 **Ask.** A rule-based router decides how to handle the question (greeting, question about your library, summary, comparison, count/list, lookup); it never decides the answer.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
@@ -72,7 +72,7 @@ With question generation removed, the six-document retrieval eval (December 2026
 ## What we didn't build, and why
 
 - **OCR for scanned PDFs.** Detected and refused with a clear message. OCR adds a large dependency and its errors would undermine "wrong answer is worse than none".
-- **Full table reconstruction** (merged cells, multi-page tables with changing columns, complex multi-column layouts). We handle header-repeating tables and simple two-column pages; the rest is read as text in reading order.
+- **Full table reconstruction.** Merged cells, cells wrapped across multiple lines, and tables whose columns shift between pages without a repeated header can lose structure. Simple two-column prose layouts are supported.
 - **Bounded-memory extraction for very large PDFs.** Files are capped at 25 MB; a whole PDF's text is held in memory while it is indexed.
 - **Multiple conversations, version history.** One chat history per user; only the latest version of a file is kept.
 - **Server-side session revocation.** Sessions are signed cookies valid for 7 days; logging out clears the cookie but does not revoke a copied token.

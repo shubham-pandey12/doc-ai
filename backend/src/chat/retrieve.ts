@@ -495,7 +495,8 @@ function wholeScope(userId: string, documentIds: string[] | undefined, namedFile
   const passages: RetrievedPassage[] = [];
   for (const r of rows) {
     const prev = passages[passages.length - 1];
-    const text = prev && prev.documentId === r.document_id ? trimOverlap(prev.text, r.text) : r.text;
+    const text = prev?.kind === 'prose' && r.kind === 'prose' && prev.documentId === r.document_id
+      ? trimOverlap(prev.text, r.text) : r.text;
     if (!text.trim()) continue;
     passages.push({ ...toPassage(r, null), text });
   }

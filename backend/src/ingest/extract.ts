@@ -16,6 +16,8 @@ export interface ExtractedLine {
   kind: LineKind;
   /** 1 = top-level heading. Only set for headings. */
   level?: number;
+  /** On the first PDF data row of a table block. The header is context, even on later pages. */
+  tableHeader?: string;
 }
 
 export interface ExtractedDocument {
@@ -53,9 +55,16 @@ export interface RawLine {
   fontSize: number;
   isTable: boolean;
   /** The line's gap-separated cells and where each starts (for two-column detection). */
-  cells: { text: string; x: number }[];
+  cells: PdfCell[];
+  fontName?: string;
   /** Right edge of the line's last item. */
   right: number;
+}
+
+interface PdfCell {
+  text: string;
+  x: number;
+  right?: number;
 }
 
 interface PositionedItem {
@@ -65,18 +74,19 @@ interface PositionedItem {
   width: number;
   charWidth: number;
   fontSize: number;
+  fontName?: string;
 }
 
 function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
   const items: PositionedItem[] = [];
   for (const raw of rawItems) {
     if (typeof raw !== 'object' || raw === null || !('str' in raw) || !('transform' in raw)) continue;
-    const item = raw as { str: string; transform: number[]; width?: number };
+    const item = raw as { str: string; transform: number[]; width?: number; fontName?: string };
     if (!item.str || !item.str.trim()) continue;
     const t = item.transform;
     const fontSize = Math.hypot(t[2] ?? 0, t[3] ?? 0) || Math.hypot(t[0] ?? 0, t[1] ?? 0) || 10;
     const width = item.width && item.width > 0 ? item.width : item.str.length * fontSize * 0.5;
-    items.push({ str: item.str, x: t[4] ?? 0, y: t[5] ?? 0, width, charWidth: width / Math.max(item.str.length, 1), fontSize });
+    items.push({ str: item.str, x: t[4] ?? 0, y: t[5] ?? 0, width, charWidth: width / Math.max(item.str.length, 1), fontSize, fontName: item.fontName });
   }
 
   items.sort((a, b) => b.y - a.y || a.x - b.x);
@@ -95,22 +105,23 @@ function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
   const lines: RawLine[] = [];
   for (const group of groups) {
     group.items.sort((a, b) => a.x - b.x);
-    const cells: { text: string; x: number }[] = [];
+    const cells: PdfCell[] = [];
     for (let i = 0; i < group.items.length; i++) {
       const curr = group.items[i]!;
       const piece = curr.str.trim();
       const cell = cells[cells.length - 1];
       if (!cell) {
-        cells.push({ text: piece, x: curr.x });
+        cells.push({ text: piece, x: curr.x, right: curr.x + curr.width });
         continue;
       }
       const prev = group.items[i - 1]!;
       const gap = curr.x - (prev.x + prev.width);
       // A wide horizontal gap separates table cells (or page columns): a new cell.
       if (gap > ((prev.charWidth + curr.charWidth) / 2) * 2) {
-        cells.push({ text: piece, x: curr.x });
+        cells.push({ text: piece, x: curr.x, right: curr.x + curr.width });
       } else {
         cell.text += (gap > 0.5 || /\s$/.test(prev.str) ? ' ' : '') + piece;
+        cell.right = Math.max(cell.right ?? cell.x, curr.x + curr.width);
       }
     }
     for (const c of cells) c.text = c.text.replace(/\s{2,}/g, ' ').trim();
@@ -123,6 +134,7 @@ function reconstructLines(rawItems: unknown[], page: number): RawLine[] {
         page,
         text,
         fontSize: Math.max(...group.items.map((i) => i.fontSize)),
+        fontName: group.items[0]!.fontName,
         isTable: kept.length >= 2,
         cells: kept,
         right: last.x + last.width,
@@ -201,8 +213,116 @@ export function stripHeadersAndFooters(pages: RawLine[][]): RawLine[][] {
   );
 }
 
+interface PdfTable {
+  header: RawLine;
+  examples: RawLine[];
+  firstPageRow?: RawLine;
+}
+
+const normalizeHeader = (text: string) => text.toLowerCase().replace(/\s+/g, ' ').trim();
+const numericCell = (text: string) => /\d/.test(text) && /^[\s\d,.%$€£¥₹()+−-]+$/.test(text);
+
+/** Place a data row under the original columns, leaving empty cells in their original slots. */
+function alignTableRow(row: RawLine, table: PdfTable): string[] | null {
+  const result = Array<string>(table.header.cells.length).fill('');
+  let next = 0;
+  for (const cell of row.cells) {
+    let best = -1;
+    let distance = 11;
+    for (let col = next; col < result.length; col++) {
+      for (const example of [table.header, ...table.examples]) {
+        const anchor = example.cells[col]!;
+        const left = Math.abs(cell.x - anchor.x);
+        const right = cell.right !== undefined && anchor.right !== undefined ? Math.abs(cell.right - anchor.right) : Infinity;
+        if (Math.min(left, right) < distance) {
+          best = col;
+          distance = Math.min(left, right);
+        }
+      }
+    }
+    if (best < 0) return null;
+    result[best] = cell.text;
+    next = best + 1;
+  }
+  return result;
+}
+
+function continuesTable(rows: RawLine[], table: PdfTable): boolean {
+  const first = rows[0]!;
+  if (first.fontName && first.fontName === table.header.fontName && table.examples.length > 0 &&
+      table.examples.every((row) => row.fontName !== first.fontName)) return false;
+  const cells = alignTableRow(first, table);
+  if (!cells || !rows.every((row) => alignTableRow(row, table))) return false;
+  // A page can start a different table at the same x positions. A new text label in a
+  // consistently numeric column is evidence of a new header, rather than a continuation row.
+  return !cells.some((cell, col) => cell && !numericCell(cell) && table.examples.length >= 2 &&
+    table.examples.every((row) => numericCell(row.cells[col]!.text)));
+}
+
+function pdfTableRows(pages: RawLine[][]): Map<RawLine, ExtractedLine | null> {
+  const result = new Map<RawLine, ExtractedLine | null>();
+  const recordRows = (table: PdfTable, rows: RawLine[]) => {
+    for (const [i, row] of rows.entries()) {
+      result.set(row, {
+        page: row.page,
+        kind: 'table',
+        text: alignTableRow(row, table)?.join(' | ') ?? row.text,
+        ...(i === 0 ? { tableHeader: table.header.text } : {}),
+      });
+    }
+  };
+  let previous: PdfTable | undefined;
+  let previousPageLead: string | undefined;
+  for (const lines of pages) {
+    const fromPreviousPage = previous;
+    const priorLead = previousPageLead;
+    previousPageLead = lines[0]?.isTable ? undefined : lines[0]?.text;
+    previous = undefined;
+    for (let start = 0; start < lines.length;) {
+      if (!lines[start]!.isTable) {
+        start++;
+        continue;
+      }
+      let end = start + 1;
+      while (end < lines.length && lines[end]!.isTable) end++;
+      const block = lines.slice(start, end);
+      const first = block[0]!;
+      const atTop = start === 0 || (start === 1 &&
+        (previousPageLead === priorLead || /\b(?:continued|cont\.)\)?\s*$/i.test(lines[0]!.text)));
+      const candidate = atTop ? fromPreviousPage : undefined;
+      const repeated = candidate && normalizeHeader(first.text) === normalizeHeader(candidate.header.text);
+      const inherited = candidate && !repeated && continuesTable(block, candidate) ? candidate : undefined;
+      if (inherited || repeated || block.length >= 3) {
+        const rows = inherited ? block : block.slice(1);
+        const table = inherited ?? {
+          header: first,
+          examples: rows.filter((row) => row.cells.length === first.cells.length).slice(0, 4),
+        };
+        if ((inherited || repeated) && candidate?.firstPageRow) {
+          result.set(candidate.header, null);
+          recordRows(candidate, [candidate.firstPageRow]);
+          delete candidate.firstPageRow;
+        }
+        if (rows.length > 0) {
+          if (!inherited) result.set(first, null);
+          recordRows(table, rows);
+        }
+        if (end === lines.length) previous = table;
+      } else if (end === lines.length && block.length === 2 && first.cells.length === block[1]!.cells.length) {
+        // A table can start with just one row at the bottom of a page. Treat these as layout
+        // lines unless the next page supplies evidence that the table continues.
+        const row = block[1]!;
+        previous = { header: first, examples: [row], firstPageRow: row };
+      }
+      start = end;
+    }
+  }
+  return result;
+}
+
 function classifyPdfLines(pages: RawLine[][]): ExtractedLine[] {
   const all = pages.flat();
+  const rows = pdfTableRows(pages);
   // Body font size = the size carrying the most characters.
   const weight = new Map<number, number>();
   for (const l of all) {
@@ -219,17 +339,20 @@ function classifyPdfLines(pages: RawLine[][]): ExtractedLine[] {
     ),
   ].sort((a, b) => b - a);
 
-  return all.map((l) => {
-    if (l.isTable) return { page: l.page, text: l.text, kind: 'table' as const };
+  return all.flatMap((l): ExtractedLine[] => {
+    const row = rows.get(l);
+    if (row === null) return [];
+    if (row) return [row];
+    if (l.isTable) return [{ page: l.page, text: l.text, kind: 'table' }];
     const ratio = l.fontSize / bodySize;
     if (looksLikeHeading(l.text, ratio)) {
       // Larger fonts rank higher; numbering ("2.3") nests below the font-size level it appears at.
       const depth = numberedDepth(l.text) ?? 1;
       const sizeRank = headingSizes.indexOf(Math.round(l.fontSize * 2) / 2);
       const level = (sizeRank >= 0 ? sizeRank + 1 : headingSizes.length + 1) + (depth - 1);
-      return { page: l.page, text: l.text, kind: 'heading' as const, level };
+      return [{ page: l.page, text: l.text, kind: 'heading', level }];
     }
-    return { page: l.page, text: l.text, kind: 'text' as const };
+    return [{ page: l.page, text: l.text, kind: 'text' }];
   });
 }
 

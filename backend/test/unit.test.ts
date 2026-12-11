@@ -522,6 +522,7 @@ describe('Phase 4: ingestion quality', () => {
     ];
     const tables = chunkDocument(lines).filter((c) => c.kind === 'table');
     assert.ok(tables.some((c) => c.pageStart === 2), "a chunk of page-2 rows cites page 2, not the header's page 1");
+    assert.ok(tables.every((c) => c.pageStart === c.pageEnd), 'table chunks never mix rows from different pages');
     assert.ok(tables.every((c) => c.text.startsWith('Vendor | Notes | Cost')));
     assert.ok(tables.every((c) => c.text.length <= 1300), 'no chunk is oversized');
   });

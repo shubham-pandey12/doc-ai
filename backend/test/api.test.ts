@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { makeLongTablePdf } from './fixtures/long-table.js';
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const samplesDir = path.resolve(backendDir, '../samples');
@@ -64,7 +65,7 @@ class Client {
   async waitReady() {
     for (let i = 0; i < 200; i++) {
       const { body } = await this.json('GET', '/api/documents');
-      const docs = body.documents as { status: string; filename: string; error: string | null }[];
+      const docs = body.documents as { status: string; filename: string; error: string | null; pages: number | null }[];
       const failed = docs.find((d) => d.status === 'failed');
       if (failed) throw new Error(`${failed.filename} failed: ${failed.error}`);
       if (docs.every((d) => d.status === 'ready')) return docs;
@@ -354,6 +355,36 @@ describe('chat API (end to end)', () => {
     assert.equal(r.body.message.sources[0].filename, 'sample-table.pdf');
     assert.match(r.body.message.sources[0].excerpt, /Datadog/);
     assert.match(r.body.message.content, /\[\d+\]/);
+  });
+
+  it('answers from continued PDF table rows and cites their exact pages', async () => {
+    const reader = new Client();
+    await reader.signup('table-citations');
+    const filename = 'procurement-register.pdf';
+    const { status, body } = await reader.upload(filename, await makeLongTablePdf());
+    assert.equal(status, 201);
+    const [doc] = await reader.waitReady();
+    assert.equal(doc?.pages, 13);
+
+    const cases = [
+      ['What is the yearly budget for Cedarpoint Transit?', '$72,600', 'Supplier | Service Description | Yearly Budget | Status', 2],
+      ['What is the yearly budget for Sunbird Systems?', '$81,375', 'Supplier | Service Description | Yearly Budget | Status', 6],
+      ['What is the yearly budget for Osprey Network?', '$93,750', 'Supplier | Service Description | Yearly Budget | Status', 12],
+      ['What is the room number for the Heron Router?', '5721', 'Asset | Location | Room Number | Category', 13],
+    ] as const;
+    for (const [question, value, header, page] of cases) {
+      const r = await reader.ask(question, [body.document.id]);
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      const { message } = r.body;
+      assert.ok(message.content.includes(value), `${question}: ${message.content}`);
+      assert.equal(message.sources.length, 1);
+      const [source] = message.sources;
+      assert.equal(source.filename, filename);
+      assert.equal(source.page, page);
+      assert.equal(source.pageEnd, page);
+      assert.equal(source.excerpt.split('\n').filter((line: string) => line === header).length, 1);
+      if (page === 12) assert.ok(source.excerpt.includes('Osprey Network |  | $93,750 | Active'));
+    }
   });
 
   it('refuses unrelated questions', async () => {

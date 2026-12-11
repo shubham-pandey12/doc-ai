@@ -1,7 +1,7 @@
 import type { ExtractedLine } from './extract.js';
 
 /** Bump when chunking changes: stored documents are re-indexed automatically on startup. */
-export const CHUNKER_VERSION = 4;
+export const CHUNKER_VERSION = 5;
 
 export interface Chunk {
   idx: number;
@@ -55,13 +55,14 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
   let prose: Line[] = [];
   let prosePath = '';
   let table: Line[] = [];
+  let pdfTableHeader: string | undefined;
 
   const currentPath = () => stack.map((h) => h.text).join(' › ');
 
   /** pageLines: the lines whose pages the chunk cites (a table's rows, not its repeated header). */
   const emit = (kind: Chunk['kind'], headingPath: string, body: Line[], pageLines: Line[] = body) => {
     const text = body.map((l) => l.text).join('\n').trim();
-    if (contentLength(text) < MIN_CONTENT_CHARS) return;
+    if (kind === 'prose' && contentLength(text) < MIN_CONTENT_CHARS) return;
     chunks.push({
       idx: chunks.length,
       kind,
@@ -99,52 +100,47 @@ export function chunkDocument(lines: ExtractedLine[]): Chunk[] {
 
   const flushTable = () => {
     if (table.length === 0) return;
-    if (table.length < MIN_TABLE_LINES) {
+    if (!pdfTableHeader && table.length < MIN_TABLE_LINES) {
       if (prose.length === 0) prosePath = currentPath();
       prose.push(...table);
       table = [];
       return;
     }
-    // A real table: a short prose line right before it is usually its caption.
+    const [headerLine, ...otherLines] = table;
+    const header = { page: headerLine!.page, text: pdfTableHeader ?? headerLine!.text };
+    const data = pdfTableHeader ? table : otherLines;
+    // A short prose line immediately above a table on the same page can be its caption.
     const last = prose[prose.length - 1];
-    if (last && last.text.length <= 120 && /:$|table/i.test(last.text)) {
+    if (last && last.page === header.page && last.text.length <= 120 && /:$|table/i.test(last.text)) {
       prose.pop();
-      table.unshift(last);
+      header.text = `${last.text}\n${header.text}`;
     }
     flushProse();
-    // A caption line may precede the first row; fold it into the header.
-    const firstRow = table.findIndex((l) => l.text.includes(' | '));
-    if (firstRow > 0) {
-      const caption = table.slice(0, firstRow).map((l) => l.text).join(' ');
-      table = table.slice(firstRow);
-      table[0] = { page: table[0]!.page, text: `${caption}\n${table[0]!.text}` };
-    }
-    // The first row of a table block is its header; repeat it in every chunk so rows keep their meaning.
-    const [header, ...longRows] = table;
-    // A row longer than a chunk (a cell holding a paragraph) is split, each part under the header.
-    const rows = longRows.flatMap((r) => splitLongLine(r, TARGET_CHARS - Math.min(header!.text.length, TARGET_CHARS / 2)));
+    const rows = data.flatMap((r) => splitLongLine(r, TARGET_CHARS - Math.min(header.text.length, TARGET_CHARS / 2)));
     const path = currentPath();
-    if (rows.length === 0) {
-      emit('table', path, [header!]);
-    } else {
-      let group: Line[] = [];
-      let len = header!.text.length;
-      for (const row of rows) {
-        if (group.length > 0 && len + row.text.length + 1 > TARGET_CHARS) {
-          emit('table', path, [header!, ...group], group);
-          group = [];
-          len = header!.text.length;
-        }
-        group.push(row);
-        len += row.text.length + 1;
+    let group: Line[] = [];
+    let len = header.text.length;
+    for (const row of rows) {
+      // Cite only the page holding the data rows, even if the table header came from an earlier page.
+      if (group.length > 0 && (group[0]!.page !== row.page || len + row.text.length + 1 > TARGET_CHARS)) {
+        emit('table', path, [header, ...group], group);
+        group = [];
+        len = header.text.length;
       }
-      emit('table', path, [header!, ...group], group);
+      group.push(row);
+      len += row.text.length + 1;
     }
+    if (group.length > 0) emit('table', path, [header, ...group], group);
     table = [];
+    pdfTableHeader = undefined;
   };
 
   for (const line of lines) {
     if (line.kind === 'table') {
+      if (line.tableHeader !== undefined) {
+        flushTable();
+        pdfTableHeader = line.tableHeader;
+      }
       // Whether this is a real table or a layout row is decided when the block ends.
       table.push({ page: line.page, text: line.text });
       continue;
