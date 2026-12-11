@@ -667,6 +667,11 @@ function rowFits(unit: FactUnit, n: string, clauseWords: string[], claimWords: s
     if (!named) return false;
   }
   if (unit.header) {
+    // A continuation piece of a split row ("Widget (continued) | …") with fewer cells than the header
+    // was split on a cell boundary and lost its column positions: it may name its row, but never
+    // vouch for a value of a column the claim names. (A split inside a cell keeps every position.)
+    const shifted = /\(continued\)\s*$/i.test(unit.row[0] ?? '') && unit.row.length < unit.header.length;
+    if (shifted && clauseWords.some((w) => hasWord(w, unit.header!.slice(1).join(' ')))) return false;
     const own = unit.header[col] ?? '';
     const others = unit.header.filter((_, j) => j !== col && j !== 0).join(' ');
     if (clauseWords.some((w) => hasWord(w, others) && !hasWord(w, own))) return false;

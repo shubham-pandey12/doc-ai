@@ -240,6 +240,23 @@ describe('chunking', () => {
     assert.match(fee!.text, /^\| Item \| Notes \| Fee \|\n\|---\|---\|---\|/);
   });
 
+  it('a value from a split row is never matched to a shifted column', () => {
+    const t = (s: string) => line(s, 'table');
+    // The split falls on a cell boundary: the continuation piece has fewer cells than the header.
+    const chunks = chunkDocument([
+      line('Leave', 'heading', 1, 1),
+      t('| Role | Notes | Sick days | Leave days |'),
+      t('|---|---|---|---|'),
+      t(`| Employee | ${'word '.repeat(220)}| 3 | 18 |`),
+      t('| Contractor | short | 1 | 5 |'),
+      t('| Intern | short | 0 | 2 |'),
+    ]);
+    const ps = chunks.map((c, i) => ({ ...passage(c.text, c.headingPath), chunkId: i + 1, kind: c.kind }));
+    const cites = ps.map((_, i) => `[${i + 1}]`).join('');
+    assert.equal(enforceGrounding(`Employee sick days are 18 ${cites}.`, ps).content, '');
+    assert.equal(enforceGrounding(`Contractor sick days are 1 ${cites}.`, ps).content.includes('Contractor sick days are 1'), true);
+  });
+
   it('repeats the table header in every table chunk', () => {
     const rows = Array.from({ length: 80 }, (_, i) => line(`Team ${i} | Vendor ${i} | $${1000 + i} | Approved`, 'table'));
     const chunks = chunkDocument([line('Department | Vendor | Budget | Status', 'table'), ...rows]);
