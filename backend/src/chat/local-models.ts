@@ -40,6 +40,8 @@ export class LocalPairModel {
     private readonly enabled: () => boolean,
   ) {}
 
+  private loaded = false;
+
   private async load(): Promise<Loaded> {
     const { AutoTokenizer, AutoModelForSequenceClassification, env } = await import('@huggingface/transformers');
     env.cacheDir = config.MODELS_DIR ? path.resolve(config.MODELS_DIR) : path.join(DATA_DIR, 'models');
@@ -60,6 +62,9 @@ export class LocalPairModel {
       .sort((a, b) => Number(a) - Number(b))
       .map((k) => String(id2label[k]).toLowerCase());
     console.log(`[${this.label}] ${name} ready in ${Date.now() - started}ms`);
+    this.loaded = true;
+    this.failedAt = 0;
+    this.lastError = null;
     return { tokenizer: tokenizer as unknown as Tokenizer, model: m, labels };
   }
 
@@ -82,8 +87,10 @@ export class LocalPairModel {
     this.get()?.catch(() => {});
   }
 
-  status(): { enabled: boolean; ready: boolean; error: string | null } {
-    return { enabled: this.enabled(), ready: Boolean(this.loading) && !this.failedAt, error: this.lastError };
+  /** off: disabled in .env · loading: downloading or starting · ready · failed: answers work without it. */
+  status(): { enabled: boolean; state: 'off' | 'loading' | 'ready' | 'failed'; ready: boolean; error: string | null } {
+    const state = !this.enabled() ? 'off' : this.loaded ? 'ready' : this.loading ? 'loading' : this.failedAt ? 'failed' : 'loading';
+    return { enabled: this.enabled(), state, ready: state === 'ready', error: this.lastError };
   }
 
   /**

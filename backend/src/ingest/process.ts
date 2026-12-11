@@ -83,10 +83,10 @@ export async function processDocument(docId: string, attempt: number): Promise<v
 
   // The user may have deleted or replaced the document while we were embedding, or this run's job
   // may have been reaped and claimed again. (Enrichment runs later, in the background.)
-  if (!ownsJob(docId, attempt)) throw new JobLostError(`${doc.filename}: job no longer owned by this run`);
+  if (!ownsJob(docId, attempt)) throw new JobLostError(`document ${docId}: job no longer owned by this run`);
 
   const replaced = withTransaction(() => {
-    if (!ownsJob(docId, attempt)) throw new JobLostError(`${doc.filename}: job no longer owned by this run`);
+    if (!ownsJob(docId, attempt)) throw new JobLostError(`document ${docId}: job no longer owned by this run`);
     // A staged new version: the live one it replaces goes in the same transaction, so there is
     // never a moment with both versions searchable, or with neither.
     const old = doc.replaces_id
@@ -142,7 +142,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
   const t3 = Date.now();
 
   console.log(
-    `[ingest] ${doc.filename} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
+    `[ingest] document ${docId} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
       `(tables=${chunks.filter((c) => c.kind === 'table').length}) extract+chunk=${t1 - t0}ms embed=${t2 - t1}ms (${missing.length} new, ${texts.length - missing.length} reused) index=${t3 - t2}ms`,
   );
 }

@@ -202,7 +202,7 @@ export async function enrichDocument(docId: string): Promise<boolean> {
   if (written) {
     const skipped = chunks.length - planned.flat().length;
     console.log(
-      `[enrich] ${doc.filename}: ${rows.length} questions for ${questions.size}/${chunks.length} chunks, ` +
+      `[enrich] document ${doc.id}: ${rows.length} questions for ${questions.size}/${chunks.length} chunks, ` +
         `${planned.length} LLM call(s), ${Date.now() - started}ms${skipped > 0 ? ` (${skipped} chunks beyond the cap)` : ''}`,
     );
   }

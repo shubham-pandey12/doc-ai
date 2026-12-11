@@ -148,6 +148,27 @@ describe('chat API (end to end)', () => {
     assert.equal((await alice.json('POST', '/api/chat', { question: 42 })).status, 400);
   });
 
+  it('auth does not reveal accounts and refuses cross-site writes (Phase 3)', async () => {
+    assert.equal((await new Client().json('GET', '/api/auth/dev-credentials')).status, 404, 'dev login off unless enabled');
+    const email = `dup-${Date.now()}@example.test`;
+    const first = new Client();
+    assert.equal((await first.json('POST', '/api/auth/signup', { email, password: 'test-password-1' })).status, 201);
+    const again = await new Client().json('POST', '/api/auth/signup', { email, password: 'other-password-2' });
+    assert.equal(again.status, 409);
+    assert.doesNotMatch(again.body.error, /exists/i, 'the reply must not confirm the email is registered');
+    const tooLong = await new Client().json('POST', '/api/auth/signup', { email: `x${email}`, password: 'é'.repeat(40) });
+    assert.equal(tooLong.status, 400, '80 bytes is over bcrypt\'s 72-byte limit');
+    const cross = await fetch(`${API}/api/chat/history`, { method: 'DELETE', headers: { cookie: alice.cookie, origin: 'https://evil.example' } });
+    assert.equal(cross.status, 403);
+    const twin = await fetch(`${API}/api/chat/history`, { headers: { cookie: alice.cookie, origin: 'http://127.0.0.1:3000' } });
+    assert.equal(twin.status, 200);
+    const twinWrite = await fetch(`${API}/api/auth/logout`, { method: 'POST', headers: { origin: 'http://127.0.0.1:3000' } });
+    assert.equal(twinWrite.status, 200, '127.0.0.1 and localhost are the same page');
+    const health = await fetch(`${API}/api/health`);
+    assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+    assert.match((await health.json()).status, /^(ready|starting|degraded)$/);
+  });
+
   it('answers from the right document with a citation', async () => {
     const r = await alice.ask('What is the Q1 budget for Datadog?');
     assert.equal(r.status, 200, JSON.stringify(r.body));
@@ -341,8 +362,10 @@ describe('chat API (end to end)', () => {
   });
 
   it('enriches documents in the background and searches their questions', async () => {
-    for (let i = 0; i < 100 && !/\[enrich\] sample-notes\.txt/.test(serverLog); i++) await sleep(100);
-    assert.match(serverLog, /\[enrich\] sample-policy\.pdf: \d+ questions/);
+    // Logs name documents by id, never by filename or content.
+    const notesLogged = () => serverLog.includes(`[enrich] document ${docIds['sample-notes.txt']}`);
+    for (let i = 0; i < 100 && !notesLogged(); i++) await sleep(100);
+    assert.match(serverLog, new RegExp(`\\[enrich\\] document ${docIds['sample-policy.pdf']}: \\d+ questions`));
     // The enrichment questions are searched on the search path (small libraries are read whole).
     if (process.env.WHOLE_CONTEXT_MAX_CHARS === '0') assert.match(serverLog, /"bestQuestion":0\.\d+/);
   });
@@ -357,5 +380,11 @@ describe('chat API (end to end)', () => {
     assert.equal((await alice.upload('evil.pdf', Buffer.from('not a pdf'))).status, 400);
     assert.equal((await alice.upload('image.png', Buffer.from('\x89PNG'))).status, 400);
     assert.equal((await alice.upload('binary.txt', Buffer.from([0x41, 0x00, 0x42]))).status, 400);
+  });
+
+  it('server logs carry no document text, answer sentences or filenames (Phase 3)', () => {
+    for (const secret of ['Quillfeather', 'zebra forty', 'sample-policy.pdf', 'sample-table.pdf', 'pricing.txt', '6,250', 'Datadog']) {
+      assert.equal(serverLog.includes(secret), false, `"${secret}" appeared in the server log`);
+    }
   });
 });

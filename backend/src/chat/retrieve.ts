@@ -360,8 +360,7 @@ export async function retrievePassages(
     bestSimilarity: Number(bestSimilarity.toFixed(3)),
     bestQuestion: Number(bestQuestion.toFixed(3)),
     top: ordered.slice(0, 3).map((p) => ({
-      file: p.filename,
-      section: p.headingPath,
+      doc: p.documentId.slice(0, 8),
       sim: p.similarity?.toFixed(3) ?? null,
       rel: p.relevance?.toFixed(2) ?? null,
     })),

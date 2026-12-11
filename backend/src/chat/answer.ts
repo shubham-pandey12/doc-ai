@@ -419,10 +419,10 @@ export async function generateGroundedAnswer(
   const claims = citedClaims(inheritCitations(raw, passages), passages);
   const verdicts = await findContradictions(claims);
   const contradicted = new Set(claims.filter((_, i) => verdicts?.[i]).map((c) => c.sentence));
-  if (contradicted.size > 0) console.warn('[answer] verifier removed contradicted:', [...contradicted]);
+  if (contradicted.size > 0) console.warn(`[answer] verifier removed ${contradicted.size} contradicted sentence(s)`);
 
   const { content, dropped, cited } = enforceGrounding(raw, passages, { contradicted, question });
-  if (dropped.length > 0) console.warn('[answer] grounding guard removed:', dropped);
+  if (dropped.length > 0) console.warn(`[answer] grounding guard removed ${dropped.length} unsupported sentence(s)`);
   if (cited.size === 0) {
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped };
   }

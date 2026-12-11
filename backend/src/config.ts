@@ -12,12 +12,20 @@ dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
   FRONTEND_ORIGIN: z.string().url('FRONTEND_ORIGIN must be a valid URL').default('http://localhost:3000'),
-  JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 characters long'),
+  /** Interface the API listens on. Loopback by default: the app is meant to run on your own machine. */
+  HOST: z.string().optional().default('127.0.0.1'),
+  JWT_SECRET: z
+    .string()
+    .min(32, 'JWT_SECRET must be at least 32 characters long')
+    .refine(
+      (s) => !/replace|change[ _-]?me|example|secret{2,}|^(.)\1+$/i.test(s) && !/\s/.test(s) && new Set(s).size >= 10,
+      'JWT_SECRET is a placeholder or too simple. Run `npm start` (it generates one) or set 32+ random characters.',
+    ),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_EMBEDDING_MODEL: z.string().optional().default('gemini-embedding-001'),
   GEMINI_EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
-  GEMINI_CHAT_MODEL: z.string().optional().default('gemini-3.8-flash'),
-  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-3.7-flash,gemini-3.5-flash'),
+  GEMINI_CHAT_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
+  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-flash-lite-latest,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
   /**
@@ -109,8 +117,19 @@ export function missingAiKeys(): string[] {
   return aiStatus.embeddings ? [] : ['GEMINI_API_KEY'];
 }
 
-// The dev admin account exists only outside production and only when both values are set.
+/** The frontend's origin, plus its 127.0.0.1/localhost twin (the same page, opened either way). */
+export const allowedOrigins = (() => {
+  const u = new URL(config.FRONTEND_ORIGIN);
+  const twin = u.hostname === 'localhost' ? '127.0.0.1' : u.hostname === '127.0.0.1' ? 'localhost' : null;
+  return [u.origin, ...(twin ? [`${u.protocol}//${twin}${u.port ? `:${u.port}` : ''}`] : [])];
+})();
+
+/** True when the server only accepts connections from this machine. */
+export const listensLocally = ['127.0.0.1', 'localhost', '::1'].includes(config.HOST);
+
+// The dev admin account (and the endpoint that shows its login on the sign-in page) exists only
+// when both values are set, outside production, and while the server is reachable only locally.
 export const devAdmin =
-  config.NODE_ENV !== 'production' && config.DEV_ADMIN_EMAIL && config.DEV_ADMIN_PASSWORD.length >= 8
+  config.NODE_ENV !== 'production' && listensLocally && config.DEV_ADMIN_EMAIL && config.DEV_ADMIN_PASSWORD.length >= 8
     ? { email: config.DEV_ADMIN_EMAIL.toLowerCase(), password: config.DEV_ADMIN_PASSWORD }
     : null;

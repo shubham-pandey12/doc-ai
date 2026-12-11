@@ -91,7 +91,7 @@ async function run(job: { id: string; filename: string; attempts: number }): Pro
     }
     const quotaWait = quotaWaitMs(err);
     if (quotaWait !== null) {
-      console.warn(`[worker] ${job.filename}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
+      console.warn(`[worker] document ${job.id}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
       db.prepare(
         "UPDATE documents SET status = 'queued', attempts = attempts - 1, next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
       ).run(Date.now() + quotaWait, job.id, job.attempts);
@@ -100,7 +100,7 @@ async function run(job: { id: string; filename: string; attempts: number }): Pro
     const transient = isTransient(err);
     if (transient && job.attempts < MAX_ATTEMPTS) {
       const delay = BACKOFF_MS[Math.min(job.attempts - 1, BACKOFF_MS.length - 1)]!;
-      console.warn(`[worker] ${job.filename} attempt ${job.attempts} failed, retrying in ${delay / 1000}s:`, (err as Error).message);
+      console.warn(`[worker] document ${job.id} attempt ${job.attempts} failed, retrying in ${delay / 1000}s:`, (err as Error).message);
       db.prepare(
         "UPDATE documents SET status = 'queued', next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
       ).run(Date.now() + delay, job.id, job.attempts);
@@ -112,7 +112,7 @@ async function run(job: { id: string; filename: string; attempts: number }): Pro
         : 'The AI service failed repeatedly while processing this file. Please retry later.';
     const staged = db.prepare('SELECT replaces_id FROM documents WHERE id = ?').get(job.id) as { replaces_id: string | null } | undefined;
     const message = staged?.replaces_id ? `${base} The previous version is still in use.` : base;
-    console.error(`[worker] ${job.filename} failed permanently:`, err);
+    console.error(`[worker] document ${job.id} failed permanently:`, (err as Error)?.message ?? 'unknown error');
     db.prepare("UPDATE documents SET status = 'failed', error = ? WHERE id = ? AND status = 'processing' AND attempts = ?").run(
       message,
       job.id,
@@ -171,7 +171,7 @@ async function runEnrichment(job: { id: string; filename: string; enrich_attempt
   } catch (err) {
     const quotaWait = quotaWaitMs(err);
     if (quotaWait !== null) {
-      console.warn(`[enrich] ${job.filename}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
+      console.warn(`[enrich] document ${job.id}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
       db.prepare(
         "UPDATE documents SET enrichment = 'pending', enrich_attempts = enrich_attempts - 1, next_enrich_at = ? WHERE id = ? AND enrichment = 'running'",
       ).run(Date.now() + quotaWait, job.id);
@@ -180,7 +180,7 @@ async function runEnrichment(job: { id: string; filename: string; enrich_attempt
     const giveUp = job.enrich_attempts >= ENRICH_MAX_ATTEMPTS;
     const delay = ENRICH_BACKOFF_MS[Math.min(job.enrich_attempts - 1, ENRICH_BACKOFF_MS.length - 1)]!;
     console.warn(
-      `[enrich] ${job.filename} attempt ${job.enrich_attempts} failed${giveUp ? ', giving up (the document stays searchable)' : `, retrying in ${delay / 60_000} min`}:`,
+      `[enrich] document ${job.id} attempt ${job.enrich_attempts} failed${giveUp ? ', giving up (the document stays searchable)' : `, retrying in ${delay / 60_000} min`}:`,
       (err as Error).message,
     );
     db.prepare(

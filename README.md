@@ -6,15 +6,24 @@ Private, grounded AI document intelligence platform. Sign up, upload your own PD
 
 ## Quick Start
 
-Requires **Node.js ≥ 22.13** and a Google Gemini API key (free tier works).
+Requires **Node.js ≥ 22.13** and a Google Gemini API key (free: https://aistudio.google.com/apikey).
 
 ```bash
-cp .env.example .env        # Set GEMINI_API_KEY and a random JWT_SECRET (32+ chars)
-npm install
-npm run dev                 # Frontend http://localhost:3000, Backend http://localhost:4000
+npm start
 ```
 
-No Docker or external database is required: data lives in `data/` (SQLite with `sqlite-vec` and `FTS5`, plus per-user uploaded files). In local development, a collapsible Development Login helper is shown on `/login` (configured via `.env`, disabled in production).
+That one command installs dependencies, creates `.env` with a random JWT secret, asks for your Gemini key (or reads `GEMINI_API_KEY` from `.env`), builds both apps and starts them. Open **http://localhost:3000**. Both servers listen on this machine only (`127.0.0.1`). The first start also downloads two small local models (~110 MB) into `data/models`; answers work while they load.
+
+For development with hot reload: `npm run dev` (needs `.env`; `npm start` creates it).
+
+No Docker or external database is required: data lives in `data/` (SQLite with `sqlite-vec` and `FTS5`, plus per-user uploaded files). An optional development login (`DEV_ADMIN_EMAIL` / `DEV_ADMIN_PASSWORD` in `.env`) is off unless both are set, and never active in production or on a non-local `HOST`.
+
+### Privacy
+
+- Files and the database stay on your machine (`data/`). Every query is scoped to the signed-in user.
+- **Document text is sent to Google Gemini**: all of it once, to create embeddings (and, unless `ENRICHMENT=off`, a summary and the questions each passage answers); for each question, the passages used to answer it. With `ANTHROPIC_API_KEY` set, answers are written by Claude instead.
+- Server logs contain counts and ids, never document text, answers or filenames.
+- Signup does not say whether an email is registered, but a refused signup (409) still implies it: an accepted limit of open signup.
 
 ### Production Build & Evaluation
 

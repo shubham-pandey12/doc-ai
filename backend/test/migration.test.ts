@@ -5,7 +5,7 @@
  * in a child process, exactly as the server does at startup.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -111,5 +111,23 @@ describe('schema migrations', () => {
     db.exec("DELETE FROM documents WHERE id = 'd1'");
     assert.equal((db.prepare('SELECT COUNT(*) AS n FROM chunks').get() as { n: number }).n, 0);
     db.close();
+  });
+});
+
+describe('startup configuration (Phase 3)', () => {
+  const start = (env: Record<string, string>) =>
+    spawnSync(process.execPath, ['--import', 'tsx', '-e', "await import('./src/config.ts')"], {
+      cwd: backendDir,
+      env: { ...process.env, ...env },
+      encoding: 'utf8',
+    });
+
+  it('refuses the example JWT secret and other placeholders', () => {
+    for (const secret of ['replace with 32+ random characters', 'a'.repeat(40), 'changeme-changeme-changeme-changeme']) {
+      const r = start({ JWT_SECRET: secret });
+      assert.equal(r.status, 1, secret);
+      assert.match(r.stderr, /JWT_SECRET/);
+    }
+    assert.equal(start({ JWT_SECRET: 'q8Zk2Lw9Vt4Yp7Rx1Nc6Hs3Mf5Jd0Gb-Ea_Ku' }).status, 0);
   });
 });

@@ -18,12 +18,9 @@ export function seedDevAdmin(): void {
     return;
   }
 
-  // Keep the stored password in sync with .env so changing it there just works.
+  // An existing account's password is never overwritten from .env: someone may have signed up
+  // with this email and chosen their own password.
   if (!bcrypt.compareSync(devAdmin.password, existing.password_hash)) {
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(
-      bcrypt.hashSync(devAdmin.password, 10),
-      existing.id,
-    );
-    console.log(`[dev] updated dev admin password for ${devAdmin.email}`);
+    console.warn('[dev] an account with the dev admin email already exists with a different password; left unchanged');
   }
 }

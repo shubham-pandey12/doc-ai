@@ -37,8 +37,15 @@ const credentialsSchema = z.object({
   password: z
     .string()
     .min(8, 'Password must be at least 8 characters')
-    .max(128, 'Password must be at most 128 characters'),
+    // bcrypt reads only the first 72 bytes: a longer password would match on its prefix alone.
+    .refine((p) => Buffer.byteLength(p, 'utf8') <= 72, 'Password must be at most 72 bytes'),
 });
+
+/** Compared against when the email is unknown, so a login takes as long whether or not the account exists. */
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), 10);
+
+/** The same answer whether or not the email is taken, so signup cannot be used to find accounts. */
+const SIGNUP_REFUSED = 'Could not create an account with these details. If you already have one, sign in instead.';
 
 interface UserRow {
   id: string;
@@ -61,13 +68,13 @@ router.post('/signup', authRateLimit, async (req: Request, res: Response, next: 
 
     const email = parsed.data.email.toLowerCase();
     const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists' });
-      return;
-    }
-
+    // Hash first in both cases, so the response time does not reveal whether the email exists.
     const id = crypto.randomUUID();
     const passwordHash = await bcrypt.hash(parsed.data.password, 10);
+    if (existing) {
+      res.status(409).json({ error: SIGNUP_REFUSED });
+      return;
+    }
     const createdAt = Date.now();
 
     try {
@@ -77,7 +84,7 @@ router.post('/signup', authRateLimit, async (req: Request, res: Response, next: 
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       if (msg.includes('UNIQUE constraint failed')) {
-        res.status(409).json({ error: 'An account with this email already exists' });
+        res.status(409).json({ error: SIGNUP_REFUSED });
         return;
       }
       throw err;
@@ -103,13 +110,8 @@ router.post('/login', authRateLimit, async (req: Request, res: Response, next: N
       .prepare('SELECT id, email, password_hash FROM users WHERE email = ?')
       .get(email) as UserRow | undefined;
 
-    if (!user) {
-      res.status(401).json({ error: 'Invalid email or password' });
-      return;
-    }
-
-    const valid = await bcrypt.compare(parsed.data.password, user.password_hash);
-    if (!valid) {
+    const valid = await bcrypt.compare(parsed.data.password, user?.password_hash ?? DUMMY_HASH);
+    if (!user || !valid) {
       res.status(401).json({ error: 'Invalid email or password' });
       return;
     }
@@ -126,7 +128,12 @@ router.post('/logout', (_req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
+// Development convenience: shows the dev login on the sign-in page. Not found unless enabled.
 router.get('/dev-credentials', (_req: Request, res: Response) => {
+  if (!devAdmin) {
+    res.status(404).json({ error: 'Not found' });
+    return;
+  }
   res.json({ credentials: devAdmin });
 });
 

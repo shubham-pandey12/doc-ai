@@ -276,6 +276,10 @@ export default function DocumentsPage() {
               <p className="mt-1 text-sm text-[var(--text-secondary)]">
                 Upload private PDF, TXT, or Markdown files up to 25 MB. Re-uploading a filename replaces the previous version.
               </p>
+              <p className="mt-1 text-xs text-[var(--text-muted)]">
+                Files are stored only on this machine. To index and answer, document text is sent to Google Gemini
+                (embeddings, summaries, and the passages used for each answer); other users never see it.
+              </p>
             </div>
             {counts.ready > 0 && (
               <Link
