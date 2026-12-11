@@ -7,9 +7,9 @@ import { LocalPairModel, softmax } from './local-models.js';
  * CONTRADICT — the kind of error number matching cannot see ("the Provider owns the deliverables"
  * when the contract says the Client does).
  *
- * It only removes clear contradictions; it never requires proof of entailment, because small NLI
- * models often miss correct claims that need context outside the passage (a name in the document
- * title) or table reading. Measured on hand-written checks: contradictions 0.80–1.00, correct claims
+ * It removes clear contradictions, and reports entailment so the grounding guard can accept a
+ * paraphrase its word check would reject. It is never the only gate: small NLI models miss correct
+ * claims that need context outside the passage (a name in the document title) or table reading. Measured on hand-written checks: contradictions 0.80–1.00, correct claims
  * at most 0.26, 16 pairs in ~160 ms. If the model is unavailable the other grounding checks still apply.
  */
 const verifier = new LocalPairModel('verifier', () => config.VERIFIER_MODEL, () => config.VERIFIER !== 'off');
@@ -22,11 +22,15 @@ export interface Claim {
   passages: string[];
 }
 
-/**
- * For each claim, whether a cited passage clearly contradicts it (and none supports it).
- * Returns null when verification could not run.
- */
-export async function findContradictions(claims: Claim[], timeoutMs = 3000): Promise<boolean[] | null> {
+export interface Verdict {
+  /** A cited passage clearly contradicts the claim, and none supports it. */
+  contradicted: boolean;
+  /** A cited passage entails the claim. */
+  entailed: boolean;
+}
+
+/** For each claim, whether a cited passage contradicts or entails it. Null when verification could not run. */
+export async function verifyClaims(claims: Claim[], timeoutMs = 3000): Promise<Verdict[] | null> {
   const pairs: [string, string][] = [];
   const owner: number[] = [];
   claims.forEach((c, i) =>
@@ -35,7 +39,7 @@ export async function findContradictions(claims: Claim[], timeoutMs = 3000): Pro
       owner.push(i);
     }),
   );
-  if (pairs.length === 0) return claims.map(() => false);
+  if (pairs.length === 0) return claims.map(() => ({ contradicted: false, entailed: false }));
 
   const result = await verifier.score(pairs, timeoutMs);
   if (!result) return null;
@@ -53,5 +57,5 @@ export async function findContradictions(claims: Claim[], timeoutMs = 3000): Pro
     if (p[iContra]! >= config.CONTRADICTION_THRESHOLD) contradicted[owner[k]!] = true;
     if (p[iEntail]! >= 0.5) supported[owner[k]!] = true;
   });
-  return contradicted.map((c, i) => c && !supported[i]);
+  return contradicted.map((c, i) => ({ contradicted: c && !supported[i], entailed: supported[i]! }));
 }

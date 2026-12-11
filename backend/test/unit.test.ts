@@ -572,3 +572,107 @@ describe('Phase 4: month-precise durations and request errors', () => {
     assert.ok(!OUR_REQUEST_TOO_LONG.test('max_output_tokens exceeds limit'));
   });
 });
+
+describe('Phase 6: the grounding guard fails closed', () => {
+  const today = new Date(2026, 11, 11);
+  const ask = (raw: string, p: RetrievedPassage[], question = '') => enforceGrounding(raw, p, { question, today }).content;
+
+  it("today's month and day never vouch for a count (Codex P1)", () => {
+    const p = [passage('The team is small and growing.')];
+    assert.doesNotMatch(ask('We currently have 12 employees [1].', p), /12 employees/);
+    assert.doesNotMatch(ask('There are now 11 offices [1].', p), /11 offices/);
+    const r = [passage('Moresand Technologies, Jan 2023 – Present.')];
+    assert.match(ask('Moresand: Jan 2023 to Present (2026-12-11) [1].', r), /2026-12-11/, 'a full date of today still counts');
+  });
+
+  it('adds up one figure per item, never quantities with prices (Codex P1)', () => {
+    const p = [passage('Item A: 2 units at $50 each. Item B: 3 units at $30 each.')];
+    const raw = 'Items:\n- Item A: 2 units at $50 [1]\n- Item B: 3 units at $30 [1]\n\nThe total cost is $85 [1].';
+    assert.doesNotMatch(ask(raw, p, 'total cost'), /\$85/);
+    assert.match(ask(raw.replace('$85', '$80'), p, 'total cost'), /\$80/, 'the sum of the price column is exact');
+  });
+
+  it('never adds a year to an amount (Codex P1)', () => {
+    const p = [passage('In 2024 the fee was $100.')];
+    assert.doesNotMatch(ask('In 2024 the fee was $100 [1]. The total is $2124 [1].', p, 'total'), /2124/);
+  });
+
+  it('a total ignores list lines the guard removes (Codex P1)', () => {
+    const p = [passage('Rent $500.'), passage('Phone bills are refunded.')];
+    const raw = 'Costs:\n- Rent $500 [1]\n- Phone $40 [2]\n\nThe total is $540 [1].';
+    assert.doesNotMatch(ask(raw, p, 'total'), /\$540/);
+  });
+
+  it('a span to "present" needs a cited range that runs to the present (Codex P1)', () => {
+    const p = [passage('She joined in 2010 and left in 2012.')];
+    assert.doesNotMatch(ask('She joined in 2010 and works there currently, about 16 years [1].', p, 'how long'), /16 years/);
+    const q = [passage('Acme: 2010 – present.')];
+    assert.match(ask('She has been at Acme since 2010, about 16 years [1].', q, 'how long'), /16 years/);
+  });
+
+  it('a span never borrows a year stated about something else (Codex P1)', () => {
+    const p = [passage('Founded in 1990. Revenue grew in 2020.')];
+    assert.doesNotMatch(ask('Founded in 1990 [1]. Revenue grew over 30 years [1].', p, 'growth'), /30 years/);
+  });
+
+  it('a count counts only supported items (Codex P1)', () => {
+    const p = [passage('Vacation days are offered.')];
+    const raw = 'Benefits:\n- Vacation [1]\n- Laptop [1]\n- Gym [1]\n\nThere are 3 benefits [1].';
+    const out = ask(raw, p, 'how many benefits');
+    assert.doesNotMatch(out, /3 benefits/);
+    assert.doesNotMatch(out, /Laptop|Gym/);
+  });
+
+  it('drops a cited claim its passage does not support, even with no number (Codex P1)', () => {
+    const p = [passage('The stipend is paid once.')];
+    assert.doesNotMatch(ask('Employees may work fully remote from any country [1].', p), /remote/);
+    assert.match(ask('The stipend is paid once [1].', p), /stipend/);
+    const raw = 'Employees may work fully remote from any country [1].';
+    const r = enforceGrounding(raw, p, { entailed: new Set(citedClaims(raw, p).map((c) => c.sentence)) });
+    assert.match(r.content, /remote/, 'the verifier can vouch for a paraphrase');
+  });
+});
+
+describe('Phase 6 review: no false claim rides on a correct figure', () => {
+  const today = new Date(2026, 11, 11);
+  const ask = (raw: string, p: RetrievedPassage[], question = '') => enforceGrounding(raw, p, { question, today }).content;
+
+  it('a sentence with a computed figure still needs support for its words', () => {
+    const p = [passage('Acme engineer. Beta engineer. Gamma engineer.')];
+    const list = 'Companies:\n- Acme [1]\n- Beta [1]\n- Gamma [1]\n\n';
+    assert.match(ask(list + 'That is 3 companies [1].', p, 'how many companies'), /3 companies/);
+    assert.doesNotMatch(ask(list + 'That is 3 companies and he was CEO and founder at each [1].', p, 'how many companies'), /CEO/);
+    const fees = [passage('Permit: $50. Parking: $100. Not reimbursed.')];
+    assert.doesNotMatch(ask('Permit $50 and parking $100 [1]. The total of $150 is fully reimbursed by Google [1].', fees, 'total'), /Google/);
+    const intern = [passage('Acme intern 2019 - 2023.')];
+    assert.doesNotMatch(ask('He has 4 years as CEO and founder of Google [1].', intern, 'how long'), /CEO/);
+  });
+
+  it('a denial needs a passage that denies', () => {
+    const p = [passage('Employees are eligible for the bonus.')];
+    assert.doesNotMatch(ask('Employees are not eligible for the bonus [1].', p), /not eligible/);
+    const q = [passage('Contractors are not eligible for the bonus.')];
+    assert.match(ask('Contractors are not eligible for the bonus [1].', q), /not eligible/);
+  });
+
+  it('a duration comes only from a range about the same subject', () => {
+    assert.doesNotMatch(ask('Bob has 7 years of experience [1].', [passage('Bob joined 2019. The building was built 2012 - 2019.')], 'how long'), /7 years/);
+    assert.doesNotMatch(ask('Bob has 10 years [1].', [passage('Bob: 2010 - 2012. Company founded 2015 - 2020.')], 'how long'), /10 years/);
+    const cv = [passage('Moresand Technologies | Bengaluru\nSoftware Engineer | Mar 2025 - Present')];
+    assert.match(ask('He has been at Moresand for 1 year and 9 months [1].', cv, 'how long'), /1 year and 9 months/);
+  });
+
+  it('adds only one currency, and one unit', () => {
+    const p = [passage('Rent: $100. Tax: Rs 50.')];
+    assert.doesNotMatch(ask('Costs:\n- Rent: $100 [1]\n- Tax: Rs 50 [1]\n\nThe total is $150 [1].', p, 'total'), /\$150/);
+    const s = [passage('Plan A has 3 seats. Plan B has 4 seats.')];
+    assert.doesNotMatch(ask('Plan A has 3 seats and Plan B has 4 seats [1]. Together they cost 7 [1].', s, 'cost'), /cost 7/);
+    assert.match(ask('Plan A has 3 seats and Plan B has 4 seats [1]. Together that is 7 seats [1].', s, 'seats'), /7 seats/);
+  });
+
+  it("the current year only ends a range to the present, and today's month and day vouch for nothing else", () => {
+    assert.doesNotMatch(ask('She is currently at Acme since 2026 [1].', [passage('Acme 2019 - 2021.')]), /2026/);
+    assert.doesNotMatch(ask('Currently, 12 people work there, as of December 11, 2026 [1].', [passage('People work there.')]), /12 people/);
+    assert.match(ask('Acme: 2019 – 2026, currently [1].', [passage('Acme 2019 - present.')]), /2026/);
+  });
+});

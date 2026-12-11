@@ -2,7 +2,7 @@ import { escapeXml } from '../prompt.js';
 import { streamText } from '../llm.js';
 import type { CitationSource } from './citations.js';
 import type { RetrievedPassage } from './retrieve.js';
-import { findContradictions, type Claim } from './verifier.js';
+import { verifyClaims, type Claim } from './verifier.js';
 
 export const NOT_FOUND_MESSAGE = "I couldn't find this in your documents.";
 
@@ -129,6 +129,8 @@ export function citedClaims(raw: string, passages: RetrievedPassage[]): Claim[] 
 export interface GroundingOptions {
   /** Sentences (citations removed, trimmed) that a cited passage contradicts. */
   contradicted?: Set<string>;
+  /** Sentences a cited passage entails (the verifier vouches for a paraphrase). */
+  entailed?: Set<string>;
   /** The user's question: counts are only accepted when it asks for one. */
   question?: string;
   /** Today's date for "until present" durations (tests pass a fixed one). */
@@ -192,23 +194,181 @@ export function inheritCitations(raw: string, passages: RetrievedPassage[]): str
     .join('\n');
 }
 
+/** A number as stated: its value, whether it is money, whether it reads as a year. */
+export interface Figure {
+  v: number;
+  /** Currency ('$', '€', '£', '¥', '₹'), or '' when the figure is not money. */
+  cur: string;
+  /** The word after the figure ("3 seats" → "seats"), lower case, or ''. */
+  unit: string;
+  year: boolean;
+}
+
+function currencyOf(text: string): string {
+  const t = text.toLowerCase();
+  if (/\$|usd|dollar/.test(t)) return '$';
+  if (/€|eur/.test(t)) return '€';
+  if (/£|gbp/.test(t)) return '£';
+  if (/¥/.test(t)) return '¥';
+  if (/₹|\brs\b|inr|rupee/.test(t)) return '₹';
+  return '';
+}
+
+const CURRENCY_BEFORE = /(?:[$€£¥₹]|\b(?:rs\.?|inr|usd|eur|gbp))\s?$/i;
+const CURRENCY_AFTER = /^\s?(?:usd|eur|gbp|inr|dollars?|euros?|rupees?)\b/i;
+
+export function figuresOf(text: string): Figure[] {
+  const plain = text.replace(CITATION, ' ');
+  const out: Figure[] = [];
+  for (const m of plain.matchAll(NUMBER)) {
+    const raw = m[0];
+    const v = Number(normaliseNumber(raw));
+    if (!Number.isFinite(v)) continue;
+    const at = m.index ?? 0;
+    const before = CURRENCY_BEFORE.exec(plain.slice(Math.max(0, at - 5), at))?.[0] ?? '';
+    const afterText = plain.slice(at + raw.length);
+    const after = CURRENCY_AFTER.exec(afterText.slice(0, 10))?.[0] ?? '';
+    const cur = currencyOf(raw) || currencyOf(before) || currencyOf(after);
+    const unit = /^\s*(?:(?:usd|eur|gbp|inr|dollars?|euros?|rupees?)\b\s*)?([a-z]+)/i.exec(afterText)?.[1]?.toLowerCase() ?? '';
+    const year = !cur && Number.isInteger(v) && v >= 1900 && v <= 2100 && !/[,.]\d/.test(raw);
+    out.push({ v, cur, unit, year });
+  }
+  return out;
+}
+
+/**
+ * Totals a list can have: one figure per item, added down a column. Each item's money figure
+ * when every item has exactly one; otherwise each column when every item has the same number of
+ * figures ("2 units at $50" never adds 2 + 50). Years are never operands.
+ */
+function columnSums(items: Figure[][]): { total: string; kind: Figure }[] {
+  if (items.length < 2) return [];
+  const rows = items.map((f) => f.filter((x) => !x.year));
+  const out: { total: string; kind: Figure }[] = [];
+  const money = rows.map((r) => r.filter((x) => x.cur));
+  if (money.every((m) => m.length === 1) && money.every((m) => m[0]!.cur === money[0]![0]!.cur)) {
+    out.push({ total: sumOf(money.map((m) => m[0]!.v)), kind: money[0]![0]! });
+  }
+  const width = rows[0]!.length;
+  if (width > 0 && rows.every((r) => r.length === width)) {
+    for (let j = 0; j < width; j++) {
+      const col = rows.map((r) => r[j]!);
+      // A column adds up only when it is one kind of figure: same currency, same unit word.
+      if (col.every((f) => f.cur === col[0]!.cur && (f.cur !== '' || f.unit === col[0]!.unit))) out.push({ total: sumOf(col.map((f) => f.v)), kind: col[0]! });
+    }
+  }
+  return out;
+}
+
+const YEAR_RANGE = /\b((?:19|20)\d{2})\s*(?:-|–|—|to|until|till)\s*(?:((?:19|20)\d{2})|(present|current|now|today|ongoing|date))\b/gi;
+
+/** The words of a sentence that name something (not generic words, not numbers). */
+const contentWords = (sentence: string) => (sentence.toLowerCase().match(TOKEN) ?? []).filter((w) => !GENERIC.has(w) && !/^\d/.test(w));
+
+/**
+ * The parts of the cited text whose date ranges a duration may come from: the lines (or sentences)
+ * that mention what the sentence is about, or that sit under a short heading line that does
+ * ("Moresand Technologies | Bengaluru" above "Engineer | Mar 2025 - Present"). A sentence that names
+ * nothing ("In total he has 4 years of experience") may use every range.
+ */
+function rangeText(text: string, sentence: string): string {
+  const words = contentWords(sentence);
+  if (words.length === 0) return text;
+  const mentions = (seg: string) => {
+    const tokens = new Set(seg.toLowerCase().match(TOKEN) ?? []);
+    return words.some((w) => tokens.has(w) || (w.length >= 5 && [...tokens].some((t) => t.startsWith(w.slice(0, 5)))));
+  };
+  const segments = text.split(/\n|(?<=[.;!?])\s+/);
+  return segments
+    .filter((seg, i) => mentions(seg) || (i > 0 && !/\d/.test(segments[i - 1]!) && mentions(segments[i - 1]!)))
+    .join('\n');
+}
+
+/** Year spans of the ranges a text states ("2019 – 2023", "Mar 2025 - Present"): each range and the whole span. */
+function yearSpans(text: string, today: Date): number[] {
+  const ranges: [number, number][] = [];
+  for (const m of text.matchAll(YEAR_RANGE)) {
+    const start = Number(m[1]);
+    const end = m[2] ? Number(m[2]) : today.getFullYear();
+    if (end >= start) ranges.push([start, end]);
+  }
+  if (ranges.length === 0) return [];
+  const spans = ranges.map(([s, e]) => e - s);
+  spans.push(Math.max(...ranges.map((r) => r[1])) - Math.min(...ranges.map((r) => r[0])));
+  return [...new Set(spans)];
+}
+
+const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/**
+ * Removes today's full date ("2026-12-11", "11/12/2026", "December 11, 2026") from a sentence that
+ * says present/now: that date is known, and only where it is written whole; its month and day
+ * never vouch for another number of the sentence ("12 people, as of December 11, 2026").
+ */
+function stripToday(sentence: string, t: Date): string {
+  const y = t.getFullYear();
+  const m = t.getMonth() + 1;
+  const d = t.getDate();
+  const p = (n: number) => String(n).padStart(2, '0');
+  let out = sentence;
+  for (const w of [`${y}-${p(m)}-${p(d)}`, `${p(d)}/${p(m)}/${y}`, `${d}/${m}/${y}`, `${p(m)}/${p(d)}/${y}`, `${m}/${d}/${y}`]) out = out.split(w).join(' ');
+  const mon = MONTH_NAMES[m - 1]!;
+  return out.replace(
+    new RegExp(`\\b(?:${d}(?:st|nd|rd|th)?\\s+${mon}[a-z]*\\.?,?\\s+${y}|${mon}[a-z]*\\.?\\s+${d}(?:st|nd|rd|th)?,?\\s+${y})\\b`, 'gi'),
+    ' ',
+  );
+}
+
+/** The sentence without the given figures and the word after each ("3 companies", "4 years"). */
+function withoutFigures(sentence: string, figures: Set<string>): string {
+  return sentence.replace(new RegExp(`${NUMBER.source}(?:\\s*[\\p{L}]+)?`, 'gu'), (m) => {
+    const n = m.match(NUMBER)?.[0];
+    return n && figures.has(normaliseNumber(n)) ? ' ' : m;
+  });
+}
+
+/** Negation: a claim that denies something needs a passage that denies something too. */
+const NEGATION = /\b(?:not|no|never|cannot|none|neither|nor|without|except)\b|n't\b/i;
+
+/** Words that carry no fact of their own: a sentence is judged by its other words. */
+const GENERIC = new Set([
+  ...FILLER,
+  ...'per section sections page pages clause paragraph table row he she they it its his her their them this that these those there here has have had be been being will would can could may might must should does do did not no yes also which what who whom whose so such than then into from about only some any other more most less per within after before during up out over under between if when where while currently now present today new get gets got given receive receives received total number overall experience together combined altogether sum all each every both based according document documents provided mention mentions mentioned states stated lists listed includes include including following item items year years month months week weeks day days one two three four five six seven eight nine ten'.split(' '),
+]);
+
+/**
+ * Positive support for a claim without a number: at least half of its content words appear in the
+ * passages it cites (a word matches a passage word, or shares its first five letters: "reimbursed"
+ * and "reimbursement"). A claim about something the passages never mention fails.
+ */
+export function wordsSupported(sentence: string, source: string): boolean {
+  if (NEGATION.test(sentence) && !NEGATION.test(source)) return false;
+  const words = contentWords(sentence);
+  return (words.length - unsupportedWords(sentence, source).length) * 2 >= words.length;
+}
+
+/** The content words of a sentence its source never mentions. */
+export function unsupportedWords(sentence: string, source: string): string[] {
+  const tokens = new Set(source.toLowerCase().match(TOKEN) ?? []);
+  const stems = new Set([...tokens].filter((t) => t.length >= 5).map((t) => t.slice(0, 5)));
+  return contentWords(sentence).filter((w) => !tokens.has(w) && !(w.length >= 5 && stems.has(w.slice(0, 5))));
+}
+
 /** What a sentence's computed numbers may be derived from: figures stated right around it. */
 export interface DerivationContext {
   /** Passage-confirmed figures stated earlier in the same line or paragraph. */
-  priorFigures: number[];
-  /** The list (or table) directly above or below the sentence: its passage-confirmed figures and cited items. */
-  adjacentList: { figures: number[]; citedItems: number } | null;
+  priorFigures: Figure[];
+  /** The list (or table) directly above or below the sentence: the figures of each supported item, and how many there are. */
+  adjacentList: { items: Figure[][]; citedItems: number } | null;
   /** The question asks for a count. */
   question: string;
-  /** The answer says "present"/"now": the current year is an end point for durations. */
-  answerMentionsNow: boolean;
   /** Text of the passages the sentence cites: month-year date ranges in it make durations verifiable. */
   citedText?: string;
   /** Today's date (tests pass a fixed one). */
   today?: Date;
 }
 
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const MONTHS = MONTH_NAMES;
 const MONTH_DATE = String.raw`(?:(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*(\d{4})|(0?[1-9]|1[0-2])\s*[/.-]\s*(\d{4}))`;
 const DATE_RANGE = new RegExp(
   `${MONTH_DATE}\\s*(?:-|–|—|to|until|till)\\s*(?:${MONTH_DATE}|(present|current|now|today|ongoing|date))`,
@@ -251,26 +411,38 @@ const sumOf = (v: number[]) => normaliseNumber(String(Number(v.reduce((a, b) => 
  * - a duration ("4 years"): the span of the years listed with it, to the current year for "present";
  * - a count, when the question asks for one: the number of cited items of the adjacent list.
  */
-export function derivedNumbers(sentence: string, ownFigures: number[], ctx: DerivationContext): Set<string> {
+export function derivedNumbers(sentence: string, ownFigures: Figure[], ctx: DerivationContext): Set<string> {
   const out = new Set<string>();
-  const listFigures = ctx.adjacentList?.figures ?? [];
+  const today = ctx.today ?? new Date();
   if (SUM_CUE.test(sentence)) {
-    for (const operands of [listFigures, [...ctx.priorFigures, ...ownFigures]]) if (operands.length >= 2) out.add(sumOf(operands));
-  }
-  if (DIFFERENCE_CUE.test(sentence) && ownFigures.length === 2) {
-    out.add(normaliseNumber(String(Math.abs(ownFigures[0]! - ownFigures[1]!))));
-  }
-  // "Until present (2026-12-11)": today's date is a known figure, but only in a sentence that
-  // itself says present/now (never "she joined on 2026-12-11" because another line says "present").
-  if (NOW_WORDS.test(sentence)) {
-    const today = ctx.today ?? new Date();
-    for (const n of [today.getFullYear(), today.getMonth() + 1, today.getDate()]) {
-      out.add(String(n));
-      out.add(String(n).padStart(2, '0'));
+    // The total is stated as the same kind of figure it adds up: "$80" for dollars, "7 seats" for seats.
+    const stated = figuresOf(sentence);
+    const asKind = (total: string, kind: Figure) =>
+      stated.some((f) => normaliseNumber(String(f.v)) === total && f.cur === kind.cur && (kind.cur !== '' || f.unit === kind.unit));
+    for (const { total, kind } of columnSums(ctx.adjacentList?.items ?? [])) if (asKind(total, kind)) out.add(total);
+    // Figures stated in this paragraph: money adds to money only, and a year is never an operand.
+    const loose = [...ctx.priorFigures, ...ownFigures].filter((f) => !f.year);
+    const operands = loose.some((f) => f.cur) ? loose.filter((f) => f.cur) : loose;
+    // One kind of figure only: one currency, or (not money) one unit word ("3 seats" + "4 seats").
+    const oneKind = operands.every((f) => f.cur === operands[0]?.cur && (f.cur !== '' || (f.unit !== '' && f.unit === operands[0]?.unit)));
+    if (operands.length >= 2 && oneKind) {
+      const total = sumOf(operands.map((f) => f.v));
+      if (asKind(total, operands[0]!)) out.add(total);
     }
   }
-  // Month-precise durations: "3 years and 11 months" must equal a date range in the cited passages.
-  const spans = ctx.citedText ? monthSpans(ctx.citedText, ctx.today ?? new Date()) : [];
+  if (DIFFERENCE_CUE.test(sentence) && ownFigures.length === 2) {
+    out.add(normaliseNumber(String(Math.abs(ownFigures[0]!.v - ownFigures[1]!.v))));
+  }
+  // The current year only as the end of a range the cited passages run to the present
+  // ("2019 – 2026" for "2019 – Present"), never as a figure of its own ("since 2026").
+  const ranges = rangeText(ctx.citedText ?? '', sentence);
+  const y = today.getFullYear();
+  if (new RegExp(`(?:[-–—]|\\bto|\\buntil|\\btill|\\bthrough)\\s*${y}\\b`, 'i').test(sentence) && [...ranges.matchAll(YEAR_RANGE)].some((m) => m[3])) {
+    out.add(String(y));
+  }
+  // Month-precise durations: "3 years and 11 months" must equal a date range in the cited passages
+  // that is about what the sentence is about.
+  const spans = ranges ? monthSpans(ranges, today) : [];
   if (spans.length > 0) {
     for (const m of sentence.matchAll(YEARS_MONTHS)) {
       const years = m[1] !== undefined ? Number(m[1]) : 0;
@@ -285,11 +457,13 @@ export function derivedNumbers(sentence: string, ownFigures: number[], ctx: Deri
       }
     }
   }
+  // "4 years": the span of two years this sentence states, or of a year range the cited passages
+  // state ("2010 – present"). Never years stated about something else elsewhere in the answer.
   if (DURATION.test(sentence)) {
     DURATION.lastIndex = 0;
-    const years = [...listFigures, ...ctx.priorFigures, ...ownFigures].filter((v) => Number.isInteger(v) && v >= 1900 && v <= 2100);
-    if (ctx.answerMentionsNow || NOW_WORDS.test(sentence)) years.push(new Date().getFullYear());
+    const years = ownFigures.filter((f) => f.year).map((f) => f.v);
     if (years.length >= 2) out.add(String(Math.max(...years) - Math.min(...years)));
+    for (const s of yearSpans(ranges, today)) out.add(String(s));
   }
   if (ctx.adjacentList && ctx.adjacentList.citedItems > 0 && COUNT_QUESTION.test(ctx.question)) {
     out.add(String(ctx.adjacentList.citedItems));
@@ -310,9 +484,21 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   const allNumbers = new Set(passages.flatMap((_, i) => [...passageNumbers[i]!]));
 
   const question = options.question ?? '';
-  const answerMentionsNow = NOW_WORDS.test(resolved);
-  const confirmed = (text: string) => numbersIn(text.replace(CITATION, ' ')).filter((n) => allNumbers.has(n)).map(Number);
+  const confirmed = (text: string) => figuresOf(text).filter((f) => allNumbers.has(String(f.v)));
   const isItem = (l: string) => LIST_ITEM.test(l) || (TABLE_ROW.test(l) && !TABLE_SEPARATOR.test(l));
+  const sourceText = (ids: number[]) =>
+    ids.map((id) => `${passages[id - 1]!.filename} ${passages[id - 1]!.headingPath} ${passages[id - 1]!.text}`).join('\n');
+  /** A claim is backed by its cited passages: the verifier entails it, or its words are there. */
+  const backed = (plain: string, ids: number[]) => Boolean(options.entailed?.has(plain)) || wordsSupported(plain, sourceText(ids));
+  /** A list item (or table row) the guard keeps as it stands: cited, its numbers in its passages, backed. */
+  const itemSupported = (line: string) => {
+    const body = line.replace(LIST_ITEM, '');
+    const ids = validIds(body);
+    const plain = body.replace(CITATION, '').trim();
+    if (ids.length === 0 || options.contradicted?.has(plain)) return false;
+    if (!numbersIn(plain).every((n) => ids.some((id) => passageNumbers[id - 1]!.has(n)))) return false;
+    return backed(plain, ids);
+  };
   /** The list block directly above (or, for a lead-in, below) line i, skipping blank lines. */
   const adjacentList = (i: number): DerivationContext['adjacentList'] => {
     for (const step of [-1, 1]) {
@@ -324,7 +510,9 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
         if (isItem(rawLines[j]!) && !TABLE_SEPARATOR.test(rawLines[j]!)) block.push(rawLines[j]!);
         j += step;
       }
-      return { figures: block.flatMap(confirmed), citedItems: block.filter((l) => validIds(l).length > 0).length };
+      // Only items the guard keeps count, and add up (a removed line never feeds a total or a count).
+      const kept = block.filter(itemSupported);
+      return { items: kept.map(confirmed), citedItems: kept.length };
     }
     return null;
   };
@@ -332,7 +520,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   const checkSentence = (sentence: string, ctx: DerivationContext): string | null => {
     const valid = validIds(sentence);
     const plain = sentence.replace(CITATION, '').trim();
-    const numbers = numbersIn(plain);
+    const numbers = numbersIn(NOW_WORDS.test(plain) ? stripToday(plain, options.today ?? new Date()) : plain);
     if (valid.length === 0) {
       // Only a short, pure note about missing information may stand uncited, never one joined to a claim.
       const pureNote = MISSING_NOTE.test(plain) && !CLAUSE_JOIN.test(plain.replace(/[.!]+$/, '')) && plain.split(/\s+/).length <= 20;
@@ -342,10 +530,17 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     if (options.contradicted?.has(plain)) return null;
     const unverified = numbers.filter((n) => !valid.some((id) => passageNumbers[id - 1]!.has(n)));
     if (unverified.length > 0) {
-      const own = numbers.filter((n) => allNumbers.has(n)).map(Number);
+      const own = confirmed(plain);
       const citedText = valid.map((id) => passages[id - 1]!.text).join('\n');
       const derived = derivedNumbers(plain, own, { ...ctx, citedText, today: options.today });
       if (unverified.some((n) => !derived.has(n))) return null;
+      // The computed figure was checked exactly; the rest of the sentence still needs support
+      // ("That is 3 companies" is fine; "3 companies, and he was CEO at each" is not).
+      // One naming word ("total cost", "together") may describe the figure; a second unsupported word is a claim.
+      const rest = withoutFigures(plain, new Set(unverified));
+      if (!backed(plain, valid) && (NEGATION.test(rest) && !NEGATION.test(sourceText(valid)) || unsupportedWords(rest, sourceText(valid)).length > 1)) return null;
+    } else if (!backed(plain, valid)) {
+      return null;
     }
     valid.forEach((n) => cited.add(n));
     return sentence.replace(CITATION, (m, n: string) => (valid.includes(Number(n)) ? m : ''));
@@ -366,7 +561,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
         lines.push({ text: line, header: false, tableHead: true, tableRow: false });
         continue;
       }
-      const kept = checkSentence(line, { priorFigures: [], adjacentList: null, question, answerMentionsNow });
+      const kept = checkSentence(line, { priorFigures: [], adjacentList: null, question });
       if (kept === null) dropped.push(line.trim());
       else lines.push({ text: kept.trimEnd(), header: false, tableHead: false, tableRow: true });
       continue;
@@ -374,9 +569,9 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const prefix = line.match(LIST_MARKER)![1]!;
     const keptSentences: string[] = [];
     const listCtx = isItem(line) ? null : adjacentList(i);
-    let priorFigures: number[] = [];
+    let priorFigures: Figure[] = [];
     for (const sentence of splitSentences(line.slice(prefix.length))) {
-      const kept = checkSentence(sentence, { priorFigures, adjacentList: listCtx, question, answerMentionsNow });
+      const kept = checkSentence(sentence, { priorFigures, adjacentList: listCtx, question });
       if (kept === null) dropped.push(sentence.trim());
       else {
         keptSentences.push(kept);
@@ -481,11 +676,12 @@ export async function generateGroundedAnswer(
   // Sentences a cited passage clearly contradicts are removed along with the other grounding checks.
   // The verifier checks the answer as the reader will see it, inherited citations included.
   const claims = citedClaims(inheritCitations(raw, passages), passages);
-  const verdicts = await findContradictions(claims);
-  const contradicted = new Set(claims.filter((_, i) => verdicts?.[i]).map((c) => c.sentence));
+  const verdicts = await verifyClaims(claims);
+  const contradicted = new Set(claims.filter((_, i) => verdicts?.[i]?.contradicted).map((c) => c.sentence));
+  const entailed = new Set(claims.filter((_, i) => verdicts?.[i]?.entailed).map((c) => c.sentence));
   if (contradicted.size > 0) console.warn(`[answer] verifier removed ${contradicted.size} contradicted sentence(s)`);
 
-  const { content, dropped, cited } = enforceGrounding(raw, passages, { contradicted, question });
+  const { content, dropped, cited } = enforceGrounding(raw, passages, { contradicted, entailed, question });
   if (dropped.length > 0) console.warn(`[answer] grounding guard removed ${dropped.length} unsupported sentence(s)`);
   if (cited.size === 0) {
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped };
