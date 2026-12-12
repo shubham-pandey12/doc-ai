@@ -6,7 +6,7 @@
 const counts = new Map<string, number>();
 let day = '';
 
-export type UsagePurpose = 'answer' | 'embed';
+type UsagePurpose = 'answer' | 'embed';
 
 export function countRequest(model: string, purpose: UsagePurpose): number {
   const today = new Date().toISOString().slice(0, 10);

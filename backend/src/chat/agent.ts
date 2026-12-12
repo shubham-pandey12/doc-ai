@@ -16,9 +16,9 @@ import { retrievePassages, wholeDocument, type RetrievedPassage } from './retrie
  * provider layer's quota, fallback-model and timeout handling.
  */
 
-export const AGENT_MAX_STEPS = 5;
+const AGENT_MAX_STEPS = 5;
 /** Provider requests for one answer, retries included (Claude reserves one retry per call). */
-export const AGENT_REQUEST_BUDGET = 12;
+const AGENT_REQUEST_BUDGET = 12;
 const ANSWER_MAX_TOKENS = 4096;
 const TOOL_MAX_TOKENS = 512;
 /** Characters of one earlier turn kept in the prompt. */
@@ -31,14 +31,14 @@ export interface HistoryTurn {
   content: string;
 }
 
-export interface AgentOptions {
+interface AgentOptions {
   signal?: AbortSignal;
   onDelta?: (text: string) => void;
   /** Tool activity ("Searching documents…"); also tells the UI to drop any draft text. */
   onStatus?: (status: AgentStatus) => void;
 }
 
-export interface AgentResult {
+interface AgentResult {
   content: string;
   sources: CitationSource[];
   /** Every passage the model was shown (for the stale-document check before saving). */
