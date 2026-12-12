@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { currentVersionClaims, enforceGrounding, extractFollowUps, splitSentences } from '../src/chat/answer.js';
+import { currentVersionClaims, enforceGrounding, extractFollowUps, splitSentences, verifyAnswerExcerpts } from '../src/chat/answer.js';
 import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
@@ -581,6 +581,14 @@ describe('Phase 4: retrieval coverage', () => {
     assert.deepEqual(diversify([a, b, c], 10).map((p) => p.chunkId), [1, 2]);
   });
 
+  it('preserves identical passages from different files when comparing them', async () => {
+    const { diversify } = await import('../src/chat/retrieve.js');
+    const first = { ...passage('Annual leave is 18 days.'), chunkId: 1 };
+    const other = { ...first, documentId: 'd2', chunkId: 2 };
+    const duplicate = { ...first, chunkId: 3 };
+    assert.deepEqual(diversify([first, other, duplicate], 10, 6, true).map((p) => p.chunkId), [1, 2]);
+  });
+
   it('overlap trimming never empties a chunk (#19)', () => {
     const prev = 'Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron.';
     const next = 'eta theta iota kappa lambda mu nu xi omicron.';
@@ -831,6 +839,70 @@ describe('Phase 6 review: no false claim rides on a correct figure', () => {
   });
 });
 
+describe('identifiers in grounded answers', () => {
+  const nx129 = passage('30 / NX-129 | Installation and maintenance\nThe NX-129 gateway is for indoor monitoring. Hold the reset button for 11 seconds to restore factory settings.');
+  const nx128 = passage('29 / NX-128 | Installation and maintenance\nThe NX-128 gateway is for indoor monitoring. Hold the reset button for 12 seconds to restore factory settings.');
+  const reset = (model: string, duration: number, sources: RetrievedPassage[]) => {
+    const citations = sources.map((_, i) => `[${i + 1}]`).join('');
+    return enforceGrounding(`To reset the ${model} gateway, hold the reset button for ${duration} seconds ${citations}.`, sources).content;
+  };
+  it('keeps a supported paraphrase with an identifier and a measurement', () => {
+    assert.match(reset('NX-129', 11, [nx129]), /11 seconds/);
+    assert.match(reset('NX-129', 11, [nx129, nx128]), /11 seconds/);
+  });
+  it('rejects unknown identifiers and a measurement belonging to a different identifier', () => {
+    assert.equal(reset('NX-130', 11, [nx129]), '');
+    assert.equal(reset('NX-129', 12, [nx129, nx128]), '');
+    const combined = passage('The NX-129 gateway reset button must be held for 11 seconds.\nThe NX-128 gateway reset button must be held for 12 seconds.');
+    assert.match(reset('NX-129', 11, [combined]), /11 seconds/);
+    assert.equal(reset('NX-129', 12, [combined]), '');
+  });
+});
+
+describe('cited excerpt recovery', () => {
+  const question = 'How do I reset NX–129?';
+  const source = {
+    ...passage('The NX-129 gateway.\nHold the reset button for 11 seconds\nto restore factory settings.', '', 30),
+    filename: 'technical_manual.pdf',
+  };
+  const quote = 'Hold the reset button for 11 seconds to restore factory settings.';
+  const recover = (value: string, p = source) => verifyAnswerExcerpts(
+    JSON.stringify({ excerpts: [{ passage: 1, quote: value }] }), question, [p],
+  );
+  it('keeps a verbatim passage across PDF line wrapping with its exact page', () => {
+    const answer = recover(quote);
+    assert.match(answer?.content ?? '', /11 seconds.*\[1\]/);
+    assert.deepEqual(answer?.sources.map((s) => [s.filename, s.page]), [['technical_manual.pdf', 30]]);
+  });
+  it('rejects invented text and identical procedures quoted from a different model', () => {
+    assert.equal(recover(quote.replace('11', '12')), null);
+    assert.equal(recover(quote, { ...source, text: source.text.replace('NX-129', 'NX-128') }), null);
+  });
+  it('requires an unambiguous excerpt when two similar models share a passage', () => {
+    const mixed = { ...source, text: 'For NX-128, hold for 12 seconds. For NX-129, hold for 11 seconds.' };
+    assert.equal(recover('For NX-128, hold for 12 seconds.', mixed), null);
+    assert.equal(recover('hold for 12 seconds.', mixed), null);
+    assert.match(recover('For NX-129, hold for 11 seconds.', mixed)?.content ?? '', /11 seconds/);
+  });
+  it('preserves identical excerpts from both explicitly compared files', () => {
+    const quote = 'Annual leave is 18 days.';
+    const first = { ...passage(quote), filename: 'employee_handbook_v1.pdf' };
+    const other = { ...first, documentId: 'd2', filename: 'employee_handbook_v2.pdf' };
+    const question = 'Compare annual leave in Employee Handbook V1 and Employee Handbook V2.';
+    const raw = (numbers: number[]) => JSON.stringify({ excerpts: numbers.map((passage) => ({ passage, quote })) });
+    assert.equal(verifyAnswerExcerpts(raw([1]), question, [first, other]), null);
+    assert.deepEqual(verifyAnswerExcerpts(raw([1, 2]), question, [first, other])?.sources.map((s) => s.filename),
+      ['employee_handbook_v1.pdf', 'employee_handbook_v2.pdf']);
+  });
+  it('labels future policy excerpts and keeps them out of current-policy answers', () => {
+    const policy = passage('Effective January 1, 2027. Annual leave is 24 days.');
+    const raw = JSON.stringify({ excerpts: [{ passage: 1, quote: 'Annual leave is 24 days.' }] });
+    const today = new Date('2026-12-12T12:00:00Z');
+    assert.match(verifyAnswerExcerpts(raw, 'What does V2 say?', [policy], today)?.content ?? '', /Effective January 1, 2027/);
+    assert.equal(verifyAnswerExcerpts(raw, 'What is the current annual leave?', [policy], today), null);
+  });
+});
+
 describe('versions in effect', () => {
   const today = new Date('2026-12-11T12:00:00Z');
   const rev1 = passage('Employee Handbook Revision 1, effective January 1, 2026. Employees get 18 days of annual leave.');
@@ -858,6 +930,16 @@ describe('versions in effect', () => {
     assert.match(enforceGrounding(say, [notice], { today, question: 'What is the notice period in the updated handbook?' }).content, /45 days/);
     assert.doesNotMatch(enforceGrounding(say, [notice], { today, question: 'What is the notice period?' }).content, /45 days/);
     assert.doesNotMatch(enforceGrounding('The notice period is currently 45 days [1].', [notice], { today, question: 'What is the notice period in the updated handbook?' }).content, /45 days/);
+  });
+  it('recognizes a future revision named with trailing punctuation', () => {
+    const filename = 'employee_handbook_v2.pdf';
+    const question = 'How many annual leaves are allowed according to Employee Handbook V2?';
+    const sources = [{ ...rev2, filename }];
+    const answer = (raw: string) => enforceGrounding(raw, sources, { today, question }).content;
+    assert.deepEqual(classifyIntent(question, ['employee_handbook_v1.pdf', filename]).namedDocuments, [filename]);
+    assert.deepEqual(classifyIntent('V2 Employee Handbook: paid time off allowance', ['employee_handbook_v1.pdf', filename]).namedDocuments, [filename]);
+    assert.match(answer('Under Employee Handbook V2, you get 24 days of annual leave [1].'), /24 days/);
+    assert.equal(answer('You currently get 24 days of annual leave [1].'), '');
   });
   it('a fact the current version also states keeps its citation to the current version only', () => {
     const r1 = passage('Revision 1, effective January 1, 2026. Disputed requests are reviewed by the People team within five working days.');

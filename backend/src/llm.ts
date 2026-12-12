@@ -48,6 +48,8 @@ export interface GenerateTextInput {
   signal?: AbortSignal;
   /** Called when the model stopped because it hit maxTokens: the text is incomplete. */
   onTruncated?: () => void;
+  /** Shared by the draft and any recovery request for one chat turn. */
+  budget?: { remaining: number };
 }
 
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -137,17 +139,15 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
     throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
   }
 
-  // One question spends at most MAX_REQUESTS_PER_ANSWER requests, whatever fails: without a cap,
-  // every model x retry combination is a separate request against the quota.
-  let requests = 0;
+  const budget = input.budget ?? { remaining: MAX_REQUESTS_PER_ANSWER };
   models: for (const model of available) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (signal.aborted) throw abortError(signal);
-      if (requests >= MAX_REQUESTS_PER_ANSWER) {
+      if (budget.remaining <= 0) {
         console.warn(`[llm] request cap reached (${MAX_REQUESTS_PER_ANSWER}) for this answer`);
         break models;
       }
-      requests++;
+      budget.remaining--;
       countRequest(model, 'answer');
       let emitted = false;
       // Per-attempt signal: aborted by the caller/overall timeout, or by the first-token timer.
@@ -206,7 +206,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           break;
         }
         if (typeof status === 'number' && status >= 500) {
-          if (attempt === 1 && requests < MAX_REQUESTS_PER_ANSWER) {
+          if (attempt === 1 && budget.remaining > 0) {
             console.warn(`[llm] ${model}: ${status}, retrying once`);
             await sleep(OVERLOAD_RETRY_DELAY_MS, signal);
             continue;
@@ -246,6 +246,11 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
 
 async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
   anthropic ??= new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, maxRetries: 1 });
+  const budget = input.budget ?? { remaining: MAX_REQUESTS_PER_ANSWER };
+  const maxRetries = Math.min(1, budget.remaining - 1);
+  if (maxRetries < 0) throw new AiServiceError('busy', 'The answer request budget was used');
+  // Reserve an SDK retry, whose request count is not exposed by the stream.
+  budget.remaining -= 1 + maxRetries;
   let emitted = false;
   try {
     countRequest(config.ANTHROPIC_MODEL, 'answer');
@@ -256,7 +261,7 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
         system: input.system,
         messages: [{ role: 'user', content: input.prompt }],
       },
-      { signal },
+      { signal, maxRetries },
     );
     for await (const event of stream) {
       if (event.type === 'message_delta' && event.delta.stop_reason === 'max_tokens') input.onTruncated?.();

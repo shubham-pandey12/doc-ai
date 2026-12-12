@@ -98,11 +98,11 @@ export function MessageCard({
     }
   }
 
-  // Nothing in the documents answers the question: a plain reply, then questions about the topics
-  // the search came closest to. Suggestions are only questions; asking one runs the full grounded
+  // A verified answer was unavailable. Suggestions are only questions; asking one runs the full grounded
   // pipeline. Built from closestMatches, so deleting a document also removes its suggestions.
   if (message.notFound) {
     const suggestions = onAskFollowUp ? suggestFromClosest(message.closestMatches ?? []) : [];
+    const hasMatches = Boolean(message.closestMatches?.length);
     const [, ...notes] = message.content.split('\n\n');
     return (
       <motion.div
@@ -118,12 +118,12 @@ export function MessageCard({
             </span>
             <div className="min-w-0">
               <p className="text-[15px] font-medium leading-relaxed text-[var(--text-primary)]">
-                I couldn&apos;t find an answer to that in your documents.
+                {hasMatches ? 'I couldn’t verify an answer.' : 'I couldn’t find a matching passage.'}
               </p>
               <p className="mt-1 text-sm leading-relaxed text-[var(--text-secondary)]">
-                {suggestions.length > 0
-                  ? 'Your documents don\u2019t seem to cover this. Here are related topics they do cover:'
-                  : 'Your documents don\u2019t seem to cover this. Try different wording, or upload a document that covers this topic.'}
+                {hasMatches
+                  ? 'You can review the closest passages below.'
+                  : 'Try a different wording or check which documents are selected.'}
               </p>
             </div>
           </div>

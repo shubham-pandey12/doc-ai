@@ -29,13 +29,13 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 - A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
 - Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
-- One streamed LLM call writes the answer from the passages, which are wrapped as untrusted evidence. The **grounding guard** checks the full response before the app displays the verified answer.
+- A streamed LLM call drafts the answer from passages marked as untrusted evidence. The **grounding guard** checks the response. Lookups can retry search once with a focused query and wider coverage. If the draft fails, a second model call can select a verbatim excerpt that the server checks against the cited page.
 
 **The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
 - sentences without a valid citation (only a short "not mentioned" note may stand alone);
 - numbers that are not in the cited passage, unless derived exactly: a total equal to the sum of the listed figures, a count equal to the listed cited items (only for count questions), a difference of two stated figures, a duration equal to a date range in the cited passage ("Jan 2023 – Present" → 3 years 11 months);
 - sentences that a local NLI model finds contradicted by their source.
-If anything is removed, the answer says so. If nothing survives, the answer is "I couldn't find this in your documents".
+If some statements are removed, the answer says so. If no cited statement survives and excerpt recovery fails, the app shows the closest passages when available.
 
 **Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
@@ -50,7 +50,7 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 | Decision | Why | Cost |
 |---|---|---|
 | SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
-| Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | An unrelated question in a small library costs one LLM call (the model then refuses) |
+| Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | A lookup in a small library may use a draft and an excerpt check before refusing |
 | Rule-based intent routing | Free, instant, testable; a wrong guess only changes how much is retrieved | Unusual phrasings fall back to plain lookup |
 | Verify the full answer before display | The guard checks all claims and citations together | The app shows a progress indicator until the check finishes |
 | Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
@@ -66,7 +66,7 @@ Upload-time question generation was removed: it cost LLM calls on every upload a
 
 With question generation removed, the six-document retrieval eval (December 2026) gives 100% recall with default settings, and 98% recall (MRR 0.93) with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`); the one miss is a paraphrase. A comparison against question generation switched on was not run.
 
-**Quota use.** A question costs one answer request and at most one embedding request (repeats are cached). Each answer may make at most 3 provider requests, retries and fallback models included, so a provider outage cannot drain the quota. If embeddings are unavailable, questions are searched by keywords and checked by the reranker; with neither, the question is refused rather than guessed. Every request is counted per model in the server log (`[usage] <model> answer: N today`).
+**Quota use.** Most questions use one answer request and up to one query embedding request. Search can run twice when recovery is needed. Draft and excerpt generation share a cap of 3 provider requests, including provider retries and fallback models. If embeddings are unavailable, the app searches by keyword and reranks the matches. Requests are counted per model in the server log (`[usage] <model> answer: N today`).
 
 ---
 

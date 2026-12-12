@@ -1,11 +1,11 @@
 import { config } from '../config.js';
 import { EMBED_SPACE, db } from '../db.js';
 import { embedQueries } from '../ingest/embed.js';
-import type { Intent } from './intent.js';
+import { identifiersIn, mentionsDocumentTitle, type Intent } from './intent.js';
 import { rerankScores } from './reranker.js';
 
 /**
- * Retrieval makes no LLM calls; the answer is the only one per question.
+ * Retrieval makes no generation calls.
  *
  *   1. queries: the question, plus "previous question + question" for follow-ups ("and for Q2?"),
  *      embedded together in one request (cached)
@@ -229,7 +229,12 @@ function overlap(a: Set<string>, b: Set<string>): number {
   return shared / Math.max(1, Math.min(a.size, b.size));
 }
 
-export function diversify(candidates: RetrievedPassage[], limit: number, perDocCap = PER_DOC_CAP): RetrievedPassage[] {
+export function diversify(
+  candidates: RetrievedPassage[],
+  limit: number,
+  perDocCap = PER_DOC_CAP,
+  keepAcrossDocuments = false,
+): RetrievedPassage[] {
   const kept: { p: RetrievedPassage; t: Set<string>; n: string }[] = [];
   const perDoc = new Map<string, number>();
   for (const p of candidates) {
@@ -238,12 +243,23 @@ export function diversify(candidates: RetrievedPassage[], limit: number, perDocC
     const n = numbersOf(p.text);
     // Overlapping chunks repeat the same text; keep the better-ranked one only. Near-identical
     // passages with different figures (two versions of a price table, Q1 vs Q2 rows) are both kept.
-    if (kept.some((k) => k.n === n && overlap(k.t, t) > 0.85)) continue;
+    if (kept.some((k) =>
+      (!keepAcrossDocuments || k.p.documentId === p.documentId) && k.n === n && overlap(k.t, t) > 0.85,
+    )) continue;
     kept.push({ p, t, n });
     perDoc.set(p.documentId, (perDoc.get(p.documentId) ?? 0) + 1);
     if (kept.length >= limit) break;
   }
   return kept.map((k) => k.p);
+}
+
+function prioritizeComparedFiles(passages: RetrievedPassage[], filenames: string[]): RetrievedPassage[] {
+  const firstByFile = filenames.flatMap((filename) => {
+    const first = passages.find((p) => p.filename === filename);
+    return first ? [first] : [];
+  });
+  const selected = new Set(firstByFile.map((p) => p.chunkId));
+  return [...firstByFile, ...passages.filter((p) => !selected.has(p.chunkId))];
 }
 
 /** The reranker sees where a chunk sits ("Policy › 3. Stipend"), like the embedder does. */
@@ -277,11 +293,21 @@ function documentIdsByName(userId: string, filenames: string[]): string[] {
 export async function retrievePassages(
   userId: string,
   question: string,
-  options: { documentIds?: string[]; history?: HistoryTurn[]; intent?: Intent } = {},
+  options: { documentIds?: string[]; history?: HistoryTurn[]; intent?: Intent; recovery?: boolean; keywordOnly?: boolean } = {},
 ): Promise<RetrievalResult> {
   const t0 = Date.now();
-  const { documentIds } = options;
   const intent: Intent = options.intent ?? { kind: 'lookup' };
+  let { documentIds } = options;
+  const comparing = intent.kind === 'compare';
+  const explicitFiles = (intent.namedDocuments ?? []).filter((file) => mentionsDocumentTitle(question, file));
+  if (explicitFiles.length >= (comparing ? 2 : 1)) {
+    const explicitIds = documentIdsByName(userId, explicitFiles)
+      .filter((id) => !documentIds?.length || documentIds.includes(id));
+    if (explicitIds.length === 0) {
+      return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'named document outside scope' } };
+    }
+    documentIds = explicitIds;
+  }
   const filtered = Boolean(documentIds && documentIds.length > 0);
   const named = new Set(documentIdsByName(userId, intent.namedDocuments ?? []));
   const summarizing = intent.kind === 'wholedoc';
@@ -296,34 +322,43 @@ export async function retrievePassages(
       return wholeDocument(userId, available.map((d) => d.id));
     }
   }
-  const k = CANDIDATES;
-  const comparing = intent.kind === 'compare';
+  const recovery = options.recovery ?? false;
+  const k = recovery ? CANDIDATES * 2 : CANDIDATES;
+  const identifiers = summarizing ? [] : identifiersIn(question).slice(0, 4);
 
   // Small scopes are read whole and the answer model decides whether they answer the question.
   // No pre-LLM refusal here: measured on a resume, related short questions ("skills" 0.58, "total
   // number of companies" 0.57) and unrelated ones ("his salary" 0.57, "weather today" 0.53) overlap
   // in both vector similarity and reranker score, so any threshold refuses answerable questions.
   // The cost is one LLM call for an unrelated question in a small library.
-  const whole = summarizing ? null : wholeScope(userId, documentIds, intent.namedDocuments ?? []);
+  const whole = summarizing || identifiers.length > 0 ? null : wholeScope(userId, documentIds, intent.namedDocuments ?? []);
   if (whole) return whole;
 
   const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
+  if (recovery) {
+    const focused = question.match(/[\p{L}\p{N}][\p{L}\p{N}\u2010-\u2015-]*/gu)
+      ?.filter((word) => !QUESTION_WORDS.has(word.toLowerCase())).join(' ');
+    if (focused && !queries.includes(focused)) queries.push(focused);
+  }
   // Embeddings down (outage, quota): search by keywords alone. The reranker still judges every
   // candidate; without it there is no meaning-based signal left and the question is refused.
   let vectors: Float32Array[] | null = null;
+  let embeddingUnavailable = options.keywordOnly ?? false;
   try {
-    vectors = await embedQueries(userId, queries);
+    if (!embeddingUnavailable) vectors = await embedQueries(userId, queries);
   } catch (err) {
     // Only a provider failure (an HTTP status, or a timeout reported as 504) falls back; a local
     // bug must surface, not silently turn into keyword-only search.
     const status = (err as { status?: number }).status;
     if (typeof status !== 'number') throw err;
+    embeddingUnavailable = true;
     console.warn(`[retrieve] embeddings unavailable, searching by keywords only: ${status}`);
   }
   const t1 = Date.now();
 
   const similarity = new Map<number, number>();
   const fused = new Map<number, number>();
+  const anchorIds = new Set(identifiers.flatMap((id) => keywordSearch(userId, id, k, documentIds)));
   const addList = (ids: number[]) =>
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
 
@@ -333,25 +368,34 @@ export async function retrievePassages(
     addList(vecHits.map((h) => h.id));
     addList(keywordSearch(userId, query, k, documentIds));
   });
+  addList([...anchorIds]);
 
   const rows = loadChunks(userId, [...fused.keys()], documentIds);
   const score = (id: number) => fused.get(id)! * (named.has(rows.get(id)!.document_id) ? NAMED_DOC_BOOST : 1);
-  const ranked: RetrievedPassage[] = [...fused.keys()]
+  let ranked: RetrievedPassage[] = [...fused.keys()]
     .filter((id) => rows.has(id))
     .sort((a, b) => score(b) - score(a))
     .map((id) => toPassage(rows.get(id)!, similarity.get(id) ?? null));
 
+  // Similar manuals often repeat the same procedure with different values. When the
+  // named ID is found, retrieve its evidence instead of neighboring models' sections.
+  const hasIdentifier = (p: RetrievedPassage) =>
+    identifiersIn(`${p.filename} ${p.headingPath} ${p.text}`).some((id) => identifiers.includes(id));
+  const anchored = identifiers.length > 0 ? ranked.filter(hasIdentifier) : [];
+  if (anchored.length > 0 && !comparing) ranked = anchored;
+  if (comparing && explicitFiles.length > 1) ranked = prioritizeComparedFiles(ranked, explicitFiles);
+
   const aggregating = intent.kind === 'aggregate';
   const pool = aggregating
     ? diversify(ranked, AGGREGATE_POOL, AGGREGATE_DOC_CAP)
-    : diversify(ranked, POOL, comparing ? COMPARE_DOC_CAP : PER_DOC_CAP);
+    : diversify(ranked, recovery ? POOL * 2 : POOL, comparing || recovery ? COMPARE_DOC_CAP : PER_DOC_CAP, comparing);
 
   if (summarizing) {
     return wholeDocument(userId, pool[0] ? [pool[0].documentId] : []);
   }
 
   if (pool.length === 0) {
-    return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'no candidates' } };
+    return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'no candidates', embeddingUnavailable } };
   }
 
   // Follow-ups are scored against the question with its context; everything else against the question itself.
@@ -359,7 +403,7 @@ export async function retrievePassages(
   const scores = await rerankScores(followUp ? queries[1]! : question, pool.map(rerankText));
   const t2 = Date.now();
 
-  const finalK = comparing ? COMPARE_K : aggregating ? AGGREGATE_K : FINAL_K;
+  const finalK = comparing ? COMPARE_K : aggregating ? AGGREGATE_K : recovery ? COMPARE_K : FINAL_K;
   const bestSimilarity = Math.max(0, ...pool.map((p) => p.similarity ?? 0));
   let ordered: RetrievedPassage[];
   let confidence: Confidence;
@@ -377,12 +421,20 @@ export async function retrievePassages(
     confidence = bestSimilarity >= config.MIN_SCORE ? 'medium' : 'none';
   }
 
+  if (anchored.length > 0 && confidence === 'none') confidence = 'medium';
+  if (comparing && explicitFiles.length > 1) {
+    ordered = prioritizeComparedFiles(ordered, explicitFiles);
+  }
+
   let passages = confidence === 'none' ? [] : ordered.slice(0, finalK);
   let coverage: RetrievalResult['coverage'];
-  if (aggregating && passages.length > 0) {
+  if (aggregating && passages.length > 0 && identifiers.length === 0) {
     const expanded = expandSections(userId, passages);
     passages = expanded.passages;
     coverage = readsWholeScope(userId, passages, documentIds) ? 'full' : 'partial';
+  }
+  if (recovery && passages.length > 0 && !aggregating) {
+    passages = expandSections(userId, passages, true).passages;
   }
   const notFound = passages.length === 0;
 
@@ -392,6 +444,8 @@ export async function retrievePassages(
     candidates: fused.size,
     pool: pool.length,
     reranked: Boolean(scores),
+    recovery,
+    embeddingUnavailable,
     confidence,
     ...(coverage ? { coverage, passages: passages.length } : {}),
     bestSimilarity: Number(bestSimilarity.toFixed(3)),
@@ -412,12 +466,13 @@ export async function retrievePassages(
  * into row groups, a list across chunks). The sections of the best hits are read whole, in
  * reading order, then the other hits, within a character budget.
  */
-function expandSections(userId: string, top: RetrievedPassage[]): { passages: RetrievedPassage[] } {
-  const sections: { documentId: string; headingPath: string }[] = [];
+function expandSections(userId: string, top: RetrievedPassage[], samePage = false): { passages: RetrievedPassage[] } {
+  const sections: { documentId: string; headingPath: string; page: number | null }[] = [];
   for (const p of top) {
     if (sections.length >= AGGREGATE_SECTIONS) break;
-    if (!sections.some((s) => s.documentId === p.documentId && s.headingPath === p.headingPath)) {
-      sections.push({ documentId: p.documentId, headingPath: p.headingPath });
+    const page = samePage ? p.pageStart : null;
+    if (!sections.some((s) => s.documentId === p.documentId && s.headingPath === p.headingPath && s.page === page)) {
+      sections.push({ documentId: p.documentId, headingPath: p.headingPath, page });
     }
   }
   const out: RetrievedPassage[] = [];
@@ -440,9 +495,10 @@ function expandSections(userId: string, top: RetrievedPassage[]): { passages: Re
          FROM chunks c JOIN documents d ON d.id = c.document_id
          WHERE c.document_id = ? AND c.heading_path = ? AND c.user_id = ? AND d.user_id = ?
            AND d.status = 'ready' AND d.embed_space = ?
+           AND (? IS NULL OR c.page_start = ?)
          ORDER BY c.idx`,
       )
-      .all(s.documentId, s.headingPath, userId, userId, EMBED_SPACE) as unknown as ChunkRow[];
+      .all(s.documentId, s.headingPath, userId, userId, EMBED_SPACE, s.page, s.page) as unknown as ChunkRow[];
     let prev: RetrievedPassage | null = null;
     for (const r of rows) {
       const base = toPassage(r, null);

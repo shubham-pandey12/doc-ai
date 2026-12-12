@@ -243,6 +243,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
 it('survives provider failures without burning quota: keyword fallback and a per-question call cap', async (t) => {
   let embedDown = false;
   let generationDown = false;
+  let forceRecovery = false;
   const generationRequests: string[] = [];
   const provider = createServer(async (req, res) => {
     let body = '';
@@ -256,7 +257,15 @@ it('survives provider failures without burning quota: keyword fallback and a per
     } else if (endpoint.endsWith(':streamGenerateContent')) {
       generationRequests.push(endpoint);
       if (generationDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
-      const text = 'The escalation contact is Avery [1].';
+      const prompt = (JSON.parse(body) as { contents: { parts: { text: string }[] }[] })
+        .contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
+      const text = forceRecovery
+        ? generationRequests.length === 1
+          ? 'The escalation contact is Morgan and the response time is 999 minutes [1].'
+          : prompt.includes('The escalation contact is Avery.')
+            ? JSON.stringify({ excerpts: [{ passage: 1, quote: 'The escalation contact is Avery.' }] })
+            : JSON.stringify({ excerpts: [] })
+        : 'The escalation contact is Avery [1].';
       const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
       res.setHeader('content-type', 'text/event-stream');
       res.end(`data: ${JSON.stringify(data)}\n\n`);
@@ -320,8 +329,21 @@ it('survives provider failures without burning quota: keyword fallback and a per
   assert.match(keywordOnly.body.message.content, /Avery/);
   assert.match(log, /\[retrieve\] embeddings unavailable/);
 
-  // Every model failing: one question makes at most 3 generation requests, not models x retries.
   embedDown = false;
+  forceRecovery = true;
+  generationRequests.length = 0;
+  const recovered = await client.ask('Who should I get in touch with for escalation?');
+  assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
+  assert.equal(recovered.body.message.notFound, false);
+  assert.match(recovered.body.message.content, /Avery.*\[1\]/);
+  assert.doesNotMatch(recovered.body.message.content, /Morgan/);
+  assert.equal(recovered.body.message.sources[0].filename, 'operations.txt');
+  assert.equal(generationRequests.length, 2);
+  assert.match(log, /"recovery":true/);
+  assert.match(log, /recovered a cited source excerpt/);
+
+  // Every model failing: one question makes at most 3 generation requests, not models x retries.
+  forceRecovery = false;
   generationDown = true;
   generationRequests.length = 0;
   const failed = await client.ask('What is the escalation contact called?');

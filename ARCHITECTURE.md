@@ -46,7 +46,7 @@ question ─► intent (rules, µs)
 - **Local models** (ONNX, 8-bit, CPU, in-process via `@huggingface/transformers`; downloaded once):
   - reranker `Xenova/ms-marco-MiniLM-L-6-v2` (~23 MB) — orders search results
   - claim verifier `Xenova/nli-deberta-v3-xsmall` (~90 MB) — natural-language inference
-- **LLM**: Gemini `gemini-3.8-flash` with fallbacks, or Claude if `ANTHROPIC_API_KEY` is set. **At most one LLM call per question.** Uploads make 0 LLM calls.
+- **LLM**: Gemini with configured model fallbacks, or Claude if `ANTHROPIC_API_KEY` is set. A chat turn uses one draft and can make one excerpt recovery call within its shared provider request budget. Uploads make 0 LLM calls.
 
 ## Data model
 
@@ -80,7 +80,7 @@ A trigger on `chunks` deletes matching vector and keyword rows when a document d
 5. **Embed** the chunk with its context (`Document: file / Section: path`) in batches capped at 100 items and 40k characters. Re-indexing reuses the document's own vectors for unchanged chunks. Per-minute rate limits are waited out (indexing carries on); a daily quota is not.
 6. **Index** chunks, FTS and vectors in **one transaction**, after re-checking the document wasn't deleted or replaced meanwhile. The document is now searchable.
 
-## Question flow (at most one LLM call)
+## Question flow
 
 0. **Intent** (rule-based, microseconds, tested): greetings get a short reply and library questions ("what documents do I have?") are answered from the database, both with **no search and no LLM call**. Summary requests read the target document's opening sections plus its best search hits. Comparisons search each compared item separately. A document named in the question ("…in the contract") gets its chunks ranked up. Anything not clearly recognised is a normal lookup, so a wrong guess degrades gracefully.
 1. **Queries**: the question; for follow-ups (starts with "and/what about…", uses "it/that/they…", or ≤ 5 words with history) also "previous question + question". No LLM rewrite: all queries are embedded in **one** request, and query embeddings are cached (LRU, 500).
@@ -89,7 +89,7 @@ A trigger on `chunks` deletes matching vector and keyword rows when a document d
 4. **Diversify**: drop near-duplicates (overlapping chunks), cap 4 chunks per document (6 for comparisons), keep 12.
 5. **Rerank locally** (ordering only): a cross-encoder scores each (question, section + passage) pair, ~30 ms per passage on 4 CPU threads. Falls back to fused order if unavailable or slower than 4 s.
 6. **Confidence**: *high* if the best passage clearly answers (rerank ≥ 0); *none* only when **every** signal says unrelated (rerank < −9 **and** similarity < 0.60) → "not found" with the closest matches, **no LLM call**; otherwise *medium* and the LLM decides. Why: on the eval set, an answerable paraphrase ("work from another country" vs "international remote work") scored −10.1 on the reranker while an unanswerable one scored −10.9, and similarity ranges overlap too. No single cheap signal separates them; meaning does.
-7. **Answer (one generation call)**: the model receives an XML-escaped `<evidence>` block with file, section, page, and type attributes. Summaries receive all indexed passages in order up to the input budget. Larger requests use passages sampled across the document and report the resulting coverage. Pages with no searchable text are also flagged. Temperature 0, minimal thinking. Streamed as a *draft*.
+7. **Answer draft**: the model receives an XML-escaped `<evidence>` block with file, section, page, and type attributes. Summaries receive all indexed passages in order up to the input budget. Larger requests use passages sampled across the document and report the resulting coverage. Pages with no searchable text are also flagged. Temperature 0, minimal thinking. Streamed as a *draft*.
 8. **Grounding guard** on the complete text (line by line, sentence by sentence): citations must point to real passages; every number must appear (compared by value) in a cited passage's text, section, file name or page; and the local **claim verifier** removes sentences a cited passage contradicts (probability ≥ 0.7; it never requires proof, because small NLI models miss correct claims that need wider context). Uncited sentences are removed except list lead-ins and notes saying what is missing. No surviving citations → "not found". The backend saves the verified answer and sends it in the **final** event for the frontend to display.
 
 **Streaming API** — `POST /api/chat/stream` returns Server-Sent Events: `delta` (draft text), then `final` (grounded message) or `error` (nothing saved). Errors before the stream starts are JSON with a status. Closing the connection cancels the LLM call; a cancelled or failed turn is never saved. One question in flight per user (409 otherwise). `POST /api/chat` returns the same final message as JSON.

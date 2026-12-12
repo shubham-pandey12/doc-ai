@@ -70,13 +70,36 @@ const DOC_NOUN =
 const AGGREGATE =
   /\b(?:how many|number of|in total|altogether|sum of|total (?:number|amount|count|of all)|list (?:all|every|each)|all (?:the |of the )?\w+ (?:listed|mentioned|named))\b/i;
 
-const COMPARE = /\b(?:compare|comparison|comparing|difference(?:s)? between|differ(?:s|ence)?|versus|vs\.?|contrast)\b/i;
+const COMPARE = /\b(?:compare|comparison|comparing|(?:difference(?:s)?|chang(?:e|es|ed)) between|differ(?:s|ence)?|versus|vs\.?|contrast)\b/i;
 
 function words(text: string): string[] {
   return text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 }
 
 const GENERIC_NAME_WORDS = new Set(['sample', 'final', 'copy', 'draft', 'document', 'file', 'version', 'new', 'old']);
+
+const normaliseName = (text: string) => words(text).join(' ');
+
+/** Match a complete document title, allowing punctuation around it in the question. */
+export function mentionsDocumentTitle(question: string, filename: string): boolean {
+  const title = normaliseName(filename.replace(/\.[a-z0-9]+$/i, ''));
+  const query = ` ${normaliseName(question)} `;
+  if (title.length <= 2) return false;
+  if (query.includes(` ${title} `)) return true;
+  const versioned = /^(.*?) (?:v(?:ersion)?|rev(?:ision)?)\s*(\d+)$/.exec(title);
+  if (!versioned) return false;
+  const [, base, revision] = versioned;
+  return [`v${revision}`, `v ${revision}`, `version ${revision}`, `revision ${revision}`].some((alias) =>
+    [` ${base} ${alias} `, ` ${alias} ${base} `, ` ${alias} of the ${base} `, ` ${alias} of ${base} `]
+      .some((phrase) => query.includes(phrase)),
+  );
+}
+
+const IDENTIFIER = /(?<![\p{L}\p{N}])\p{L}[\p{L}\p{N}]*(?:[-\u2010-\u2015]\p{L}[\p{L}\p{N}]*)*[-\u2010-\u2015]\d+[\p{L}\p{N}]*(?![\p{L}\p{N}])/gu;
+
+export function identifiersIn(text: string): string[] {
+  return [...new Set((text.match(IDENTIFIER) ?? []).map((id) => id.toLowerCase().replace(/[\u2010-\u2015]/g, '-')))];
+}
 
 /**
  * Documents the question names. A full filename ("policy-v2.txt") or full name ("policy v2")
@@ -87,15 +110,13 @@ const GENERIC_NAME_WORDS = new Set(['sample', 'final', 'copy', 'draft', 'documen
  */
 function namedDocuments(question: string, filenames: string[]): string[] {
   const q = question.toLowerCase();
-  const normalise = (t: string) => t.toLowerCase().replace(/[_\-.]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const qNorm = ` ${normalise(question)} `;
   const stems = filenames.map((f) => f.replace(/\.[a-z0-9]+$/i, ''));
 
   // 1. Exact filenames, then whole names, matched on word boundaries.
   const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const exact = filenames.filter((f) => new RegExp(`(?<![\\p{L}\\p{N}])${escape(f.toLowerCase())}(?![\\p{L}\\p{N}])`, 'u').test(q));
   if (exact.length > 0) return exact;
-  const whole = filenames.filter((_, i) => normalise(stems[i]!).length > 2 && qNorm.includes(` ${normalise(stems[i]!)} `));
+  const whole = filenames.filter((filename) => mentionsDocumentTitle(question, filename));
   if (whole.length > 0) return whole;
 
   // 2. Distinctive name words.

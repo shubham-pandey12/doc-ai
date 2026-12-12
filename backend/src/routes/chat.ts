@@ -2,13 +2,13 @@ import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../auth.js';
-import { NOT_FOUND_MESSAGE, generateGroundedAnswer, type HistoryTurn } from '../chat/answer.js';
+import { NOT_FOUND_MESSAGE, generateGroundedAnswer, recoverAnswerFromExcerpts, type HistoryTurn } from '../chat/answer.js';
 import { CHAT_REPLY, classifyIntent } from '../chat/intent.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
 import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
-import { AiServiceError } from '../llm.js';
+import { AiServiceError, MAX_REQUESTS_PER_ANSWER } from '../llm.js';
 import { clearQueryCache } from '../ingest/embed.js';
 
 const router = Router();
@@ -170,7 +170,7 @@ function readyFilenames(userId: string): string[] {
 }
 
 /**
- * Answers one question: intent → retrieval (no LLM) → at most one LLM call → grounding guard → persisted.
+ * Answers one question and persists the verified result. Document lookups have one bounded recovery.
  * Greetings and library questions need no search and no LLM.
  * Nothing is saved if the call fails or is cancelled, so a retry starts from a clean history.
  */
@@ -203,13 +203,46 @@ async function answerTurn(
     notFound = false;
     options.onDelta?.(content);
   } else {
-    retrieval = await retrievePassages(userId, question, { documentIds: scope, history, intent });
+    const searchOptions = { documentIds: scope, history, intent };
+    const summaryMode = intent.kind === 'wholedoc';
+    const budget = { remaining: MAX_REQUESTS_PER_ANSWER };
+    let retriedSearch = false;
+    retrieval = await retrievePassages(userId, question, searchOptions);
+    if (retrieval.notFound && !summaryMode && !options.signal?.aborted && retrieval.debug.reason !== 'named document outside scope') {
+      const retry = await retrievePassages(userId, question, {
+        ...searchOptions, recovery: true, keywordOnly: retrieval.debug.embeddingUnavailable === true,
+      });
+      if (!retry.notFound || retry.closestMatches.length > 0) retrieval = retry;
+      retriedSearch = true;
+    }
     if (!retrieval.notFound) {
       llmCalls = 1;
-      const answer = await generateGroundedAnswer(question, retrieval.passages, history, {
+      let answer = await generateGroundedAnswer(question, retrieval.passages, history, {
         ...options,
-        mode: intent.kind === 'wholedoc' ? 'summary' : 'answer',
+        mode: summaryMode ? 'summary' : 'answer',
+        budget,
       });
+      if (answer.notFound && !summaryMode && budget.remaining > 0 && !options.signal?.aborted) {
+        if (!retriedSearch && retrieval.debug.intent !== 'whole-scope') {
+          const retry = await retrievePassages(userId, question, {
+            ...searchOptions, recovery: true, keywordOnly: retrieval.debug.embeddingUnavailable === true,
+          });
+          if (!retry.notFound) retrieval = retry;
+        }
+        if (!options.signal?.aborted) {
+          llmCalls++;
+          try {
+            const recovered = await recoverAnswerFromExcerpts(question, retrieval.passages, history, { signal: options.signal, budget });
+            if (recovered) {
+              console.info('[answer] recovered a cited source excerpt');
+              answer = recovered;
+            }
+          } catch (err) {
+            if (!(err instanceof AiServiceError) || options.signal?.aborted) throw err;
+            console.info('[answer] excerpt recovery provider unavailable');
+          }
+        }
+      }
       ({ content, sources, notFound, followUps } = answer);
       // Only where completeness matters: an answer that is a list, or a figure it counted or added up.
       // A figure copied from a passage ("18 days") is complete as stated, however long the documents.
