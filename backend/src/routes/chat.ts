@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../auth.js';
-import { NOT_FOUND_MESSAGE, generateGroundedAnswer, recoverAnswerFromExcerpts, type HistoryTurn } from '../chat/answer.js';
+import { NOT_FOUND_MESSAGE, droppedFacts, generateGroundedAnswer, recoverAnswerFromExcerpts, type HistoryTurn } from '../chat/answer.js';
 import { chatReply, classifyIntent, isSmallTalk } from '../chat/intent.js';
 import { rewriteSearchQuery } from '../chat/query-rewrite.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
@@ -303,6 +303,28 @@ async function answerTurn(
         mode: summaryMode ? 'summary' : 'answer',
         budget,
       });
+      // A draft that lost sentences to the grounding check is rewritten once, in the documents' own words,
+      // so the reader gets the complete answer rather than a partial one.
+      const lost = droppedFacts(answer.dropped);
+      if (!answer.notFound && lost.length > 0 && budget.remaining > 0 && !options.signal?.aborted) {
+        llmCalls++;
+        try {
+          const retry = await generateGroundedAnswer(searchQuestion, retrieval.passages, history, {
+            signal: options.signal,
+            mode: summaryMode ? 'summary' : 'answer',
+            budget,
+            instruction:
+              'Use the exact wording, figures and conditions of the evidence. Cite, on every sentence, the passage that states it. ' +
+              'State a rule that starts on a future date only with that date. Do not generalise or add anything the evidence does not say.',
+          });
+          if (!retry.notFound && droppedFacts(retry.dropped).length < lost.length) {
+            console.info('[answer] rewrite kept more verified statements');
+            answer = retry;
+          }
+        } catch (err) {
+          if (!(err instanceof AiServiceError) || options.signal?.aborted) throw err;
+        }
+      }
       if (answer.notFound && !summaryMode && budget.remaining > 0 && !options.signal?.aborted) {
         // A strong exact-ID match can be recovered by quoting its source.
         // For other rejected drafts the first search might have found the wrong topic.

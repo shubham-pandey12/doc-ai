@@ -1167,6 +1167,13 @@ export interface AnswerOptions {
   /** Cancels the LLM call, e.g. when the client disconnects. */
   signal?: AbortSignal;
   budget?: { remaining: number };
+  /** Extra guidance for a second attempt, e.g. after a draft lost sentences to the grounding check. */
+  instruction?: string;
+}
+
+/** Sentences of substance the grounding check removed (not empty lines or lead-ins). */
+export function droppedFacts(dropped: string[]): string[] {
+  return dropped.filter((s) => s.replace(CITATION, '').trim().length > 0 && !/:$/.test(s.trim()));
 }
 
 function evidencePrompt(question: string, passages: RetrievedPassage[], history: HistoryTurn[], revision = false): string {
@@ -1208,9 +1215,10 @@ export async function generateGroundedAnswer(
   const task = options.mode === 'summary' ? SUMMARY_TASK : options.mode === 'revision'
     ? 'Revise the immediately preceding assistant answer as requested. Keep its subject and supported facts, with citations to the numbered evidence in this request. Do not introduce new facts from the evidence. Preserve relevant dates and conditions.'
     : '';
+  const extra = [task, options.instruction ?? ''].filter(Boolean).join('\n');
   const stream = streamText({
     system: SYSTEM_PROMPT,
-    prompt: evidencePrompt(question, passages, history, options.mode === 'revision') + (task ? `\n\n<task>${task}</task>` : ''),
+    prompt: evidencePrompt(question, passages, history, options.mode === 'revision') + (extra ? `\n\n<task>${extra}</task>` : ''),
     maxTokens: ANSWER_MAX_TOKENS,
     signal: options.signal,
     budget: options.budget,
@@ -1267,11 +1275,11 @@ export async function generateGroundedAnswer(
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped, followUps: [] };
   }
 
-  // Never hide that something was removed: the reader should know the answer may be incomplete.
-  const removedFacts = dropped.filter((s) => s.replace(CITATION, '').trim().length > 0 && !/:$/.test(s.trim()));
+  // Unverified sentences are removed silently; the caller retries once when any were (see routes/chat.ts).
+  const removedFacts = droppedFacts(dropped);
+  if (removedFacts.length > 0) console.warn(`[answer] removed: ${removedFacts.map((f) => JSON.stringify(f)).join(' | ')}`);
   const notes = [
     truncated ? '_The answer was cut short. Ask about fewer items, or a narrower part of the documents._' : '',
-    removedFacts.length > 0 ? '_Some statements were left out because they could not be verified against the documents._' : '',
   ].filter(Boolean);
   const futureCitations = [...cited].flatMap((n) => {
     const passage = passages[n - 1]!;
