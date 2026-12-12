@@ -1,4 +1,4 @@
-export type DocumentStatus = 'processing' | 'ready' | 'failed';
+type DocumentStatus = 'processing' | 'ready' | 'failed';
 
 export interface DocumentItem {
   id: string;
@@ -29,8 +29,6 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   sources: CitationSource[];
-  notFound: boolean;
-  closestMatches?: CitationSource[];
   /** Suggested next questions the documents can answer. */
   followUps?: string[];
   createdAt?: number;

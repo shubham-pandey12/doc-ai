@@ -7,16 +7,15 @@ import { errorHandler } from './errors.js';
 import { seedDevAdmin } from './devAdmin.js';
 import { startWorker } from './ingest/worker.js';
 import { rerankerStatus, warmUpReranker } from './chat/reranker.js';
-import { verifierStatus, warmUpVerifier } from './chat/verifier.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
+import { logger } from './logger.js';
 
 seedDevAdmin();
 startWorker();
 // Load the local reranker in the background so the first question doesn't wait for it.
 warmUpReranker();
-warmUpVerifier();
 
 const app = express();
 
@@ -58,19 +57,18 @@ app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
     db.prepare('SELECT 1').get();
     const reranker = rerankerStatus();
-    const verifier = verifierStatus();
     const missingKeys = missingAiKeys();
     // setup_needed: no AI key · starting: local models loading · degraded: a local model failed
     // (answers still work, less well) · ready.
     const status =
       missingKeys.length > 0
         ? 'setup_needed'
-        : [reranker, verifier].some((m) => m.state === 'failed')
+        : [reranker].some((m) => m.state === 'failed')
           ? 'degraded'
-          : [reranker, verifier].some((m) => m.state === 'loading')
+          : [reranker].some((m) => m.state === 'loading')
             ? 'starting'
             : 'ready';
-    res.json({ ok: true, status, db: true, ai: aiStatus, reranker, verifier, missingKeys });
+    res.json({ ok: true, status, db: true, ai: aiStatus, reranker, missingKeys });
   } catch (err) {
     next(err);
   }
@@ -79,16 +77,14 @@ app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
 app.use(errorHandler);
 
 app.listen(config.PORT, config.HOST, () => {
-  console.log(`Backend listening on http://${config.HOST}:${config.PORT}`);
-  if (!listensLocally) console.warn('[config] HOST is not loopback: the API is reachable from other machines; use HTTPS and NODE_ENV=production');
+  logger.info('server', `Backend listening on http://${config.HOST}:${config.PORT}`);
+  if (!listensLocally) logger.warn('config', 'HOST is not loopback: the API is reachable from other machines; use HTTPS and NODE_ENV=production');
   if (aiStatus.answerProvider) {
     const model = aiStatus.answerProvider === 'anthropic' ? config.ANTHROPIC_MODEL : config.GEMINI_CHAT_MODEL;
-    console.log(`[config] Answers and summaries use ${aiStatus.answerProvider} (${model})`);
+    logger.info('config', `Answers and summaries use ${aiStatus.answerProvider} (${model})`);
   }
   const missing = missingAiKeys();
   if (missing.length > 0) {
-    console.warn(
-      `[config] Missing ${missing.join(', ')} in .env — uploads and chat are disabled until set (restart after editing .env).`,
-    );
+    logger.warn('config', `Missing ${missing.join(', ')} in .env — uploads and chat are disabled until set (restart after editing .env).`);
   }
 });

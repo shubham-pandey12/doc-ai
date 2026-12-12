@@ -4,6 +4,7 @@ import { EMBED_SPACE, checkpointAfterDelete, db, queueStoredFileDeletion, remove
 import { CHUNKER_VERSION, chunkDocument, contextualText } from './chunk.js';
 import { clearQueryCache, embedTexts } from './embed.js';
 import { UserFacingError, extractDocument } from './extract.js';
+import { logger } from '../logger.js';
 
 interface DocumentRow {
   id: string;
@@ -147,8 +148,9 @@ export async function processDocument(docId: string, attempt: number): Promise<v
   }
   const t3 = Date.now();
 
-  console.log(
-    `[ingest] document ${docId} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
+  logger.info(
+    'ingest',
+    `document ${docId} ready: pages=${extracted.pageCount} chunks=${chunks.length} ` +
       `(tables=${chunks.filter((c) => c.kind === 'table').length}) extract+chunk=${t1 - t0}ms embed=${t2 - t1}ms (${missing.length} new, ${texts.length - missing.length} reused) index=${t3 - t2}ms`,
   );
 }

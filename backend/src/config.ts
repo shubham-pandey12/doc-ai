@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { configureLogger, logger } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Repo root is two levels up from backend/src/ (or backend/dist/ when compiled)
@@ -25,39 +26,22 @@ const envSchema = z.object({
   GEMINI_EMBEDDING_MODEL: z.string().optional().default('gemini-embedding-001'),
   GEMINI_EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
   GEMINI_CHAT_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
-  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-flash-lite-latest,gemini-3.5-flash'),
+  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-3.1-flash-lite,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
-  /**
-   * Best vector similarity below which the documents count as unrelated. A question is refused
-   * without an LLM call only when this AND the reranker both say so (see MIN_RERANK_SCORE).
-   * Calibrated for gemini-embedding-001 on eval/questions.json: off-topic 0.50-0.58.
-   */
+  /** Vector similarity threshold used to decide whether to send the full ranked result set. */
   MIN_SCORE: z.coerce.number().min(0).max(1).default(0.6),
   NODE_ENV: z.string().optional().default('development'),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DATA_DIR: z.string().optional().default(''),
   /** Local cross-encoder reranker (no API calls). 'off' falls back to fused search order. */
   RERANKER: z.enum(['local', 'off']).optional().default('local'),
   RERANKER_MODEL: z.string().optional().default('Xenova/ms-marco-MiniLM-L-6-v2'),
-  /** Local claim verifier (NLI): removes answer sentences their cited passage contradicts. */
-  VERIFIER: z.enum(['local', 'off']).optional().default('local'),
-  VERIFIER_MODEL: z.string().optional().default('Xenova/nli-deberta-v3-xsmall'),
-  /** Contradiction probability at which a sentence is removed (contradictions measured 0.80-1.00, correct claims <= 0.26; 0.9 so paraphrases are never removed). */
-  CONTRADICTION_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.9),
-  /** CPU threads for the reranker and verifier. Measured on 22 cores: 4 is fastest and steadiest. */
+  /** CPU threads for the reranker. Measured on 22 cores: 4 is fastest and steadiest. */
   RERANKER_THREADS: z.coerce.number().int().min(1).max(64).default(4),
-  /**
-   * Best reranker score below which the documents count as unrelated (together with MIN_SCORE).
-   * Model-specific: calibrated for ms-marco-MiniLM on eval/questions.json (off-topic <= -10.6;
-   * one answerable paraphrase scored -10.1, which is why similarity must agree before refusing).
-   */
+  /** Reranker threshold used alongside vector similarity. The score scale depends on the model. */
   MIN_RERANK_SCORE: z.coerce.number().default(-9),
-  /**
-   * When the documents in scope total at most this many characters, the answer model reads all of
-   * them in order instead of the top search hits (about 6k tokens). Questions whose answer is spread
-   * over several sections (counts, lists, timelines) fail when only a few passages are retrieved.
-   * 0 turns it off.
-   */
+  /** Maximum characters for whole-scope search results. Zero forces ranked search. */
   WHOLE_CONTEXT_MAX_CHARS: z.coerce.number().int().min(0).default(24000),
   /**
    * Development/evaluation only (ignored in production): a persistent embedding cache file, so
@@ -76,14 +60,15 @@ const envSchema = z.object({
 const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
-  console.error('Invalid environment configuration:');
+  logger.error('config', 'Invalid environment configuration:');
   for (const issue of parsed.error.issues) {
-    console.error(`  - ${issue.path.join('.') || 'env'}: ${issue.message}`);
+    logger.error('config', `  - ${issue.path.join('.') || 'env'}: ${issue.message}`);
   }
   process.exit(1);
 }
 
 export const config = parsed.data;
+configureLogger(config.LOG_LEVEL);
 
 /** Offline test mode: fake AI providers. Can never be enabled outside NODE_ENV=test. */
 export const fakeAi = config.NODE_ENV === 'test' && config.AI_FAKE === '1';

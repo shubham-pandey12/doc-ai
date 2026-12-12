@@ -2,6 +2,7 @@ import { countRequest } from './usage.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { aiStatus, config } from './config.js';
+import { logger } from './logger.js';
 
 /**
  * One place for LLM calls. Callers get a stream of text deltas (or the full text) and, on
@@ -18,7 +19,7 @@ import { aiStatus, config } from './config.js';
  * A fallback is only possible before any text has been streamed to the user.
  */
 
-export type AiErrorKind = 'quota' | 'busy' | 'timeout' | 'too_long' | 'failed';
+type AiErrorKind = 'quota' | 'busy' | 'timeout' | 'too_long' | 'failed';
 
 /**
  * A 400 caused by what we sent (input over the model's limit), not by the model: every other model
@@ -40,7 +41,7 @@ export class AiServiceError extends Error {
   }
 }
 
-export interface GenerateTextInput {
+interface GenerateTextInput {
   system: string;
   prompt: string;
   maxTokens: number;
@@ -49,9 +50,7 @@ export interface GenerateTextInput {
   /** Called when the model stopped because it hit maxTokens: the text is incomplete. */
   onTruncated?: () => void;
   /** Shared by all model steps for one chat turn. */
-  budget?: { remaining: number };
-  /** Optional per-step cap for work that should leave budget for the answer. */
-  requestLimit?: number;
+  budget: { remaining: number };
 }
 
 const DEFAULT_TIMEOUT_MS = 45_000;
@@ -124,8 +123,8 @@ const sleep = (ms: number, signal: AbortSignal) =>
     );
   });
 
-/** The most provider requests one answer may make, retries and fallback models included. */
-export const MAX_REQUESTS_PER_ANSWER = 3;
+/** Max Gemini requests per model step, including retries and fallback models. */
+const GEMINI_MAX_REQUESTS_PER_STEP = 3;
 
 async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
   gemini ??= new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
@@ -141,13 +140,13 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
     throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
   }
 
-  const budget = input.budget ?? { remaining: MAX_REQUESTS_PER_ANSWER };
-  let stepRemaining = input.requestLimit ?? MAX_REQUESTS_PER_ANSWER;
+  const { budget } = input;
+  let stepRemaining = GEMINI_MAX_REQUESTS_PER_STEP;
   models: for (const model of available) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (signal.aborted) throw abortError(signal);
       if (budget.remaining <= 0) {
-        console.warn(`[llm] request cap reached (${MAX_REQUESTS_PER_ANSWER}) for this answer`);
+        logger.warn('llm', 'chat turn request budget exhausted');
         break models;
       }
       if (stepRemaining <= 0) break models;
@@ -188,7 +187,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           cooldowns.delete(model);
           return;
         }
-        // Empty output (e.g. the budget went to thinking) is a failure, never a silent "not found".
+        // A model can use its token budget without emitting answer text.
         lastError = new Error(`Gemini ${model} returned no text`);
         break;
       } catch (err) {
@@ -196,7 +195,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         // Text already reached the user: switching models now would produce a spliced answer.
         if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
         if (attempt$.signal.aborted) {
-          console.warn(`[llm] ${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
+          logger.warn('llm', `${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
           lastError = attempt$.signal.reason;
           break;
@@ -207,21 +206,21 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           const longQuota = isLongQuota(err);
           sawQuota ||= longQuota;
           if (longQuota) coolDown(model, 'quota', quotaCooldownMs(err));
-          console.warn(`[llm] ${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
+          logger.warn('llm', `${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
           break;
         }
         if (typeof status === 'number' && status >= 500) {
           if (attempt === 1 && budget.remaining > 0 && stepRemaining > 0) {
-            console.warn(`[llm] ${model}: ${status}, retrying once`);
+            logger.warn('llm', `${model}: ${status}, retrying once`);
             await sleep(OVERLOAD_RETRY_DELAY_MS, signal);
             continue;
           }
-          console.warn(`[llm] ${model}: ${status}, trying next model`);
-          if (input.requestLimit !== 1) coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          logger.warn('llm', `${model}: ${status}, trying next model`);
+          coolDown(model, 'busy', STALL_COOLDOWN_MS);
           break;
         }
         if (status === 400 && /thinking/i.test(messageOf(err)) && !noThinkingConfig.has(model)) {
-          console.warn(`[llm] ${model}: rejects the thinking setting, retrying without it`);
+          logger.warn('llm', `${model}: rejects the thinking setting, retrying without it`);
           noThinkingConfig.add(model);
           attempt--;
           continue;
@@ -231,7 +230,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         }
         if (status === 400 || status === 404) {
           // The model itself is the problem (unsupported parameter, unknown or retired): try the next one.
-          console.warn(`[llm] ${model}: ${status} ${messageOf(err)}; trying next model`);
+          logger.warn('llm', `${model}: ${status} ${messageOf(err)}; trying next model`);
           break;
         }
         throw new AiServiceError('failed', `Gemini request failed: ${messageOf(err)}`, err);
@@ -251,8 +250,8 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
 
 async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
   anthropic ??= new Anthropic({ apiKey: config.ANTHROPIC_API_KEY, maxRetries: 1 });
-  const budget = input.budget ?? { remaining: MAX_REQUESTS_PER_ANSWER };
-  const maxRetries = Math.min(1, budget.remaining - 1, (input.requestLimit ?? MAX_REQUESTS_PER_ANSWER) - 1);
+  const { budget } = input;
+  const maxRetries = Math.min(1, budget.remaining - 1);
   if (maxRetries < 0) throw new AiServiceError('busy', 'The answer request budget was used');
   // Reserve an SDK retry, whose request count is not exposed by the stream.
   budget.remaining -= 1 + maxRetries;
@@ -294,29 +293,63 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
   if (!emitted) throw new AiServiceError('failed', 'Claude returned no text');
 }
 
-/**
- * Test-only provider (NODE_ENV=test with AI_FAKE=1): answers with the first line of the first
- * passage, cited [1], streamed word by word, or the not-found reply when there is no passage.
- */
+/** Test provider that picks agent tools and streams short answers from their results. */
 async function* streamFake(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
-  // Test double: answers with the passage line that shares the most words with the question,
-  // cited with that passage's number (a table's first line is its header row, never an answer).
-  const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
-  if (input.prompt.startsWith('<conversation_plan>')) {
-    if (input.budget) input.budget.remaining--;
-    if (/^(?:okay understood|makes sense|got it thanks|alright cool|hmm interesting|that.s interesting)\b/i.test(question)) yield '{"action":"reply","reply":"acknowledge"}';
-    else if (/^that.s (?:wrong|not what I asked)/i.test(question)) yield '{"action":"reply","reply":"correction"}';
-    else if (/^and for sick leave/i.test(question)) yield '{"action":"search","query":"What is the sick leave policy?"}';
-    else if (/^no, i meant the travel policy/i.test(question)) yield '{"action":"search","query":"What is the travel policy?"}';
-    else if (/^(?:(?:okay understood, )?explain (?:in simple and easy way|that in simpler words)|summari[sz]e them)$/i.test(question)) yield '{"action":"revise"}';
-    else yield '{"action":"search"}';
+  if (input.prompt.includes('<followups_request/>')) {
+    input.budget.remaining--;
+    // Topic-only questions from the cited documents' section headings.
+    const block = /<section_headings>\n([\s\S]*?)\n?<\/section_headings>/.exec(input.prompt)?.[1] ?? '';
+    const topics = [...new Set(block.split('\n').map((h) => h.split(' \u203a ').pop()!.replace(/^[\d\s.)/-]+/, '').trim()).filter((t) => t.length >= 3 && t.length <= 60))];
+    yield JSON.stringify(topics.slice(0, 3).map((t) => `What do my documents say about ${t.toLowerCase()}?`));
     return;
   }
-  const revision = input.prompt.includes('<task>Revise the immediately preceding assistant answer');
-  const priorAnswer = revision ? /^Assistant: (.+)$/m.exec(input.prompt)?.[1] : undefined;
+  const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
+  input.budget.remaining--;
+  const unescape = (t: string) => t.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const q = unescape(question).trim();
+  const results = [...input.prompt.matchAll(/<tool_result>\n([\s\S]*?)\n<\/tool_result>/g)].map((m) => m[1]!);
+  const lastCall = [...input.prompt.matchAll(/<tool_call>([\s\S]*?)<\/tool_call>/g)].at(-1)?.[1] ?? '';
+  const say = async function* (text: string) {
+    for (const word of text.split(/(?<= )/)) {
+      if (signal.aborted) throw abortError(signal);
+      await new Promise((r) => setTimeout(r, 2));
+      yield word;
+    }
+  };
+  const files = [...input.prompt.matchAll(/^- (.+?) \(ready(?:, selected)?\)$/gm)].map((m) => unescape(m[1]!));
+  if (/^(?:hi|hello|hey|thanks?(?: you)?|good (?:morning|evening)|how are you\??)[\s!.?]*$/i.test(q)) {
+    yield* say("Hello! I'm ready to help with your documents: ask me anything about them, or ask for a summary.");
+    return;
+  }
+  if (/^(?:explain (?:in simple and easy way|that in simpler words)|summari[sz]e them|make it shorter)$/i.test(q)) {
+    const prior = [...input.prompt.matchAll(/<assistant>([\s\S]*?)<\/assistant>/g)].map((m) => m[1]!).filter((t) => /\[\d+\]/.test(t)).at(-1);
+    const ref = /<previous_answer_sources[^>]*>[\s\S]*?<passage id="(\d+)"/.exec(input.prompt)?.[1];
+    if (prior && ref) {
+      yield* say(`${unescape(prior).replace(/\s*\[\d+\]\.?\s*$/, '').replace(/\[\d+\]/g, '')} [${ref}].`);
+      return;
+    }
+  }
+  if (results.length === 0) {
+    if (/<documents count="0 ready">/.test(input.prompt)) {
+      yield* say('Upload a document so I can look that up for you.');
+    } else if (/\b(?:documents?|files?)\b.*\b(?:have|uploaded)\b|^list my files/i.test(q)) {
+      yield '<tool>{"name":"list_documents"}</tool>';
+    } else if (/\b(?:summar|overview)/i.test(q)) {
+      const named = files.find((f) => q.toLowerCase().includes(f.toLowerCase().replace(/\.[a-z]+$/, '').split(/[-_ ]/).pop()!)) ?? files[0] ?? '';
+      yield `<tool>${JSON.stringify({ name: 'read_document', document: named })}</tool>`;
+    } else {
+      yield `<tool>${JSON.stringify({ name: 'search_documents', query: q })}</tool>`;
+    }
+    return;
+  }
+  if (lastCall.includes('list_documents')) {
+    yield* say(`Here are your documents:\n\n${results.at(-1)}`);
+    return;
+  }
+
   const common = new Set(['the', 'for', 'and', 'what', 'is', 'are', 'how', 'much', 'many', 'of', 'in', 'to', 'do', 'does', 'get']);
   const words = (t: string) => new Set((t.toLowerCase().match(/[a-z0-9$,]{2,}/g) ?? []).filter((w) => !common.has(w)));
-  const q = words(priorAnswer ?? question);
+  const questionWords = words(question);
   const candidates: { l: string; id: string; w: Set<string> }[] = [];
   for (const m of input.prompt.matchAll(/<passage id="(\d+)"([^>]*)>\n([\s\S]*?)\n<\/passage>/g)) {
     const lines = /type="table"/.test(m[2]!) ? m[3]!.split('\n').slice(1) : m[3]!.split('\n');
@@ -326,25 +359,12 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
   const df = (w: string) => candidates.filter((c) => c.w.has(w)).length;
   let best: { l: string; id: string; score: number } | undefined;
   for (const c of candidates) {
-    const score = [...c.w].filter((w) => q.has(w)).reduce((sum, w) => sum + 1 / df(w), 0);
+    const score = [...c.w].filter((w) => questionWords.has(w)).reduce((sum, w) => sum + 1 / df(w), 0);
     if (!best || score > best.score) best = { l: c.l, id: c.id, score };
   }
-  // Like a real model, refuse when no line shares a word with the question.
-  if (best && best.score === 0) best = undefined;
-  // Like a real model, may suggest a next question: here, a question line the evidence itself contains.
-  // (with the evidence sentence that follows it, as the real prompt asks).
-  const qi = best ? candidates.findIndex((c) => c.l !== best!.l && /\?\s*$/.test(c.l)) : -1;
-  const next = qi >= 0 && candidates[qi + 1]?.id === candidates[qi]!.id
-    ? `${candidates[qi]!.l.trim()} [${candidates[qi]!.id}] "${candidates[qi + 1]!.l.trim()}"`
-    : undefined;
-  const answer = best
-    ? `${best.l.replace(/[.\s]+$/, '')} [${best.id}].${next ? `\n\nFollow-up questions:\n- ${next}` : ''}`
-    : "I couldn't find this in your documents.";
-  for (const word of answer.split(/(?<= )/)) {
-    if (signal.aborted) throw abortError(signal);
-    await new Promise((r) => setTimeout(r, 2));
-    yield word;
-  }
+  yield* say(best && best.score > 0
+    ? `${best.l.replace(/[.\s]+$/, "")} [${best.id}].`
+    : "I couldn't find this in your documents.");
 }
 
 /** Streams the model's text. Ends with the full text, or throws an AiServiceError. */

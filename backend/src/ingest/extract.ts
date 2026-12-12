@@ -8,7 +8,7 @@ export class UserFacingError extends Error {
   }
 }
 
-export type LineKind = 'heading' | 'table' | 'text';
+type LineKind = 'heading' | 'table' | 'text';
 
 export interface ExtractedLine {
   page: number;

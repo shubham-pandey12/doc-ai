@@ -16,7 +16,7 @@ it('leaves outdated, deleted and out-of-scope answers out of the prompt history,
   const say = (role: 'user' | 'assistant', content: string, sources?: object[]) =>
     db
       .prepare('INSERT INTO messages (id, user_id, role, content, citations_json, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(crypto.randomUUID(), userId, role, content, sources ? JSON.stringify({ sources, notFound: false }) : null, t++);
+      .run(crypto.randomUUID(), userId, role, content, sources ? JSON.stringify({ sources }) : null, t++);
   const src = (documentId: string, extra: object = {}) => ({ n: 1, documentId, filename: `${documentId}.pdf`, page: 1, excerpt: 'x', ...extra });
 
   say('user', 'What did the old price sheet say?');

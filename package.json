@@ -8,8 +8,10 @@
   ],
   "scripts": {
     "start": "node scripts/start.mjs",
-    "dev": "concurrently -n backend,frontend -c blue,green \"npm --workspace=backend run dev\" \"npm --workspace=frontend run dev\"",
+    "dev": "node scripts/start.mjs --dev",
     "build": "npm --workspace=backend run build && npm --workspace=frontend run build",
+    "typecheck": "tsc --noEmit -p backend && tsc --noEmit -p frontend",
+    "lint": "npm --workspace=frontend run lint",
     "samples": "npm --workspace=backend run samples",
     "eval": "tsx eval/run.mts",
     "test": "npm --workspace=backend run test",

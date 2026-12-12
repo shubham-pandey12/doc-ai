@@ -1,39 +1,7 @@
-/**
- * Question intent, decided before any search or LLM call. It is deliberately rule-based: it runs in
- * microseconds, never costs an API call, and is predictable (each rule is tested). It only decides
- * HOW a question is handled, never WHAT the answer is, so a wrong guess degrades gracefully:
- * anything not clearly recognised is a normal lookup.
- *
- *   chat      greetings / thanks          → short reply, no search, no LLM
- *   meta      about the user's library    → answered from the database, no LLM
- *   wholedoc  summary / overview          → the chosen document's passages in reading order
- *   compare   two or more things          → one search per part, more passages
- *   aggregate how many / list all / total   → wider search plus every chunk of the matching sections
- *   lookup    everything else             → hybrid search + rerank
- */
-
-export type IntentKind = 'chat' | 'meta' | 'wholedoc' | 'compare' | 'aggregate' | 'lookup';
-
-export interface Intent {
-  kind: IntentKind;
-  /** Extra search queries (one per compared item). */
-  parts?: string[];
-  /** Documents named in the question ("summarise the contract.pdf"), by filename. */
-  namedDocuments?: string[];
-  /** Complete titles or a version shorthand resolved to one uploaded file. */
-  explicitDocuments?: string[];
-  /** A version shorthand that needs a file name or a narrower selection. */
-  unresolvedVersion?: string;
-}
-
-const CHAT =
-  /^(?:hi|hii+|hello|hey|yo|hiya|good (?:morning|afternoon|evening)|thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheers|ok(?:ay)?|cool|great|nice|perfect|got it|bye|goodbye|see you)(?:\s+(?:there|again|bot|claude))?[\s!.?,:)]*$/i;
-
-const CHECK_IN = /^(?:(?:hi|hello|hey)[,! ]+)?(?:how are you(?: doing)?|how(?:'s| is) it going|what(?:'s| is) up)[\s.!?]*$/i;
-
-export function isSmallTalk(question: string): boolean {
-  return CHAT.test(question) || CHECK_IN.test(question);
-}
+/** Search shaping for the agent's search tool. Document selection comes from the tool arguments. */
+export type SearchIntent =
+  | { kind: 'lookup' | 'aggregate'; parts?: never }
+  | { kind: 'compare'; parts: string[] };
 
 const LIBRARY_WORD = /\b(?:documents?|docs?|files?|uploads?|pdfs?|library)\b/i;
 /** Words that can appear in a library question without asking about content. */
@@ -105,12 +73,6 @@ function documentTitlePhrases(filename: string): string[] {
   return names;
 }
 
-/** Match a complete document title, allowing punctuation around it in the question. */
-export function mentionsDocumentTitle(question: string, filename: string): boolean {
-  const query = ` ${normaliseName(question)} `;
-  return documentTitlePhrases(filename).some((name) => query.includes(` ${name} `));
-}
-
 function explicitMentions(query: string, filenames: string[]) {
   const hits: { file: string; start: number; end: number }[] = [];
   for (const file of filenames) {
@@ -148,9 +110,7 @@ function distinctiveDocuments(question: string, filenames: string[]): string[] {
   return filenames.filter((_, i) => nameWords[i]!.some((w) => owners.get(w) === 1 && qWords.has(w)));
 }
 
-function documentReferences(question: string, filenames: string[], selectedFiles?: string[]): Pick<Intent,
-  'namedDocuments' | 'explicitDocuments' | 'unresolvedVersion'
-> {
+function referencesDocument(question: string, filenames: string[]): boolean {
   const versions = filenames.flatMap((file) => {
     const match = VERSIONED_TITLE.exec(normaliseName(filenameStem(file)));
     return match ? [{ file, family: match[1]!, number: match[2]! }] : [];
@@ -169,14 +129,14 @@ function documentReferences(question: string, filenames: string[], selectedFiles
       const coveredByLongerName = mentions.some((hit) => hit.start <= start && hit.end >= start + ref[0].length &&
         (hit.start < start || hit.end > start + ref[0].length));
       if (!coveredByLongerName && !versions.some((item) => item.family === family && item.number === ref[2])) {
-        return { unresolvedVersion: ref[1] };
+        return false;
       }
     }
   }
 
   const explicit = [...new Set(mentions.map(({ file }) => file))];
   const comparing = COMPARE.test(question);
-  if (explicit.length > 0 && !comparing) return { namedDocuments: explicit, explicitDocuments: explicit };
+  if (explicit.length > 0 && !comparing) return true;
 
   const revisionAliases = [
     ...question.matchAll(/\b(?:under|according to|from|in|per|summari[sz]e)\s+(?:the\s+)?((?:v(?:ersion)?|rev(?:ision)?)\s*\d+)\b/gi),
@@ -196,16 +156,13 @@ function documentReferences(question: string, filenames: string[], selectedFiles
     for (const [, label] of revisionAliases) {
       const number = label!.match(/\d+$/)![0];
       const matches = versions.filter((version) =>
-        version.number === number && (families.size !== 1 || families.has(version.family)) &&
-        (!selectedFiles || selectedFiles.includes(version.file)),
+        version.number === number && (families.size !== 1 || families.has(version.family)),
       );
-      if (matches.length !== 1) return { unresolvedVersion: label };
-      matched.add(matches[0]!.file);
+      if (matches.length !== 1) return false;
     }
-    const documents = [...matched];
-    return { namedDocuments: documents, explicitDocuments: documents };
+    return true;
   }
-  return { namedDocuments: distinctiveDocuments(question, filenames) };
+  return distinctiveDocuments(question, filenames).length > 0;
 }
 
 function compareParts(question: string): string[] {
@@ -226,31 +183,24 @@ function compareParts(question: string): string[] {
   return parts.map((p, i) => (i < parts.length - 1 && tail ? `${p} ${tail}` : p)).slice(0, 4);
 }
 
-export function classifyIntent(question: string, filenames: string[] = [], selectedFiles?: string[]): Intent {
+export function classifyIntent(question: string, filenames: string[] = []): SearchIntent {
   const q = question.trim();
-  if (isSmallTalk(q)) return { kind: 'chat' };
+  const comparing = COMPARE.test(q);
+  const aggregating = AGGREGATE.test(q);
+  if (!comparing && !aggregating) return { kind: 'lookup' };
 
-  const w = words(q);
-  if (LIBRARY_WORD.test(q) && w.every((x) => META_FILLER.has(x))) return { kind: 'meta' };
-
-  const references = documentReferences(q, filenames, selectedFiles);
+  // Keep ordinary search breadth for summary and library wording that also matches a widening rule.
   const tell = TELL_ME_ABOUT.exec(q);
   if (
+    (LIBRARY_WORD.test(q) && words(q).every((word) => META_FILLER.has(word))) ||
     WHOLE_DOC.test(q) ||
-    WHOLE_DOC_ABOUT.some((r) => r.test(q)) ||
-    (tell && (DOC_NOUN.test(tell[1]!) || references.namedDocuments?.length))
-  ) return { kind: 'wholedoc', ...references };
+    WHOLE_DOC_ABOUT.some((pattern) => pattern.test(q)) ||
+    (tell && (DOC_NOUN.test(tell[1]!) || referencesDocument(q, filenames)))
+  ) return { kind: 'lookup' };
 
-  if (COMPARE.test(q)) {
+  if (comparing) {
     const parts = compareParts(q);
-    if (parts.length >= 2) return { kind: 'compare', parts, ...references };
+    if (parts.length >= 2) return { kind: 'compare', parts };
   }
-  if (AGGREGATE.test(q)) return { kind: 'aggregate', ...references };
-  return { kind: 'lookup', ...references };
-}
-
-export function chatReply(question: string): string {
-  if (CHECK_IN.test(question)) return 'I’m here and ready to help. What would you like to look up in your documents?';
-  if (/^(?:thanks?|thx|ty|cheers)\b/i.test(question)) return 'You’re welcome!';
-  return 'Hi! Ask me about your documents or follow up on something we’ve already discussed.';
+  return { kind: aggregating ? 'aggregate' : 'lookup' };
 }

@@ -17,12 +17,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const envPath = path.join(root, '.env');
 const isWindows = process.platform === 'win32';
 const npm = isWindows ? 'npm.cmd' : 'npm';
+const dev = process.argv.includes('--dev');
 
 const say = (msg) => console.log(`\x1b[36m[start]\x1b[0m ${msg}`);
 const fail = (msg) => {
@@ -31,7 +34,11 @@ const fail = (msg) => {
 };
 
 function run(cmd, args, cwd = root) {
-  const r = spawnSync(cmd, args, { cwd, stdio: 'inherit', shell: isWindows });
+  // npm.cmd needs a shell on Windows. Pass one command string there: Node deprecates (DEP0190)
+  // passing an args array with shell: true. The args here are fixed words, never user input.
+  const r = isWindows
+    ? spawnSync([cmd, ...args].join(' '), { cwd, stdio: 'inherit', shell: true })
+    : spawnSync(cmd, args, { cwd, stdio: 'inherit' });
   if (r.status !== 0) fail(`"${cmd} ${args.join(' ')}" failed (exit ${r.status}).`);
 }
 
@@ -43,23 +50,23 @@ if (major < 22 || (major === 22 && minor < 13)) fail(`Node.js 22.13 or newer is 
 // npm writes node_modules/.package-lock.json after every install; an older one means the lockfile changed.
 const mtime = (p) => (fs.existsSync(p) ? fs.statSync(p).mtimeMs : 0);
 const installedAt = mtime(path.join(root, 'node_modules/.package-lock.json'));
-if (!installedAt || installedAt < mtime(path.join(root, 'package-lock.json'))) {
+if (!dev && (!installedAt || installedAt < mtime(path.join(root, 'package-lock.json')))) {
   say('Installing dependencies (first run only)…');
   run(npm, [fs.existsSync(path.join(root, 'package-lock.json')) ? 'ci' : 'install']);
 }
 
 // 3. .env with a real secret.
 const randomSecret = () => crypto.randomBytes(48).toString('base64url');
-const readEnv = () => fs.readFileSync(envPath, 'utf8');
-const getVar = (text, key) => new RegExp(`^${key}=(.*)$`, 'm').exec(text)?.[1]?.trim() ?? '';
+const readEnv = () => fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
+const getVar = (text, key) => parseEnv(text)[key] ?? '';
 const setVar = (text, key, value) =>
   new RegExp(`^${key}=.*$`, 'm').test(text) ? text.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${value}`) : `${text.trimEnd()}\n${key}=${value}\n`;
 
-if (!fs.existsSync(envPath)) {
+if (!dev && !fs.existsSync(envPath)) {
   const example = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
   fs.writeFileSync(envPath, setVar(example, 'JWT_SECRET', randomSecret()), { mode: 0o600 });
   say('Created .env with a random JWT secret.');
-} else {
+} else if (!dev && process.env.JWT_SECRET === undefined) {
   const secret = getVar(readEnv(), 'JWT_SECRET');
   // The same rule the backend enforces (backend/src/config.ts), so a secret kept here always starts.
   const weak = secret.length < 32 || /replace|change[ _-]?me|example|secret{2,}|^(.)\1+$/i.test(secret) || /\s/.test(secret) || new Set(secret).size < 10;
@@ -70,7 +77,7 @@ if (!fs.existsSync(envPath)) {
 }
 
 // 4. Gemini key (embeddings always use Gemini).
-if (!getVar(readEnv(), 'GEMINI_API_KEY')) {
+if (!dev && !(process.env.GEMINI_API_KEY ?? getVar(readEnv(), 'GEMINI_API_KEY'))) {
   if (!process.stdin.isTTY) fail('Set GEMINI_API_KEY in .env (free key: https://aistudio.google.com/apikey), then run npm start again.');
   console.log('\nA Google Gemini API key is needed (free: https://aistudio.google.com/apikey).');
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -91,47 +98,92 @@ function newest(dir) {
   }
   return t;
 }
-const builtAt = (p) => (fs.existsSync(p) ? fs.statSync(p).mtimeMs : 0);
-
 const backendStamp = path.join(root, 'backend/dist/index.js');
-if (builtAt(backendStamp) < newest(path.join(root, 'backend/src'))) {
+if (!dev && mtime(backendStamp) < newest(path.join(root, 'backend/src'))) {
   say('Building the backend…');
   run(npm, ['--workspace=backend', 'run', 'build']);
 }
 const frontendStamp = path.join(root, 'frontend/.next/BUILD_ID');
 // NEXT_PUBLIC_* values are baked into the build: rebuild when they change, not on any .env edit.
-const publicEnv = readEnv().split(/\r?\n/).filter((l) => l.startsWith('NEXT_PUBLIC_')).sort().join('\n');
+const env = { ...parseEnv(readEnv()), ...process.env };
+const apiUrl = env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
+const publicEnv = `NEXT_PUBLIC_API_URL=${apiUrl}`;
 const publicStampPath = path.join(root, 'frontend/.next/public-env.txt');
 const publicChanged = !fs.existsSync(publicStampPath) || fs.readFileSync(publicStampPath, 'utf8') !== publicEnv;
-if (publicChanged || builtAt(frontendStamp) < newest(path.join(root, 'frontend/src'))) {
+const frontendInputs = Math.max(newest(path.join(root, 'frontend/src')), mtime(path.join(root, 'frontend/next.config.ts')));
+if (!dev && (publicChanged || mtime(frontendStamp) < frontendInputs)) {
   say('Building the frontend (about a minute)…');
   run(npm, ['--workspace=frontend', 'run', 'build']);
   fs.writeFileSync(publicStampPath, publicEnv);
 }
-const apiUrl = getVar(readEnv(), 'NEXT_PUBLIC_API_URL');
-const backendPort = getVar(readEnv(), 'PORT') || '4000';
-if (apiUrl && new URL(apiUrl).port !== backendPort) {
+const backendPort = env.PORT ?? '4000';
+const backendHost = env.HOST ?? '127.0.0.1';
+if (new URL(apiUrl).port !== backendPort) {
   say(`Warning: NEXT_PUBLIC_API_URL (${apiUrl}) does not use the backend PORT (${backendPort}).`);
 }
 
-// 6. Start both; stop both when either exits or on Ctrl+C. The frontend's port is FRONTEND_ORIGIN's.
-const frontendPort = new URL(getVar(readEnv(), 'FRONTEND_ORIGIN') || 'http://localhost:3000').port || '3000';
-say(`Starting… open http://localhost:${frontendPort} when both are up (Ctrl+C to stop).`);
+// 6. Start the backend first. Wait for HTTP and the database, while optional models load.
+const frontendOrigin = new URL(env.FRONTEND_ORIGIN ?? 'http://localhost:3000');
+const frontendPort = frontendOrigin.port || '3000';
 const nextBin = createRequire(path.join(root, 'frontend/package.json')).resolve('next/dist/bin/next');
-const children = [
-  spawn(process.execPath, ['dist/index.js'], { cwd: path.join(root, 'backend'), stdio: 'inherit' }),
-  spawn(process.execPath, [nextBin, 'start', '-p', frontendPort, '-H', '127.0.0.1'], {
-    cwd: path.join(root, 'frontend'),
-    stdio: 'inherit',
-  }),
-];
-let stopping = false;
+const children = [];
+const shutdown = new AbortController();
 const stop = (code) => {
-  if (stopping) return;
-  stopping = true;
-  for (const c of children) if (c.exitCode === null) c.kill();
+  if (shutdown.signal.aborted) return;
+  shutdown.abort();
+  for (const child of children) {
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) continue;
+    if (isWindows && dev) spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    child.kill();
+  }
   process.exitCode = code;
 };
-for (const c of children) c.on('exit', (code) => stop(code ?? 0));
+
+function startChild(name, args, workspace) {
+  const child = spawn(process.execPath, args, { cwd: path.join(root, workspace), stdio: 'inherit' });
+  children.push(child);
+  child.once('error', (error) => {
+    if (!shutdown.signal.aborted) console.error(`[start] Could not start ${name}: ${error.message}`);
+    stop(1);
+  });
+  child.once('exit', (code, signal) => {
+    if (!shutdown.signal.aborted) console.error(`[start] ${name} stopped (${signal ?? code}).`);
+    stop(code || 1);
+  });
+}
+
 process.on('SIGINT', () => stop(0));
 process.on('SIGTERM', () => stop(0));
+
+const probeHost = backendHost === '0.0.0.0' ? '127.0.0.1' : backendHost === '::' ? '::1' : backendHost;
+const urlHost = probeHost.includes(':') ? `[${probeHost}]` : probeHost;
+const healthUrl = `http://${urlHost}:${backendPort}/api/health`;
+const startupSignal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(30_000)]);
+try {
+  const existing = await fetch(healthUrl, { signal: AbortSignal.any([startupSignal, AbortSignal.timeout(1000)]) }).catch(() => null);
+  if (existing) {
+    void existing.body?.cancel();
+    throw new Error(`Port ${backendPort} already has a server responding at ${healthUrl}. Stop that instance and try again.`);
+  }
+  startupSignal.throwIfAborted();
+  say('Waiting for the backend…');
+  startChild('backend', dev ? ['--watch', '--import', 'tsx', 'src/index.ts'] : ['dist/index.js'], 'backend');
+  while (true) {
+    const healthy = await fetch(healthUrl, { signal: AbortSignal.any([startupSignal, AbortSignal.timeout(1000)]) })
+      .then(async (response) => {
+        const health = await response.json();
+        return response.ok && health?.ok === true && health?.db === true;
+      })
+      .catch(() => false);
+    if (healthy) break;
+    await delay(250, undefined, { signal: startupSignal });
+  }
+  startupSignal.throwIfAborted();
+  say(`Backend is ready. Open http://${frontendOrigin.hostname}:${frontendPort} when the frontend starts (Ctrl+C to stop).`);
+  startChild('frontend', [nextBin, dev ? 'dev' : 'start', '-p', frontendPort, '-H', '127.0.0.1'], 'frontend');
+} catch (error) {
+  if (!shutdown.signal.aborted) {
+    console.error(`[start] ${startupSignal.aborted ? `Backend did not become ready at ${healthUrl} within 30 seconds. Check the backend output above.` : error.message}`);
+    stop(1);
+  }
+}

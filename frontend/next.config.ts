@@ -1,26 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { parseEnv } from 'node:util';
 import type { NextConfig } from 'next';
 
 // Load NEXT_PUBLIC_API_URL from the root .env file if not already set
 function loadRootEnv(): Record<string, string> {
   const envPath = path.resolve(process.cwd(), '../.env');
-  const result: Record<string, string> = {};
-  if (!fs.existsSync(envPath)) return result;
-
-  const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eqIndex = trimmed.indexOf('=');
-    if (eqIndex === -1) continue;
-    const key = trimmed.slice(0, eqIndex).trim();
-    const val = trimmed.slice(eqIndex + 1).trim();
-    if (key === 'NEXT_PUBLIC_API_URL' && val) {
-      result[key] = val;
-    }
-  }
-  return result;
+  const rootEnv = fs.existsSync(envPath) ? parseEnv(fs.readFileSync(envPath, 'utf8')) : {};
+  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? rootEnv.NEXT_PUBLIC_API_URL;
+  return apiUrl === undefined ? {} : { NEXT_PUBLIC_API_URL: apiUrl };
 }
 
 const nextConfig: NextConfig = {
