@@ -23,7 +23,7 @@ Run from the repository root. Node 22.13 or later (`.nvmrc`). `node:sqlite` need
 
 | Command | Use |
 | --- | --- |
-| `npm start` | The reviewer's path: installs if needed, creates `.env` with a random `JWT_SECRET`, asks for a Gemini key, builds, and starts the API (port 4000) and web app (port 3000). |
+| `npm start` | The reviewer's path: installs if needed, creates `.env`, asks for a Gemini key (the backend generates its session secret in `data/jwt-secret`), builds, and starts the API (port 4000) and web app (port 3000). |
 | `npm run dev` | Both apps with file watching, after a first `npm start`. |
 | `npm test` | Backend tests with fake AI providers. No keys or network needed (except a one-time reranker model download). |
 | `npm run typecheck` | `tsc --noEmit` for both workspaces. |

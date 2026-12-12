@@ -4,7 +4,7 @@
  *
  *   1. checks the Node.js version
  *   2. installs dependencies if they are missing
- *   3. creates .env from .env.example with a random JWT secret (or fixes a placeholder secret)
+ *   3. creates .env from .env.example (the backend generates its own session secret)
  *   4. makes sure a Gemini API key is set (asks for it when run in a terminal)
  *   5. builds the backend and frontend when the sources are newer than the build
  *   6. starts both, on this machine only: http://localhost:3000 (the port in FRONTEND_ORIGIN)
@@ -12,7 +12,6 @@
  * Uses only Node built-ins, because it runs before `npm install`.
  */
 import { spawn, spawnSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -55,25 +54,19 @@ if (!dev && (!installedAt || installedAt < mtime(path.join(root, 'package-lock.j
   run(npm, [fs.existsSync(path.join(root, 'package-lock.json')) ? 'ci' : 'install']);
 }
 
-// 3. .env with a real secret.
-const randomSecret = () => crypto.randomBytes(48).toString('base64url');
+// 3. .env. The backend generates its own session secret, so only the Gemini key is asked for.
 const readEnv = () => fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8') : '';
 const getVar = (text, key) => parseEnv(text)[key] ?? '';
 const setVar = (text, key, value) =>
   new RegExp(`^${key}=.*$`, 'm').test(text) ? text.replace(new RegExp(`^${key}=.*$`, 'm'), `${key}=${value}`) : `${text.trimEnd()}\n${key}=${value}\n`;
 
 if (!dev && !fs.existsSync(envPath)) {
-  const example = fs.readFileSync(path.join(root, '.env.example'), 'utf8');
-  fs.writeFileSync(envPath, setVar(example, 'JWT_SECRET', randomSecret()), { mode: 0o600 });
-  say('Created .env with a random JWT secret.');
-} else if (!dev && process.env.JWT_SECRET === undefined) {
-  const secret = getVar(readEnv(), 'JWT_SECRET');
-  // The same rule the backend enforces (backend/src/config.ts), so a secret kept here always starts.
-  const weak = secret.length < 32 || /replace|change[ _-]?me|example|secret{2,}|^(.)\1+$/i.test(secret) || /\s/.test(secret) || new Set(secret).size < 10;
-  if (weak) {
-    fs.writeFileSync(envPath, setVar(readEnv(), 'JWT_SECRET', randomSecret()));
-    say('Replaced the placeholder JWT secret in .env with a random one.');
-  }
+  fs.copyFileSync(path.join(root, '.env.example'), envPath);
+  say('Created .env from .env.example.');
+} else if (!dev && process.env.JWT_SECRET === undefined && /replace|change[ _-]?me/i.test(getVar(readEnv(), 'JWT_SECRET'))) {
+  // An old placeholder would fail validation; blank lets the backend generate a secret.
+  fs.writeFileSync(envPath, setVar(readEnv(), 'JWT_SECRET', ''));
+  say('Cleared the placeholder JWT secret in .env; the backend will generate one.');
 }
 
 // 4. Gemini key (embeddings always use Gemini).

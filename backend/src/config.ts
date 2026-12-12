@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -9,6 +11,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '../..');
 
 dotenv.config({ path: path.join(ROOT_DIR, '.env') });
+
+/**
+ * Only the Gemini key should need entering. When JWT_SECRET is unset or blank, use a random
+ * secret kept in DATA_DIR/jwt-secret (created on first start), so sessions survive restarts.
+ * An explicit JWT_SECRET still wins and is still validated below.
+ */
+function ensureJwtSecret(): void {
+  if (process.env.JWT_SECRET?.trim()) return;
+  const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT_DIR, 'data');
+  const file = path.join(dataDir, 'jwt-secret');
+  let secret = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
+  if (secret.length < 32) {
+    secret = crypto.randomBytes(48).toString('base64url');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(file, secret, { mode: 0o600 });
+  }
+  process.env.JWT_SECRET = secret;
+}
+ensureJwtSecret();
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
