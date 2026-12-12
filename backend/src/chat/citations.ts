@@ -8,6 +8,7 @@ export interface CitationSource {
   pageEnd?: number | null;
   section?: string;
   excerpt: string | null;
+  kind?: 'prose' | 'table';
   deleted?: boolean;
   /** The document was replaced by a newer version after this answer. */
   outdated?: boolean;
@@ -16,6 +17,8 @@ export interface CitationSource {
 export interface StoredCitationsPayload {
   sources: CitationSource[];
   notFound: boolean;
+  general?: boolean;
+  route?: 'reply' | 'revise' | 'search' | 'meta';
   closestMatches?: CitationSource[];
   /** Filenames included in a saved library overview. */
   libraryFilenames?: string[];
@@ -35,6 +38,9 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
     return {
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
       notFound: Boolean(parsed.notFound),
+      general: parsed.general === true,
+      route: parsed.route === 'reply' || parsed.route === 'revise' || parsed.route === 'search' || parsed.route === 'meta'
+        ? parsed.route : undefined,
       closestMatches: Array.isArray(parsed.closestMatches) ? parsed.closestMatches : undefined,
       libraryFilenames: Array.isArray(parsed.libraryFilenames) ? parsed.libraryFilenames : undefined,
       followUps: Array.isArray(parsed.followUps) ? parsed.followUps.filter((q): q is string => typeof q === 'string') : undefined,

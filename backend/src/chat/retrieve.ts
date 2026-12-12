@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { EMBED_SPACE, db } from '../db.js';
 import { embedQueries } from '../ingest/embed.js';
+import { revisesPreviousAnswer } from './conversation.js';
 import { identifiersIn, mentionsDocumentTitle, type Intent } from './intent.js';
 import { rerankScores } from './reranker.js';
 
@@ -201,6 +202,7 @@ const QUESTION_WORDS = new Set(
  */
 function isFollowUp(question: string): boolean {
   if (FOLLOW_UP_START.test(question.trim())) return true;
+  if (/^(?:does|did|will|would|can|could|is|was|are|were|when does|who does)\s+(?:it|this|that|they|those|these)\b/i.test(question)) return true;
   if (!PRONOUN.test(question)) return false;
   const content = (question.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? []).filter((w) => w.length > 2 && !QUESTION_WORDS.has(w));
   return content.length <= 2;
@@ -211,7 +213,7 @@ function isFollowUp(question: string): boolean {
  * context. Standalone questions are not, so they aren't polluted by an unrelated earlier topic.
  */
 export function buildSearchQueries(question: string, history: HistoryTurn[]): string[] {
-  const previous = [...history].reverse().find((m) => m.role === 'user')?.content.trim();
+  const previous = [...history].reverse().find((m) => m.role === 'user' && !revisesPreviousAnswer(m.content))?.content.trim();
   // Only real follow-ups: a short standalone question ("name", "skills") is not one.
   if (!previous || !isFollowUp(question)) return [question];
   return [question, `${previous.slice(0, 500)}\n${question}`];

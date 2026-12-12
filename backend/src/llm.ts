@@ -302,9 +302,21 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
   // Test double: answers with the passage line that shares the most words with the question,
   // cited with that passage's number (a table's first line is its header row, never an answer).
   const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
+  if (input.prompt.startsWith('<conversation_plan>')) {
+    if (input.budget) input.budget.remaining--;
+    if (/^(?:okay understood|makes sense|got it thanks|alright cool|hmm interesting|that.s interesting)\b/i.test(question)) yield '{"action":"reply","reply":"acknowledge"}';
+    else if (/^that.s (?:wrong|not what I asked)/i.test(question)) yield '{"action":"reply","reply":"correction"}';
+    else if (/^and for sick leave/i.test(question)) yield '{"action":"search","query":"What is the sick leave policy?"}';
+    else if (/^no, i meant the travel policy/i.test(question)) yield '{"action":"search","query":"What is the travel policy?"}';
+    else if (/^(?:(?:okay understood, )?explain (?:in simple and easy way|that in simpler words)|summari[sz]e them)$/i.test(question)) yield '{"action":"revise"}';
+    else yield '{"action":"search"}';
+    return;
+  }
+  const revision = input.prompt.includes('<task>Revise the immediately preceding assistant answer');
+  const priorAnswer = revision ? /^Assistant: (.+)$/m.exec(input.prompt)?.[1] : undefined;
   const common = new Set(['the', 'for', 'and', 'what', 'is', 'are', 'how', 'much', 'many', 'of', 'in', 'to', 'do', 'does', 'get']);
   const words = (t: string) => new Set((t.toLowerCase().match(/[a-z0-9$,]{2,}/g) ?? []).filter((w) => !common.has(w)));
-  const q = words(question);
+  const q = words(priorAnswer ?? question);
   const candidates: { l: string; id: string; w: Set<string> }[] = [];
   for (const m of input.prompt.matchAll(/<passage id="(\d+)"([^>]*)>\n([\s\S]*?)\n<\/passage>/g)) {
     const lines = /type="table"/.test(m[2]!) ? m[3]!.split('\n').slice(1) : m[3]!.split('\n');

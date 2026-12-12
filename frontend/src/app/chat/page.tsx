@@ -296,7 +296,7 @@ function ChatWorkspaceInner() {
 
   async function submitQuestion(overrideText?: string) {
     const trimmed = (overrideText ?? input).trim();
-    if (!trimmed || sending || readyDocs.length === 0) return;
+    if (!trimmed || sending) return;
 
     setError('');
     setLastFailedQuestion(null);
@@ -639,8 +639,8 @@ function ChatWorkspaceInner() {
                   <p className="mt-1.5 max-w-md text-sm text-amber-900/90">
                     {processingDocs.length}{' '}
                     {processingDocs.length === 1 ? 'document is' : 'documents are'} currently
-                    being extracted and embedded. You&apos;ll be able to ask questions as soon as
-                    status turns Ready.
+                    being extracted and indexed. Once they&apos;re ready, you can ask about their
+                    contents and continue with follow-up questions.
                   </p>
                 </motion.div>
               ) : (
@@ -656,8 +656,8 @@ function ChatWorkspaceInner() {
                     Upload your first document
                   </h2>
                   <p className="mt-2 max-w-md text-sm leading-relaxed text-[var(--text-secondary)]">
-                    Add private PDF, TXT, or Markdown files to your workspace. Every answer is
-                    strictly grounded in your documents with verifiable page and section citations.
+                    Add a PDF, TXT, or Markdown file. Ask about its contents and continue with
+                    follow-up questions in the same chat.
                   </p>
                   <Link
                     href="/documents"
@@ -683,10 +683,10 @@ function ChatWorkspaceInner() {
                   {activeScopeCount} {activeScopeCount === 1 ? 'document' : 'documents'} ready for Q&amp;A
                 </span>
                 <h2 className="relative z-10 mt-4 font-serif text-2xl font-medium text-[var(--text-primary)] sm:text-3xl">
-                  What would you like to verify?
+                  What would you like to ask?
                 </h2>
                 <p className="relative z-10 mt-2 max-w-lg text-sm leading-relaxed text-[var(--text-secondary)]">
-                  Ask in natural language. Hover or click inline citations to inspect exact
+                  Ask about your documents or follow up on an earlier answer. Hover or click inline citations to inspect exact
                   passages side-by-side, or press{' '}
                   <kbd className="rounded border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-primary)]">
                     Ctrl K
@@ -764,13 +764,9 @@ function ChatWorkspaceInner() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                disabled={sending || readyDocs.length === 0}
-                placeholder={
-                  readyDocs.length === 0
-                    ? 'Upload a ready document first to ask questions…'
-                    : 'Ask a question about your documents…'
-                }
-                aria-label="Ask a question about your documents"
+                disabled={sending}
+                placeholder="Ask about your documents…"
+                aria-label="Ask about your documents"
                 className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
               />
 
@@ -794,7 +790,7 @@ function ChatWorkspaceInner() {
                 <motion.button
                   type="submit"
                   whileTap={{ scale: 0.93 }}
-                  disabled={sending || !input.trim() || readyDocs.length === 0}
+                  disabled={sending || !input.trim()}
                   aria-label="Send question"
                   className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >

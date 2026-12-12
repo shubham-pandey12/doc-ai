@@ -3,9 +3,10 @@ import { Router, type NextFunction, type Request, type Response } from 'express'
 import { z } from 'zod';
 import { requireAuth } from '../auth.js';
 import { NOT_FOUND_MESSAGE, generateGroundedAnswer, recoverAnswerFromExcerpts, type HistoryTurn } from '../chat/answer.js';
-import { CHAT_REPLY, classifyIntent } from '../chat/intent.js';
+import { chatReply, classifyIntent, isSmallTalk } from '../chat/intent.js';
 import { rewriteSearchQuery } from '../chat/query-rewrite.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
+import { isFallbackAcknowledgment, planConversation, revisesPreviousAnswer } from '../chat/conversation.js';
 import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
@@ -106,21 +107,31 @@ const inFlight = new Set<string>();
  * or (with documents selected) it cites a document outside the selection. The user's own questions
  * stay. The answers themselves stay in the visible history.
  */
-export function recentHistory(userId: string, scope?: string[]): (HistoryTurn & { id: string })[] {
+export function recentHistory(userId: string, scope?: string[]): (HistoryTurn & {
+  id: string;
+  citations: StoredCitationsPayload;
+})[] {
   const rows = db
-    .prepare('SELECT id, role, content, citations_json FROM messages WHERE user_id = ? ORDER BY created_at DESC LIMIT 4')
-    .all(userId) as unknown as (HistoryTurn & { id: string; citations_json: string | null })[];
+    .prepare('SELECT id, role, content, citations_json, reply_to FROM messages WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 20')
+    .all(userId) as unknown as (Pick<MessageRow, 'id' | 'role' | 'content' | 'citations_json'> & { reply_to: string | null })[];
   const inScope = scope && scope.length > 0 ? new Set(scope) : null;
-  return rows
+  const turns = rows.map(({ citations_json, ...row }) => ({ ...row, citations: parseCitationsJson(citations_json) }));
+  const smallTalk = new Set(turns.filter((row) => row.role === 'user' && isSmallTalk(row.content)).map((row) => row.id));
+  for (const turn of turns) {
+    if (turn.role === 'assistant' && turn.citations.route === 'reply' && turn.reply_to) smallTalk.add(turn.reply_to);
+  }
+  return turns
     .reverse()
+    .filter((row) => !smallTalk.has(row.id) && (!row.reply_to || !smallTalk.has(row.reply_to)))
     .filter((row) => {
       if (row.role !== 'assistant') return true;
-      const { sources, closestMatches } = parseCitationsJson(row.citations_json);
+      if (row.citations.general || row.citations.route === 'reply') return false;
+      const { sources, closestMatches } = row.citations;
       const cited = [...sources, ...(closestMatches ?? [])];
       if (cited.some((s) => s.outdated || s.deleted)) return false;
       return !inScope || cited.every((s) => inScope.has(s.documentId));
     })
-    .map(({ id, role, content }) => ({ id, role, content }));
+    .map(({ id, role, content, citations }) => ({ id, role, content, citations }));
 }
 
 function ownedDocumentIds(userId: string, ids: string[] | undefined): string[] | undefined {
@@ -190,32 +201,78 @@ async function answerTurn(
   const selectedFiles = scope?.length
     ? documents.filter(({ id }) => scope.includes(id)).map(({ filename }) => filename)
     : undefined;
-  const intent = classifyIntent(question, documents.map(({ filename }) => filename), selectedFiles);
+  const filenames = documents.map(({ filename }) => filename);
+  const originalIntent = classifyIntent(question, filenames, selectedFiles);
+  const fastPath = originalIntent.kind === 'chat' || originalIntent.kind === 'meta';
+  const budget = { remaining: MAX_REQUESTS_PER_ANSWER };
+  const plan = fastPath ? undefined : await planConversation(question, history, options.signal, budget);
+  if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
+  const searchQuestion = plan?.action === 'search' ? plan.query ?? question : question;
+  const intent = searchQuestion !== question && !originalIntent.explicitDocuments?.length && !originalIntent.unresolvedVersion
+    ? classifyIntent(searchQuestion, filenames, selectedFiles) : originalIntent;
+  const revision = plan?.action === 'revise' || (!plan && revisesPreviousAnswer(question));
+  const fallbackAck = !plan && isFallbackAcknowledgment(question);
+  const previous = revision ? [...history].reverse()
+    .find((turn) => turn.role === 'assistant' && turn.citations.sources.length > 0) : undefined;
 
   let content = NOT_FOUND_MESSAGE;
   let sources: CitationSource[] = [];
   let followUps: string[] = [];
   let notFound = true;
-  let llmCalls = 0;
+  let llmCalls = fastPath ? 0 : 1;
   let libraryFilenames: string[] | undefined;
   let retrieval: Awaited<ReturnType<typeof retrievePassages>> | null = null;
+  let route: NonNullable<StoredCitationsPayload['route']> = 'search';
 
-  if (intent.kind === 'chat' || intent.kind === 'meta') {
-    if (intent.kind === 'chat') {
-      content = CHAT_REPLY;
-    } else {
-      ({ content, filenames: libraryFilenames } = describeLibrary(userId));
-    }
+  if (originalIntent.kind === 'meta') {
+    route = 'meta';
+    ({ content, filenames: libraryFilenames } = describeLibrary(userId));
+    notFound = false;
+    options.onDelta?.(content);
+  } else if (originalIntent.kind === 'chat' || plan?.action === 'reply' || fallbackAck) {
+    route = 'reply';
+    content = plan?.action === 'reply' ? plan.content : fallbackAck && !fastPath ? 'Got it.' : chatReply(question);
     notFound = false;
     options.onDelta?.(content);
   } else if (intent.unresolvedVersion) {
     content = `Which document does “${intent.unresolvedVersion}” refer to? Use the full file name or select the document in your library.`;
     notFound = false;
     options.onDelta?.(content);
-  } else {
+  } else if (revision) {
+    route = 'revise';
+    const passages: RetrievedPassage[] = (previous?.citations.sources ?? []).flatMap((source) => source.excerpt ? [{
+      chunkId: source.n,
+      documentId: source.documentId,
+      filename: source.filename,
+      headingPath: source.section ?? '',
+      kind: source.kind ?? 'prose',
+      pageStart: source.page,
+      pageEnd: source.pageEnd ?? source.page,
+      text: source.excerpt,
+      similarity: null,
+      relevance: null,
+    }] : []);
+    if (previous && passages.length) {
+      llmCalls++;
+      const answer = await generateGroundedAnswer(question, passages, [previous], {
+        ...options,
+        mode: 'revision',
+        budget,
+      });
+      if (answer.notFound) {
+        content = previous.content;
+        sources = previous.citations.sources;
+      } else {
+        ({ content, sources } = answer);
+      }
+    } else {
+      content = 'Which document answer would you like me to rephrase?';
+      options.onDelta?.(content);
+    }
+    notFound = false;
+  } else if (documents.length > 0) {
     const searchOptions = { documentIds: scope, history, intent };
     const summaryMode = intent.kind === 'wholedoc';
-    const budget = { remaining: MAX_REQUESTS_PER_ANSWER };
     let retriedSearch = false;
     const retrySearch = async (first: Awaited<ReturnType<typeof retrievePassages>>, allowRewrite = true) => {
       if (retriedSearch || summaryMode || options.signal?.aborted || first.debug.intent === 'whole-scope' ||
@@ -224,10 +281,10 @@ async function answerTurn(
       let rewrites: string[] = [];
       if (allowRewrite && budget.remaining >= 2) {
         llmCalls++;
-        rewrites = await rewriteSearchQuery(question, history, budget, options.signal);
+        rewrites = await rewriteSearchQuery(searchQuestion, history, budget, options.signal);
       }
       if (options.signal?.aborted) return first;
-      const retry = await retrievePassages(userId, question, {
+      const retry = await retrievePassages(userId, searchQuestion, {
         ...searchOptions,
         recovery: true,
         keywordOnly: first.debug.embeddingUnavailable === true,
@@ -235,13 +292,13 @@ async function answerTurn(
       });
       return !retry.notFound || (first.notFound && retry.closestMatches.length > 0) ? retry : first;
     };
-    retrieval = await retrievePassages(userId, question, searchOptions);
+    retrieval = await retrievePassages(userId, searchQuestion, searchOptions);
     if (retrieval.notFound || (retrieval.confidence === 'medium' && retrieval.debug.embeddingUnavailable === true)) {
       retrieval = await retrySearch(retrieval);
     }
     if (!retrieval.notFound && !options.signal?.aborted) {
       llmCalls++;
-      let answer = await generateGroundedAnswer(question, retrieval.passages, history, {
+      let answer = await generateGroundedAnswer(searchQuestion, retrieval.passages, history, {
         ...options,
         mode: summaryMode ? 'summary' : 'answer',
         budget,
@@ -254,7 +311,7 @@ async function answerTurn(
         if (!options.signal?.aborted) {
           llmCalls++;
           try {
-            const recovered = await recoverAnswerFromExcerpts(question, retrieval.passages, history, { signal: options.signal, budget });
+            const recovered = await recoverAnswerFromExcerpts(searchQuestion, retrieval.passages, history, { signal: options.signal, budget });
             if (recovered) {
               console.info('[answer] recovered a cited source excerpt');
               answer = recovered;
@@ -274,12 +331,16 @@ async function answerTurn(
       const isListOrCount =
         /^\s*(?:[-*•]|\d+[.)])\s/m.test(content) ||
         Boolean(answer.derived) ||
-        (/\b(?:how many|number of|in total|total)\b/i.test(question) && !statedMeasure);
+        (/\b(?:how many|number of|in total|total)\b/i.test(searchQuestion) && !statedMeasure);
       if (!notFound && retrieval.coverage === 'partial' && isListOrCount) {
         content +=
           '\n\n_This may not include every item: the documents are long, so only the most relevant sections were read. Select a single document, or ask about one section, for a complete count._';
       }
     }
+  } else {
+    content = 'Upload a document so I can look that up for you.';
+    notFound = false;
+    options.onDelta?.(content);
   }
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
   if (retrieval?.debug.reason === 'named document outside scope') {
@@ -287,7 +348,6 @@ async function answerTurn(
     notFound = false;
     options.onDelta?.(content);
   }
-
   const summary = retrieval?.summaryCoverage;
   if (summary) {
     const reasons: string[] = [];
@@ -319,6 +379,7 @@ async function answerTurn(
   const payload: StoredCitationsPayload = {
     sources,
     notFound,
+    route,
     ...(libraryFilenames?.length ? { libraryFilenames } : {}),
     ...(closestMatches ? { closestMatches } : {}),
     ...(followUps.length > 0 ? { followUps } : {}),
@@ -328,14 +389,14 @@ async function answerTurn(
     // A document this answer used may have been deleted or replaced while it was being written,
     // or the history cleared: saving it would bring deleted content back. Checked inside the
     // write transaction, so a delete cannot slip in between the check and the insert.
-    const inputs = retrieval?.summaryCoverage ? retrieval.passages : [...sources, ...(closestMatches ?? [])];
+    const inputs = summary && retrieval ? retrieval.passages : [...sources, ...(closestMatches ?? [])];
     const used = [...new Set(inputs.map((s) => s.documentId))];
     // A document being re-indexed still exists (and stays live until its new index is written).
     const gone = used.filter((id) => !db.prepare('SELECT 1 FROM documents WHERE id = ? AND user_id = ?').get(id, userId));
     const clearedAt = (db.prepare('SELECT history_cleared_at FROM users WHERE id = ?').get(userId) as { history_cleared_at: number } | undefined)
       ?.history_cleared_at ?? 0;
     const findMessage = db.prepare('SELECT 1 FROM messages WHERE id = ? AND user_id = ?');
-    const historyRemoved = retrieval !== null && history.some((turn) => !findMessage.get(turn.id, userId));
+    const historyRemoved = llmCalls > 0 && history.some((turn) => !findMessage.get(turn.id, userId));
     if (gone.length > 0 || clearedAt >= started || historyRemoved) {
       throw new ChatError(
         409,
@@ -355,7 +416,7 @@ async function answerTurn(
 
   console.log(
     `[chat] answered in ${Date.now() - started}ms (llm=${llmCalls}, notFound=${notFound}, sources=${sources.length}, ` +
-      `intent=${intent.kind}, confidence=${retrieval?.confidence ?? '-'})`,
+      `intent=${intent.kind}, confidence=${retrieval?.confidence ?? '-'}, route=${route})`,
   );
   return message;
 }

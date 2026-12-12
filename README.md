@@ -25,17 +25,19 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 **Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. When a PDF omits table headers on later pages, the app carries them over if the columns align and the layout or text indicates a continuation. Each table passage cites the page containing its data rows.
 
-**Ask.** A rule-based router decides how to handle the question (greeting, question about your library, summary, comparison, count/list, lookup); it never decides the answer.
+**Ask.** Obvious greetings, thanks, and library questions take a fast path. For other messages, one model call uses the recent conversation to choose a conversational reply, revision, or document search before retrieval.
+- Conversational replies use a fixed set of responses. Revisions reuse the previous answer and its citations. Search uses the planner’s standalone question when it resolves a follow-up, then applies the document lookup, summary, comparison, or count rules.
+- Planning shares the answer’s provider request budget. If the planner fails to produce a valid result, the app falls back to its rules.
 - A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
-- Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
+- Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. Weak matches can skip the document answer draft.
 - A streamed LLM call drafts the answer from passages marked as untrusted evidence. The **grounding guard** checks the response. When evidence is weak or missing, the app can retry search once with up to two alternate phrasings and wider coverage. If the draft fails verification, the server can check a verbatim excerpt against its cited page.
 
 **The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
 - sentences without a valid citation (only a short "not mentioned" note may stand alone);
 - numbers that are not in the cited passage, unless derived exactly: a total equal to the sum of the listed figures, a count equal to the listed cited items (only for count questions), a difference of two stated figures, a duration equal to a date range in the cited passage ("Jan 2023 – Present" → 3 years 11 months);
 - sentences that a local NLI model finds contradicted by their source.
-If some statements are removed, the answer says so. If no cited statement survives and excerpt recovery fails, the app shows the closest passages when available.
+If some statements are removed, the answer says so. When a question requires document evidence and no answer survives the checks, the app shows the closest passages when available.
 
 **Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
@@ -51,7 +53,7 @@ If some statements are removed, the answer says so. If no cited statement surviv
 |---|---|---|
 | SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
 | Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | A lookup in a small library may use a draft and an excerpt check before refusing |
-| Rule-based intent routing | Free, instant, testable; a wrong guess only changes how much is retrieved | Unusual phrasings fall back to plain lookup |
+| Conversation planning and rule-based search routing | Uses recent context for follow-ups, while keeping document answers grounded | One bounded planning call for messages outside the fast path |
 | Verify the full answer before display | The guard checks all claims and citations together | The app shows a progress indicator until the check finishes |
 | Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
 | Local reranker and NLI verifier (ONNX, CPU) | No API cost or quota, no document text leaves the machine for them | A one-time model download (roughly 100 MB) and some CPU time per question |

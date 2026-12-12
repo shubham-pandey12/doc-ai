@@ -29,6 +29,12 @@ export interface Intent {
 const CHAT =
   /^(?:hi|hii+|hello|hey|yo|hiya|good (?:morning|afternoon|evening)|thanks?(?: you)?(?: so much| a lot)?|thx|ty|cheers|ok(?:ay)?|cool|great|nice|perfect|got it|bye|goodbye|see you)(?:\s+(?:there|again|bot|claude))?[\s!.?,:)]*$/i;
 
+const CHECK_IN = /^(?:(?:hi|hello|hey)[,! ]+)?(?:how are you(?: doing)?|how(?:'s| is) it going|what(?:'s| is) up)[\s.!?]*$/i;
+
+export function isSmallTalk(question: string): boolean {
+  return CHAT.test(question) || CHECK_IN.test(question);
+}
+
 const LIBRARY_WORD = /\b(?:documents?|docs?|files?|uploads?|pdfs?|library)\b/i;
 /** Words that can appear in a library question without asking about content. */
 const META_FILLER = new Set(
@@ -72,7 +78,7 @@ const DOC_NOUN =
 
 /** Questions whose answer is spread over many passages: counts, totals, complete lists. */
 const AGGREGATE =
-  /\b(?:how many|number of|in total|altogether|sum of|total (?:number|amount|count|of all)|list (?:all|every|each)|all (?:the |of the )?\w+ (?:listed|mentioned|named))\b/i;
+  /\b(?:how many|number of|in total|altogether|sum of|total (?:number|amount|count|of all)|(?:list|give me|show me) (?:all|every|each)|all (?:the |of the )?\w+ (?:listed|mentioned|named))\b/i;
 
 const COMPARE = /\b(?:compare|comparison|comparing|(?:difference(?:s)?|chang(?:e|es|ed)) between|differ(?:s|ence)?|versus|vs\.?|contrast)\b/i;
 
@@ -222,7 +228,7 @@ function compareParts(question: string): string[] {
 
 export function classifyIntent(question: string, filenames: string[] = [], selectedFiles?: string[]): Intent {
   const q = question.trim();
-  if (CHAT.test(q)) return { kind: 'chat' };
+  if (isSmallTalk(q)) return { kind: 'chat' };
 
   const w = words(q);
   if (LIBRARY_WORD.test(q) && w.every((x) => META_FILLER.has(x))) return { kind: 'meta' };
@@ -243,5 +249,8 @@ export function classifyIntent(question: string, filenames: string[] = [], selec
   return { kind: 'lookup', ...references };
 }
 
-export const CHAT_REPLY =
-  'Hi! Ask me anything about your documents — for example a figure, a date, a name or a summary — and I will answer with sources.';
+export function chatReply(question: string): string {
+  if (CHECK_IN.test(question)) return 'I’m here and ready to help. What would you like to look up in your documents?';
+  if (/^(?:thanks?|thx|ty|cheers)\b/i.test(question)) return 'You’re welcome!';
+  return 'Hi! Ask me about your documents or follow up on something we’ve already discussed.';
+}
