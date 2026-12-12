@@ -32,6 +32,7 @@ import {
   type DocumentStatus,
 } from '@/components/DocumentBadges';
 import { useToast } from '@/components/ToastProvider';
+import { SessionGate } from '@/components/SessionGate';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
 import { apiFetch } from '@/lib/api';
 import type { DocumentItem } from '@/lib/types';
@@ -41,8 +42,8 @@ import { useUser } from '@/lib/useUser';
 type StatusFilter = 'all' | DocumentStatus;
 
 export default function DocumentsPage() {
-  const { user, loading: authLoading } = useUser();
-  const aiStatus = useAiStatus();
+  const { user, loading: authLoading, error: authError, retry: retrySession } = useUser();
+  const aiStatus = useAiStatus(!!user);
   const { toast } = useToast();
   const uploadsDisabled = aiStatus !== null && !aiStatus.embeddings;
 
@@ -229,14 +230,7 @@ export default function DocumentsPage() {
   }
 
   if (authLoading || !user) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-        <div className="flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
-          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-          Loading document library…
-        </div>
-      </main>
-    );
+    return <SessionGate loadingLabel="Loading document library…" error={authError} onRetry={retrySession} />;
   }
 
   const filterTabs: { id: StatusFilter; label: string; count: number }[] = [

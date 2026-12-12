@@ -3,10 +3,13 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 export class ApiError extends Error {
   status: number;
 
-  constructor(message: string, status: number) {
+  code?: string;
+
+  constructor(message: string, status: number, code?: string) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -20,6 +23,9 @@ function onUnauthorized(path: string, status: number): void {
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+  const method = init?.method?.toUpperCase() ?? 'GET';
+  const timeout = method === 'GET' || method === 'HEAD' ? AbortSignal.timeout(10_000) : undefined;
+  const signal = timeout && init?.signal ? AbortSignal.any([timeout, init.signal]) : timeout ?? init?.signal;
   const headers: HeadersInit = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     ...init?.headers,
@@ -29,31 +35,30 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   try {
     res = await fetch(`${API_URL}${path}`, {
       ...init,
+      signal,
       credentials: 'include',
       headers,
     });
-  } catch {
+    if (res.ok) return await res.json() as T;
+  } catch (err) {
+    if (init?.signal?.aborted) throw err;
+    if (timeout?.aborted) throw new ApiError('The server took too long to respond. Please try again.', 0);
+    if (err instanceof SyntaxError) throw new ApiError('The server returned an invalid response. Please try again.', 0);
     throw new ApiError(
       'Unable to reach the server. Please check that the backend is running and try again.',
       0,
     );
   }
 
-  if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    try {
-      const body = (await res.json()) as { error?: string };
-      if (body?.error) {
-        message = body.error;
-      }
-    } catch {
-      // Ignore JSON parse errors on error responses
-    }
-    onUnauthorized(path, res.status);
-    throw new ApiError(message, res.status);
+  let message = `Request failed (${res.status})`;
+  try {
+    const body = (await res.json()) as { error?: string };
+    if (body?.error) message = body.error;
+  } catch {
+    // Keep the HTTP error if the response body is unreadable.
   }
-
-  return res.json() as Promise<T>;
+  onUnauthorized(path, res.status);
+  throw new ApiError(message, res.status);
 }
 
 /**
@@ -88,14 +93,16 @@ export async function apiStream<T>(
 
   if (!res.ok || !res.body || !res.headers.get('content-type')?.includes('text/event-stream')) {
     let message = `Request failed (${res.status})`;
+    let code: string | undefined;
     try {
-      const data = (await res.json()) as { error?: string };
+      const data = (await res.json()) as { error?: string; code?: string };
       if (data?.error) message = data.error;
+      code = data?.code;
     } catch {
       // Not JSON
     }
     onUnauthorized(path, res.status);
-    throw new ApiError(message, res.status);
+    throw new ApiError(message, res.status, code);
   }
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -132,6 +139,7 @@ export async function apiStream<T>(
         throw new ApiError(
           typeof data.error === 'string' ? data.error : 'Something went wrong',
           typeof data.status === 'number' ? data.status : 500,
+          typeof data.code === 'string' ? data.code : undefined,
         );
       }
     }

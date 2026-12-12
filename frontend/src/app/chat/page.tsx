@@ -33,14 +33,17 @@ import {
 import { AiStatusBanner } from '@/components/AiStatusBanner';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { FileTypeBadge } from '@/components/DocumentBadges';
+import { SessionGate } from '@/components/SessionGate';
 import { useToast } from '@/components/ToastProvider';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
 import { MessageCard } from '@/components/chat/MessageCard';
 import { SourceInspectorPanel } from '@/components/chat/SourceInspectorPanel';
-import { apiFetch, apiStream } from '@/lib/api';
+import { ApiError, apiFetch, apiStream } from '@/lib/api';
 import type { ChatMessage, DocumentItem } from '@/lib/types';
 import { useAiStatus } from '@/lib/useAiStatus';
 import { useUser } from '@/lib/useUser';
+
+type ChatRequest = { question: string; documentIds?: string[] };
 
 const SUGGESTED_PROMPTS = [
   {
@@ -152,8 +155,8 @@ function DraftAnswer({ typing, onGrow }: { typing: { current: TypingState }; onG
 }
 
 function ChatWorkspaceInner() {
-  const { user, loading: authLoading } = useUser();
-  const aiStatus = useAiStatus();
+  const { user, loading: authLoading, error: authError, retry: retrySession } = useUser();
+  const aiStatus = useAiStatus(!!user);
   const { toast } = useToast();
   const searchParams = useSearchParams();
   const initialDocParam = searchParams.get('doc');
@@ -164,6 +167,9 @@ function ChatWorkspaceInner() {
   const [docParamApplied, setDocParamApplied] = useState(false);
 
   const [initialLoading, setInitialLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState('');
+  const [workspaceAttempt, setWorkspaceAttempt] = useState(0);
+  const workspaceReady = !initialLoading && !workspaceError;
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
@@ -218,7 +224,7 @@ function ChatWorkspaceInner() {
   const [clearing, setClearing] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [error, setError] = useState('');
-  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
+  const [failedRequest, setFailedRequest] = useState<ChatRequest | null>(null);
 
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
@@ -249,12 +255,13 @@ function ChatWorkspaceInner() {
     [documents],
   );
 
-  const loadInitialData = useCallback(async () => {
+  const loadInitialData = useCallback(async (signal: AbortSignal) => {
     try {
       const [docsRes, historyRes] = await Promise.all([
-        apiFetch<{ documents: DocumentItem[] }>('/api/documents'),
-        apiFetch<{ messages: ChatMessage[] }>('/api/chat/history'),
+        apiFetch<{ documents: DocumentItem[] }>('/api/documents', { signal }),
+        apiFetch<{ messages: ChatMessage[] }>('/api/chat/history', { signal }),
       ]);
+      if (signal.aborted) return;
       setDocuments(docsRes.documents);
       setMessages(historyRes.messages);
 
@@ -266,16 +273,24 @@ function ChatWorkspaceInner() {
         setActiveCitation(latestCited.sources[0]?.n ?? null);
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to load workspace');
+      if (!signal.aborted) setWorkspaceError(err instanceof Error ? err.message : 'Failed to load workspace');
     } finally {
-      setInitialLoading(false);
+      if (!signal.aborted) setInitialLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!user) return;
-    void loadInitialData();
-  }, [user, loadInitialData]);
+    const controller = new AbortController();
+    void loadInitialData(controller.signal);
+    return () => controller.abort();
+  }, [user, loadInitialData, workspaceAttempt]);
+
+  function retryWorkspace() {
+    setInitialLoading(true);
+    setWorkspaceError('');
+    setWorkspaceAttempt((previous) => previous + 1);
+  }
 
   useEffect(() => {
     if (docParamApplied || !initialDocParam || readyDocs.length === 0) return;
@@ -296,24 +311,27 @@ function ChatWorkspaceInner() {
     return () => clearInterval(interval);
   }, [user, processingDocs.length]);
 
+  const refreshDocuments = useCallback(() => {
+    return apiFetch<{ documents: DocumentItem[] }>('/api/documents')
+      .then((res) => {
+        setDocuments(res.documents);
+        const live = new Set(res.documents.filter((d) => d.status === 'ready').map((d) => d.id));
+        setSelectedDocIds((prev) => {
+          const kept = prev.filter((id) => live.has(id));
+          if (kept.length === prev.length) return prev;
+          // An empty selection means "all documents".
+          if (kept.length === 0) toast('The documents you selected were removed. Questions now search all documents.', 'info');
+          return kept;
+        });
+      })
+      .catch(() => {});
+  }, [toast]);
+
   // Documents changed in another tab (deleted, replaced, newly ready): refresh when the user returns.
   useEffect(() => {
-    if (!user) return;
+    if (!user || !workspaceReady) return;
     const refresh = () => {
-      if (document.visibilityState !== 'visible') return;
-      apiFetch<{ documents: DocumentItem[] }>('/api/documents')
-        .then((res) => {
-          setDocuments(res.documents);
-          const live = new Set(res.documents.filter((d) => d.status === 'ready').map((d) => d.id));
-          setSelectedDocIds((prev) => {
-            const kept = prev.filter((id) => live.has(id));
-            if (kept.length === prev.length) return prev;
-            // An empty selection means "all documents": say so rather than widen the scope silently.
-            if (kept.length === 0) toast('The documents you selected were removed. Questions now search all documents.', 'info');
-            return kept;
-          });
-        })
-        .catch(() => {});
+      if (document.visibilityState === 'visible') void refreshDocuments();
     };
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
@@ -321,7 +339,7 @@ function ChatWorkspaceInner() {
       window.removeEventListener('focus', refresh);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [user, toast]);
+  }, [user, workspaceReady, refreshDocuments]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -406,32 +424,26 @@ function ChatWorkspaceInner() {
     setMobileInspectorOpen(true);
   }
 
-  async function submitQuestion(overrideText?: string) {
-    const trimmed = (overrideText ?? input).trim();
-    if (!trimmed || sending) return;
+  async function submitQuestion(overrideText?: string, retry?: ChatRequest) {
+    const question = (retry?.question ?? overrideText ?? input).trim();
+    if (!question || sending || !workspaceReady) return;
+    const request = retry ?? { question, documentIds: selectedDocIds.length ? [...selectedDocIds] : undefined };
 
     setError('');
-    setLastFailedQuestion(null);
+    setFailedRequest(null);
     setSending(true);
 
     const optimisticUserMsg: ChatMessage = {
       id: `temp-${Date.now()}`,
       role: 'user',
-      content: trimmed,
+      content: question,
       sources: [],
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
-    if (!overrideText) setInput('');
+    if (!overrideText) setInput((draft) => !retry || draft.trim() === question ? '' : draft);
 
     try {
-      const body: { question: string; documentIds?: string[] } = {
-        question: trimmed,
-      };
-      if (selectedDocIds.length > 0) {
-        body.documentIds = selectedDocIds;
-      }
-
-      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, undefined, (event, data) => {
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', request, undefined, (event, data) => {
         if (event === 'status') {
           setLiveStatus(typeof data.label === 'string' ? data.label : null);
           typeReset();
@@ -458,9 +470,16 @@ function ChatWorkspaceInner() {
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to send question');
-      setLastFailedQuestion(trimmed);
+      if (err instanceof ApiError && err.code === 'bad_selection') {
+        void refreshDocuments();
+        setInspectorTab('documents');
+        setInspectorOpen(true);
+        setMobileInspectorOpen(true);
+      } else {
+        setFailedRequest(request);
+      }
       setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
-      setInput(trimmed);
+      setInput((draft) => draft || question);
     } finally {
       setSending(false);
       setLiveStatus(null);
@@ -483,6 +502,7 @@ function ChatWorkspaceInner() {
   async function confirmClearChat() {
     setClearing(true);
     setError('');
+    setFailedRequest(null);
     try {
       await apiFetch<{ ok: boolean }>('/api/chat/history', { method: 'DELETE' });
       setMessages([]);
@@ -498,20 +518,14 @@ function ChatWorkspaceInner() {
   }
 
   if (authLoading || !user) {
-    return (
-      <main className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)] p-6">
-        <div className="flex items-center gap-2.5 text-sm text-[var(--text-muted)]">
-          <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-          Loading workspace…
-        </div>
-      </main>
-    );
+    return <SessionGate loadingLabel="Loading workspace…" error={authError} onRetry={retrySession} />;
   }
 
   const activeScopeCount =
     selectedDocIds.length === 0 ? readyDocs.length : selectedDocIds.length;
-  const scopePillLabel =
-    readyDocs.length === 0
+  const scopePillLabel = !workspaceReady
+    ? (initialLoading ? 'Loading documents…' : 'Documents unavailable')
+    : readyDocs.length === 0
       ? 'No ready documents'
       : selectedDocIds.length === 0
         ? `All ${readyDocs.length} ${readyDocs.length === 1 ? 'document' : 'documents'}`
@@ -611,8 +625,8 @@ function ChatWorkspaceInner() {
   return (
     <WorkspaceShell
       email={user.email}
-      sidebarExtra={sidebarContext}
-      docCount={documents.length}
+      sidebarExtra={workspaceReady ? sidebarContext : undefined}
+      docCount={workspaceReady ? documents.length : undefined}
       documents={documents}
       mobileHeaderTitle="Grounded Q&A"
       mobileHeaderRight={mobileSourcesButton}
@@ -711,7 +725,7 @@ function ChatWorkspaceInner() {
             <AiStatusBanner status={aiStatus} />
 
             <AnimatePresence>
-              {error && (
+              {(workspaceError || error) && (
                 <motion.div
                   initial={{ opacity: 0, y: -6 }}
                   animate={{ opacity: 1, y: 0 }}
@@ -721,30 +735,35 @@ function ChatWorkspaceInner() {
                 >
                   <div className="flex items-start gap-2.5">
                     <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{error}</span>
+                    <span>{workspaceError || error}</span>
                   </div>
                   <div className="flex items-center gap-2">
-                    {lastFailedQuestion && (
+                    {(workspaceError || failedRequest) && (
                       <button
                         type="button"
-                        onClick={() => void submitQuestion(lastFailedQuestion)}
+                        onClick={() => {
+                          if (workspaceError) retryWorkspace();
+                          else if (failedRequest) void submitQuestion(undefined, failedRequest);
+                        }}
                         className="inline-flex items-center gap-1 rounded-md border border-red-200 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
                       >
                         <RefreshCw className="h-3 w-3" />
-                        Retry
+                        {workspaceError ? 'Retry loading workspace' : 'Retry'}
                       </button>
                     )}
-                    <button
+                    {!workspaceError && (
+                      <button
                       type="button"
                       onClick={() => {
                         setError('');
-                        setLastFailedQuestion(null);
+                        setFailedRequest(null);
                       }}
                       aria-label="Dismiss error"
                       className="rounded-md p-1 text-red-600 hover:bg-red-100"
                     >
                       <X className="h-3.5 w-3.5" />
-                    </button>
+                      </button>
+                    )}
                   </div>
                 </motion.div>
               )}
@@ -755,7 +774,7 @@ function ChatWorkspaceInner() {
                 <div className="ml-auto h-12 w-2/3 animate-pulse rounded-2xl bg-[var(--bg-hover)]" />
                 <div className="h-40 w-full animate-pulse rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)]" />
               </div>
-            ) : readyDocs.length === 0 && messages.length === 0 ? (
+            ) : workspaceError ? null : readyDocs.length === 0 && messages.length === 0 ? (
               processingDocs.length > 0 ? (
                 <motion.div
                   initial={{ opacity: 0, y: 10 }}
@@ -920,7 +939,7 @@ function ChatWorkspaceInner() {
                 <motion.button
                   type="submit"
                   whileTap={{ scale: 0.93 }}
-                  disabled={sending || !input.trim()}
+                  disabled={sending || !workspaceReady || !input.trim()}
                   aria-label="Send question"
                   className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
                 >

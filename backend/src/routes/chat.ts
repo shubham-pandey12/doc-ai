@@ -39,6 +39,19 @@ interface AssistantMessage {
   createdAt: number;
 }
 
+type SavedAnswerPayload = StoredCitationsPayload & Pick<AssistantMessage, 'followUps'>;
+
+function readSavedFollowUps(raw: string | null): string[] {
+  try {
+    const parsed = JSON.parse(raw ?? 'null') as { followUps?: unknown } | null;
+    return Array.isArray(parsed?.followUps)
+      ? parsed.followUps.filter((question): question is string => typeof question === 'string')
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 /** User-facing failure: an HTTP status plus a message that says what actually went wrong. */
 class ChatError extends Error {
   constructor(
@@ -105,10 +118,9 @@ export function recentHistory(userId: string, scope?: string[]): (HistoryTurn & 
     .reverse()
     .filter((row) => {
       if (row.role !== 'assistant') return true;
-      const { sources, closestMatches } = row.citations;
-      const cited = [...sources, ...(closestMatches ?? [])];
-      if (cited.some((s) => s.outdated || s.deleted)) return false;
-      return !inScope || cited.every((s) => inScope.has(s.documentId));
+      const { sources } = row.citations;
+      if (sources.some((s) => s.outdated || s.deleted)) return false;
+      return !inScope || sources.every((s) => inScope.has(s.documentId));
     })
     .map(({ id, role, content, citations }) => ({ id, role, content, citations }));
 }
@@ -121,8 +133,8 @@ function ownedDocumentIds(userId: string, ids: string[] | undefined): string[] |
       `SELECT id FROM documents WHERE user_id = ? AND status = 'ready' AND id IN (${unique.map(() => '?').join(',')})`,
     )
     .all(userId, ...unique) as { id: string }[];
-  if (owned.length === 0) {
-    throw new ChatError(400, 'None of the selected documents are available. Refresh and try again.', 'bad_selection');
+  if (owned.length !== unique.length) {
+    throw new ChatError(400, 'Some selected documents are no longer available. Check your selection and send the question again.', 'bad_selection');
   }
   return owned.map((r) => r.id);
 }
@@ -167,7 +179,7 @@ async function answerTurn(
     ...(followUps.length ? { followUps } : {}),
     createdAt: now + 1,
   };
-  const payload: StoredCitationsPayload = {
+  const payload: SavedAnswerPayload = {
     sources,
     ...(result.mentionedFilenames.length ? { libraryFilenames: result.mentionedFilenames } : {}),
     ...(followUps.length ? { followUps } : {}),
@@ -226,7 +238,7 @@ function saveFollowUps(userId: string, messageId: string, sources: CitationSourc
     const payload = parseCitationsJson(row.citations_json);
     if (payload.sources.some((s) => s.deleted || s.outdated)) return false;
     db.prepare('UPDATE messages SET citations_json = ? WHERE id = ? AND user_id = ?')
-      .run(JSON.stringify({ ...JSON.parse(row.citations_json ?? '{}'), followUps }), messageId, userId);
+      .run(JSON.stringify({ ...payload, followUps }), messageId, userId);
     return true;
   });
 }
@@ -383,13 +395,14 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
           createdAt: row.created_at,
         };
       }
-      const parsed = parseCitationsJson(row.citations_json);
+      const { sources } = parseCitationsJson(row.citations_json);
+      const followUps = readSavedFollowUps(row.citations_json);
       return {
         id: row.id,
         role: 'assistant' as const,
         content: row.content,
-        sources: parsed.sources,
-        ...(parsed.followUps?.length ? { followUps: parsed.followUps } : {}),
+        sources,
+        ...(followUps.length ? { followUps } : {}),
         createdAt: row.created_at,
       };
     });

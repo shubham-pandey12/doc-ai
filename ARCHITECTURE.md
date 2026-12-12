@@ -60,7 +60,7 @@ chunks_fts  fts5(text, heading_path, filename, user_id UNINDEXED)        rowid =
 messages    id, user_id, role, content, citations_json
 ```
 
-A trigger on `chunks` deletes matching vector and keyword rows when a document delete cascades. `PRAGMA user_version` drives migrations. The v5 upgrade keeps documents and their indexes, vacuums the database and truncates the WAL. Missing content hashes are recomputed from the stored files at startup.
+A trigger on `chunks` deletes matching vector and keyword rows when a document delete cascades.
 
 **Index versioning.** Each document records `chunker_version` and `embed_space` (`gemini:<model>:<dim>`). On startup, documents indexed by an older chunker or a different embedding model are re-queued automatically, and retrieval only ever compares vectors from the current space. Changing the embedding dimension rebuilds the vector table.
 

@@ -9,10 +9,11 @@ export interface AiStatus {
   missingKeys: string[];
 }
 
-export function useAiStatus(): AiStatus | null {
+export function useAiStatus(enabled: boolean): AiStatus | null {
   const [status, setStatus] = useState<AiStatus | null>(null);
 
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     apiFetch<{ ai: { embeddings: boolean; answers: boolean }; missingKeys: string[] }>('/api/health')
       .then((data) => {
@@ -22,7 +23,7 @@ export function useAiStatus(): AiStatus | null {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [enabled]);
 
   return status;
 }

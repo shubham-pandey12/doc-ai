@@ -17,7 +17,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 - Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
 - The first start downloads the local reranker (about 23 MB) into `data/models`; search can use the fused keyword and vector results while it loads (`/api/health` shows `starting`).
 - Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates). To enable the local login shortcut, set `DEV_ADMIN_EMAIL` and `DEV_ADMIN_PASSWORD` (at least 8 characters) in `.env`, restart the backend, and open `/login`. The shortcut is available only outside production with a loopback backend host.
-- Tests: `npm test` (unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
+- Tests: `npm test` (unit and API tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
 
 ---
 

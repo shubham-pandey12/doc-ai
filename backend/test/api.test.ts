@@ -15,9 +15,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PDFDocument } from 'pdf-lib';
-import { assetRows, makeLongTablePdf, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
-import { makeLongSummaryPdf, summaryFacts } from './fixtures/long-summary.js';
+import { assetsAndPoliciesPdf, procurementRegisterPdf } from './fixtures/long-table.js';
+import { expandedReviewPdf, operationsReviewPdf, summaryFacts } from './fixtures/long-summary.js';
 
 const backendDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const samplesDir = path.resolve(backendDir, '../samples');
@@ -232,7 +231,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
 
   await t.test('summarizes a long PDF from start to finish with the three exact source pages', async () => {
-    const uploaded = await client.upload('operations-review.pdf', await makeLongSummaryPdf());
+    const uploaded = await client.upload('operations-review.pdf', fs.readFileSync(operationsReviewPdf));
     assert.equal(uploaded.status, 201);
     await client.waitReady();
     const before = generationRequests.length;
@@ -254,7 +253,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   });
 
   await t.test('reports the input limit and pages without text in an oversized PDF summary', async () => {
-    const uploaded = await client.upload('expanded-review.pdf', await makeLongSummaryPdf(52, 26));
+    const uploaded = await client.upload('expanded-review.pdf', fs.readFileSync(expandedReviewPdf));
     assert.equal(uploaded.status, 201);
     await client.waitReady();
     const result = await client.ask('Summarize this document', [uploaded.body.document.id]);
@@ -432,12 +431,8 @@ it('survives provider failures without burning quota: keyword fallback and a per
   embedDown = false;
 
   // An uploaded PDF uses different language from the question and the embedding service is down.
-  const handbook = await PDFDocument.create();
-  handbook.addPage().drawText('Employee Handbook Revision 1', { x: 48, y: 760 });
-  const sickLeave = handbook.addPage();
-  sickLeave.drawText('02. Sick leave', { x: 48, y: 760 });
-  sickLeave.drawText('Medical documentation is required after three consecutive working days.', { x: 48, y: 726, size: 11 });
-  const uploaded = await client.upload('employee_handbook_v1.pdf', Buffer.from(await handbook.save()));
+  const uploaded = await client.upload('employee_handbook_v1.pdf',
+    fs.readFileSync(new URL('./fixtures/employee-handbook.pdf', import.meta.url)));
   assert.equal(uploaded.status, 201);
   assert.equal((await client.upload('travel_policy_v1.txt', Buffer.from('Rail travel claims require an itemized receipt.'))).status, 201);
   await client.waitReady();
@@ -546,7 +541,7 @@ describe('chat API (end to end)', () => {
     const reader = new Client();
     await reader.signup('table-citations');
     const filename = 'procurement-register.pdf';
-    const { status, body } = await reader.upload(filename, await makeLongTablePdf());
+    const { status, body } = await reader.upload(filename, fs.readFileSync(procurementRegisterPdf));
     assert.equal(status, 201);
     const [doc] = await reader.waitReady();
     assert.equal(doc?.pages, 13);
@@ -575,7 +570,7 @@ describe('chat API (end to end)', () => {
   it('cites the new table with its own headers when a same-layout PDF page starts a different table', async () => {
     const reader = new Client();
     await reader.signup('separate-tables');
-    const upload = await reader.upload('assets-and-policies.pdf', await makeTwoPageTablePdf(policyRows, assetRows));
+    const upload = await reader.upload('assets-and-policies.pdf', fs.readFileSync(assetsAndPoliciesPdf));
     assert.equal(upload.status, 201);
     await reader.waitReady();
 
@@ -684,6 +679,16 @@ describe('chat API (end to end)', () => {
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-policy.pdf');
   });
 
+  it('rejects a streamed question if any selected document is no longer available', async () => {
+    const history = await alice.json('GET', '/api/chat/history');
+    const scope = [docIds['sample-policy.pdf']!, 'unavailable-document'];
+    const result = await alice.askStream('What is the Q1 budget for Datadog?', undefined, undefined, scope);
+    assert.deepEqual(result.events.map(({ event }) => event), ['error']);
+    assert.equal(result.events[0]!.data.code, 'bad_selection');
+    const after = await alice.json('GET', '/api/chat/history');
+    assert.deepEqual(after.body.messages, history.body.messages);
+  });
+
   it('removes an answer from history when its document is deleted', async () => {
     const doc = Buffer.from(
       'Leave Handbook\nEmployees get 18 days of annual leave each year.\nCan unused annual leave be carried forward?\n' +
@@ -745,55 +750,6 @@ describe('chat API (end to end)', () => {
     for (const m of history) {
       for (const s of m.sources) assert.notEqual(s.documentId, docIds['sample-table.pdf']);
       assert.doesNotMatch(m.content, /Datadog Monitoring/);
-    }
-  });
-
-  it('loads legacy answers and purges their document references on deletion', async () => {
-    const filename = 'legacy-history.txt';
-    const uploaded = await bob.upload(filename, Buffer.from('Legacy contact: Jasper Birch.'));
-    assert.equal(uploaded.status, 201);
-    await bob.waitReady();
-
-    const documentId = uploaded.body.document.id;
-    const source = { n: 1, documentId, filename, page: 1, excerpt: 'Legacy contact: Jasper Birch.' };
-    const questionId = crypto.randomUUID();
-    const answerId = crypto.randomUUID();
-    const closestId = crypto.randomUUID();
-    const legacyIds = new Set([questionId, answerId, closestId]);
-    const storage = new DatabaseSync(path.join(process.env.DATA_DIR!, 'app.db'));
-    try {
-      const userId = storage.prepare('SELECT user_id FROM documents WHERE id = ?').get(documentId)!.user_id as string;
-      const insert = storage.prepare(
-        'INSERT INTO messages (id, user_id, role, content, citations_json, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      );
-      const now = Date.now();
-      const answer = 'The legacy contact is Jasper Birch [1].';
-      const closestAnswer = 'I could not answer this question.';
-      insert.run(questionId, userId, 'user', 'Who is the contact?', null, now, null);
-      insert.run(answerId, userId, 'assistant', answer, JSON.stringify({
-        sources: [source], notFound: false, route: 'search', followUps: ['Where is the contact listed?'],
-      }), now + 1, questionId);
-      insert.run(closestId, userId, 'assistant', closestAnswer, JSON.stringify({
-        sources: [], notFound: true, route: 'search', closestMatches: [source],
-      }), now + 2, null);
-
-      const history = await bob.json('GET', '/api/chat/history');
-      assert.equal(history.status, 200);
-      const legacy = history.body.messages.filter((message: { id: string }) => legacyIds.has(message.id));
-      assert.deepEqual(legacy.map((message: { content: string }) => message.content),
-        ['Who is the contact?', answer, closestAnswer]);
-      assert.deepEqual(legacy[1].sources, [source]);
-      assert.deepEqual(legacy[2].sources, []);
-      assert.equal(legacy[2].closestMatches, undefined);
-
-      assert.equal((await bob.json('DELETE', `/api/documents/${documentId}`)).status, 200);
-      const after = await bob.json('GET', '/api/chat/history');
-      const remaining = after.body.messages.map((message: { id: string }) => message.id).filter((id: string) => legacyIds.has(id));
-      assert.deepEqual(remaining, [closestId]);
-      const stored = storage.prepare('SELECT citations_json FROM messages WHERE id = ?').get(closestId);
-      assert.deepEqual(JSON.parse(String(stored?.citations_json)), { sources: [], notFound: true, route: 'search' });
-    } finally {
-      storage.close();
     }
   });
 

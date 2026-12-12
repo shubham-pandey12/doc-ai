@@ -1,4 +1,4 @@
-export type DocumentStatus = 'processing' | 'ready' | 'failed';
+type DocumentStatus = 'processing' | 'ready' | 'failed';
 
 export interface DocumentItem {
   id: string;
