@@ -18,7 +18,7 @@ export interface StoredCitationsPayload {
   sources: CitationSource[];
   notFound: boolean;
   general?: boolean;
-  route?: 'reply' | 'revise' | 'search' | 'meta';
+  route?: 'reply' | 'revise' | 'search' | 'meta' | 'agent';
   closestMatches?: CitationSource[];
   /** Filenames included in a saved library overview. */
   libraryFilenames?: string[];

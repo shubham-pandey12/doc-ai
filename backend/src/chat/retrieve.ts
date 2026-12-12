@@ -1,7 +1,6 @@
 import { config } from '../config.js';
 import { EMBED_SPACE, db } from '../db.js';
 import { embedQueries } from '../ingest/embed.js';
-import { revisesPreviousAnswer } from './conversation.js';
 import { identifiersIn, mentionsDocumentTitle, type Intent } from './intent.js';
 import { rerankScores } from './reranker.js';
 
@@ -200,6 +199,14 @@ const QUESTION_WORDS = new Set(
  * "what is his name?" (nothing but the pronoun) is; "when does the refund policy apply and what
  * does it cover?" ("it" = the refund policy) is not.
  */
+const REVISION = /^(?:now )?(?:(?:can|could|would) you |please )?(?:summari[sz]e|simplify|rephrase|rewrite|reword|shorten|explain|put)(?: (?:it|them|this|that|the above|(?:your|the) (?:last |previous )?(?:answer|response)|what you (?:just )?said))?(?: (?:again|simply|more simply|briefly|like i(?:'m| am) (?:five|5)|in (?:an? )?(?:short|simple|plain|easy|simple and easy) (?:words|terms|language|way)|in (?:plain English|one sentence|bullet points|bullets)))?[\s.!?]*$/i;
+
+/** "Make it shorter", "explain that simply": a request about the previous answer, not a search topic. */
+function revisesPreviousAnswer(question: string): boolean {
+  return REVISION.test(question) ||
+    /^(?:make (?:it|this|that) )?(?:shorter|simpler|easier to understand|more concise|in (?:plain English|bullet points|one sentence))[\s.!?]*$/i.test(question);
+}
+
 function isFollowUp(question: string): boolean {
   if (FOLLOW_UP_START.test(question.trim())) return true;
   if (/^(?:does|did|will|would|can|could|is|was|are|were|when does|who does)\s+(?:it|this|that|they|those|these)\b/i.test(question)) return true;

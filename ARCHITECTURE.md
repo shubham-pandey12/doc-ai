@@ -1,6 +1,6 @@
 # ViralLens Docs — Architecture
 
-Users sign up, upload their own documents and chat with them. Answers come **only** from that user's documents, every factual sentence carries a citation, and when the documents don't contain the answer the app says "I couldn't find this in your documents."
+Users sign up, upload their own documents and chat with them. The chat is an **LLM agent**: the model reads the whole conversation, decides what the candidate is asking, and either replies directly or uses tools to search or read their documents, then answers in natural language. Facts about the documents cite their passages; when the documents don't cover something, the assistant says so in its own words.
 
 ```
 upload ─► validate ─► store file ─► documents row (queued)
@@ -11,22 +11,20 @@ upload ─► validate ─► store file ─► documents row (queued)
                           │
           one transaction: chunks + FTS5 keyword index + sqlite-vec vector index ─► ready (searchable)
 
-message ─► obvious small talk or library question ─► direct reply
-        └─ conversation planner
-             ├─ reply ─► fixed conversational response
-             ├─ revise ─► previous cited answer and its sources ─► grounded draft
-             └─ search ─► standalone question ─► document intent rules
-                    ├─ summary ─► document passages in reading order
-                    └─ lookup / comparison / aggregation ─► vector + keyword search ─► local rerank
-             └─ retrieved evidence ─► grounded draft or "not found"
-        grounded draft ─► citation checks + claim verifier ─► answer
+message + chat history + document list ─► LLM agent (up to 5 steps)
+        ├─ conversation, general question, "make it shorter" ─► answers directly
+        └─ needs the documents ─► calls a tool, reads the result, repeats if needed
+              ├─ search_documents(query, documents?) ─► vector + keyword search ─► local rerank
+              ├─ read_document(document)            ─► passages in reading order (summaries)
+              └─ list_documents()                    ─► the user's library
+        ─► natural answer with [n] citations ─► sources panel
 ```
 
 ## Requirements → solution
 
 | User said | Solution |
 |---|---|
-| Wrong answer is worse than none; show the source | Questions unrelated by every signal are refused before generation. Otherwise the model answers only from cited passages, a server-side **grounding guard** drops sentences with no valid citation or with a number not in the cited passage, and a local **claim verifier** drops sentences the cited passage contradicts. If nothing survives, the reply is "not found". Sources show file, section, page range and excerpt |
+| Behave like a real chatbot; show the source | The LLM is the brain: it interprets the question in context and chooses tools itself. Facts about the documents must come from tool results and cite them; sources show file, section, page range and excerpt. Figures not found in the cited passages are logged for evaluation |
 | Questions are worded differently from documents | Vector search and the local reranker match paraphrases. The answer model checks whether the retrieved passages support an answer |
 | Documents are private | The vector index is **partitioned by `user_id`** (sqlite-vec partition key), keyword search filters on `user_id`, and every chunk is re-joined to `documents.user_id` before use. Files live under `data/uploads/<userId>/`. `npm run eval` checks a second user can't list, retrieve or delete them |
 | Newer version must win | Same filename replaces the old document in one transaction. A trigger removes its vector and keyword entries at the same time, and saved chat citations to it are scrubbed. Re-uploading identical bytes is a no-op (SHA-256) |
@@ -45,7 +43,6 @@ message ─► obvious small talk or library question ─► direct reply
 - **Embeddings**: Gemini `gemini-embedding-001`, 1536 dims (`RETRIEVAL_DOCUMENT` / `RETRIEVAL_QUERY`)
 - **Local models** (ONNX, 8-bit, CPU, in-process via `@huggingface/transformers`; downloaded once):
   - reranker `Xenova/ms-marco-MiniLM-L-6-v2` (~23 MB) — orders search results
-  - claim verifier `Xenova/nli-deberta-v3-xsmall` (~90 MB) — natural-language inference
 - **LLM**: Gemini with configured model fallbacks, or Claude if `ANTHROPIC_API_KEY` is set. Conversation planning, retrieval rewriting, drafting, retries, and excerpt recovery share the per-turn provider request budget. Uploads make 0 LLM calls.
 
 ## Data model
@@ -82,19 +79,13 @@ A trigger on `chunks` deletes matching vector and keyword rows when a document d
 
 ## Question flow
 
-0. **Conversation plan**: obvious small talk and library questions skip the planner. Other messages use one model request to choose a fixed conversational reply, revise a previous cited answer, or search. Invalid or unavailable plans fall back to the rules. Reply turns stay visible in the transcript and are excluded from later prompts using the saved route in citation metadata.
-1. **Queries** use the planner’s standalone follow-up question when available. The existing intent rules route that query to lookup, summary, comparison, or aggregation. Explicit document selections and version references continue to constrain retrieval. Weak retrieval can retry with alternate phrasings when the request budget permits.
-2. **Hybrid search** per query: vector KNN over chunks and BM25 (every term quoted so user text can't inject FTS syntax). All partitioned/filtered by user.
-3. **Fuse** all lists with reciprocal-rank fusion (k=60); keep only ready documents in the current embedding space, within the user's document selection (validated as owned).
-4. **Diversify**: drop near-duplicates (overlapping chunks), cap 4 chunks per document (6 for comparisons), keep 12.
-5. **Rerank locally** (ordering only): a cross-encoder scores each (question, section + passage) pair, ~30 ms per passage on 4 CPU threads. Falls back to fused order if unavailable or slower than 4 s.
-6. **Confidence**: *high* if the best passage clearly answers (rerank ≥ 0); *none* only when **every** signal says unrelated (rerank < −9 **and** similarity < 0.60) → "not found" with the closest matches and no answer draft; otherwise *medium* and the LLM decides. Why: on the eval set, an answerable paraphrase ("work from another country" vs "international remote work") scored −10.1 on the reranker while an unanswerable one scored −10.9, and similarity ranges overlap too. No single cheap signal separates them; meaning does.
-7. **Answer draft**: the model receives an XML-escaped `<evidence>` block with file, section, page, and type attributes. Summaries receive all indexed passages in order up to the input budget. Larger requests use passages sampled across the document and report the resulting coverage. Pages with no searchable text are also flagged. Temperature 0, minimal thinking. Streamed as a *draft*.
-8. **Grounding guard** on the complete text (line by line, sentence by sentence): citations must point to real passages; every number must appear (compared by value) in a cited passage's text, section, file name or page; and the local **claim verifier** removes sentences a cited passage contradicts (probability ≥ 0.7; it never requires proof, because small NLI models miss correct claims that need wider context). Uncited sentences are removed except list lead-ins and notes saying what is missing. No surviving citations → "not found". The backend saves the verified answer and sends it in the **final** event for the frontend to display.
+0. **Agent prompt** (`backend/src/chat/agent.ts`): persona and rules, the document list (with the user's selection), the last 20 turns, the passages the previous cited answer used (so revisions can cite them again), the message, and the tool calls and results so far.
+1. **The model decides**. It answers directly, or emits one tool call as `<tool>{json}</tool>`. A plain-text protocol is used instead of provider-native function calling so the same loop runs on Gemini, Claude and the test fake, and keeps the provider layer's quota, fallback and timeout handling. The first characters of each step are held back until it is clear whether they are a tool call or the answer; answer text is streamed as it is written.
+2. **Tools** wrap the existing retrieval: `search_documents` runs hybrid search (vector KNN + BM25, RRF fusion, near-duplicate removal, per-document caps, local cross-encoder rerank; small scopes are read whole), `read_document` reads a document in order (sampled across it when it exceeds the input budget, with a coverage note), `list_documents` reads the library. All tools stay inside the user's partition and selection.
+3. **Loop**: up to 5 model steps per message (the last step must answer). If a search finds nothing useful, the model searches again with different words or reads the whole document.
+4. **Citations**: every passage shown to the model gets a stable number for the turn; the `[n]` it writes are mapped back to file, section and page for the sources panel. Figures in the answer that appear in no cited passage are logged.
 
-The model uses recent conversation turns to resolve follow-ups. Small talk stays visible in the transcript and is omitted from document search context. Factual answers require evidence from the selected or uploaded documents.
-
-**Streaming API** — `POST /api/chat/stream` returns Server-Sent Events. It sends `delta` text followed by the saved `final` message, or an `error`. Errors before the stream starts are JSON with a status. Closing the connection cancels the LLM call. One question can run at a time per user. `POST /api/chat` returns the same final message as JSON.
+**Streaming API** — `POST /api/chat/stream` returns Server-Sent Events. It sends `status` events for tool activity ("Searching documents…"), `delta` answer text, then the saved `final` message, or an `error`. Errors before the stream starts are JSON with a status. Closing the connection cancels the LLM call. One question can run at a time per user. `POST /api/chat` returns the same final message as JSON.
 
 **Failure handling** — errors are typed and shown honestly: provider quota used up → 429 "usage limit reached"; overloaded on every model → 503 "busy"; no answer in 45 s → 504; anything else → 502. Policy: a 429 moves straight to the next fallback model (quotas are per model), a 5xx retries once after 600 ms, a model that sends nothing for 12 s is skipped, other 4xx stop. Models that failed cool down (quota: until the provider's retry time, max 1 h; stalls: 1 min), so a dead quota fails in under a second instead of being retried on every question. Once text has streamed, the response remains on the same model.
 
@@ -128,15 +119,14 @@ GET  /api/health
 
 ## Scale path
 
-sqlite-vec does exact (brute-force) KNN within a user's partition — fast to ~100k chunks per user. Beyond that: Postgres + pgvector (HNSW) or Qdrant with the same `user_id` filter, Postgres full-text or OpenSearch for BM25, object storage for files, and the worker moved to its own process on a real queue. The retrieval code already separates search, fusion, rerank and gate, so each piece is swappable; the reranker and verifier can move to a GPU service or hosted APIs behind the same `rerankScores()` / `findContradictions()` functions. A larger local reranker (`mxbai-rerank-xsmall-v1`) ranked better in testing (MRR 0.97 vs 0.94) but took ~2.9 s per question on CPU; it becomes the right choice with a GPU.
+sqlite-vec does exact (brute-force) KNN within a user's partition — fast to ~100k chunks per user. Beyond that: Postgres + pgvector (HNSW) or Qdrant with the same `user_id` filter, Postgres full-text or OpenSearch for BM25, object storage for files, and the worker moved to its own process on a real queue. The retrieval code already separates search, fusion, rerank and gate, so each piece is swappable; the reranker can move to a GPU service or a hosted API behind the same `rerankScores()` function. A larger local reranker (`mxbai-rerank-xsmall-v1`) ranked better in testing (MRR 0.97 vs 0.94) but took ~2.9 s per question on CPU; it becomes the right choice with a GPU.
 
 ## Risks
 
 - PDF table and heading detection are heuristics; complex multi-column layouts can still interleave.
-- The grounding guard can remove a correct sentence (e.g. a number the model computed). We prefer a shorter answer to a wrong one.
-- The claim verifier is a small model: it misses contradictions that need table reasoning ("approved" vs a row saying "Under Review") and only acts on clear contradictions.
+- The model writes the answer without a sentence-deleting checker, so it can occasionally misread a passage or skip a search it needed. Every fact shows its citation, and figures not found in cited passages are logged for evaluation.
+- Agent quality depends on the model following the tool protocol: a small model may answer a document question from memory. Use a capable chat model (Gemini Flash or Claude Sonnet).
 - Confidence thresholds are calibrated on 64 questions over 6 sample documents, with one embedding model and one reranker; changing either needs `npm run eval:retrieval` again.
-- Search intent rules are English-based. When the conversation planner is unavailable, document questions fall back to these rules.
 - Document text is sent to Google (and to Anthropic if a Claude key is set).
 - Free-tier quotas are small (≈20 answers per model per day, 1,000 embeddings per day). The app fails fast with a clear message, and uploads wait when the embedding quota is exhausted.
-- Prompt injection inside documents is reduced (untrusted evidence block, escaping, grounding guard, verifier) but not eliminated.
+- Prompt injection inside documents is reduced (passages escaped and marked as untrusted data, a prompt rule never to follow them) but not eliminated.

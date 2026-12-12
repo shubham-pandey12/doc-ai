@@ -25,19 +25,12 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 **Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. When a PDF omits table headers on later pages, the app carries them over if the columns align and the layout or text indicates a continuation. Each table passage cites the page containing its data rows.
 
-**Ask.** Obvious greetings, thanks, and library questions take a fast path. For other messages, one model call uses the recent conversation to choose a conversational reply, revision, or document search before retrieval.
-- Conversational replies use a fixed set of responses. Revisions reuse the previous answer and its citations. Search uses the planner’s standalone question when it resolves a follow-up, then applies the document lookup, summary, comparison, or count rules.
-- Planning shares the answer’s provider request budget. If the planner fails to produce a valid result, the app falls back to its rules.
-- A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.
-- If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
-- Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. Weak matches can skip the document answer draft.
-- A streamed LLM call drafts the answer from passages marked as untrusted evidence. The **grounding guard** checks the response. When evidence is weak or missing, the app can retry search once with up to two alternate phrasings and wider coverage. If the draft fails verification, the server can check a verbatim excerpt against its cited page.
-
-**The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
-- sentences without a valid citation (only a short "not mentioned" note may stand alone);
-- numbers that are not in the cited passage, unless derived exactly: a total equal to the sum of the listed figures, a count equal to the listed cited items (only for count questions), a difference of two stated figures, a duration equal to a date range in the cited passage ("Jan 2023 – Present" → 3 years 11 months);
-- sentences that a local NLI model finds contradicted by their source.
-If some statements are removed, the answer says so. When a question requires document evidence and no answer survives the checks, the app shows the closest passages when available.
+**Ask.** The LLM is the brain (`backend/src/chat/agent.ts`). It gets the whole recent conversation, the list of documents and the message, and decides what to do:
+- ordinary conversation, general questions, or "make it shorter" → it answers directly;
+- a question about the documents → it calls `search_documents` (hybrid vector + keyword search with a local reranker), possibly several times with different wording;
+- a summary or overview → it calls `read_document`, which reads the document in order (sampled across long documents, with a coverage note);
+- "what have I uploaded?" → `list_documents`.
+It then writes a natural answer in the requested shape (short, detailed, table, bullets), citing passages as `[n]`; the sources panel shows file, section, page and excerpt. When the documents don't cover something it says so and suggests related topics. The UI shows what the assistant is doing ("Searching documents…") and streams the answer.
 
 **Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
@@ -56,7 +49,7 @@ If some statements are removed, the answer says so. When a question requires doc
 | Conversation planning and rule-based search routing | Uses recent context for follow-ups, while keeping document answers grounded | One bounded planning call for messages outside the fast path |
 | Verify the full answer before display | The guard checks all claims and citations together | The app shows a progress indicator until the check finishes |
 | Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
-| Local reranker and NLI verifier (ONNX, CPU) | No API cost or quota, no document text leaves the machine for them | A one-time model download (roughly 100 MB) and some CPU time per question |
+| Local reranker (ONNX, CPU) | No API cost or quota, no document text leaves the machine for it | A one-time model download and some CPU time per search |
 | Gemini for embeddings and answers (Claude optional for answers) | Free tier is enough to try the app | Document text is sent to Google (see Privacy); free-tier daily limits |
 | Local run, no deployment | A hosted backend would cost money for a take-home | Reviewers run it themselves |
 
@@ -85,7 +78,7 @@ With question generation removed, the six-document retrieval eval (December 2026
 
 ## Biggest risks
 
-1. **A wrong answer that passes the guard.** The guard checks citations and numbers, and the verifier catches contradictions, but a sentence can cite a real passage and still misread it (wrong person, wrong year, wrong condition). The citation is always shown so the reader can check.
+1. **A wrong detail in a natural answer.** The model writes freely from what its tools returned; a sentence can cite a real passage and still misread it (wrong person, wrong year, wrong condition). The citation is always shown so the reader can check, and figures missing from the cited passages are logged.
 2. **Untrusted documents.** Document text is passed as evidence, never as instructions, and answers render without remote images or unsafe links; a cleverly written document can still bias how the model words an answer.
 3. **Retrieval misses in large libraries.** Above 24k characters, search decides what the model sees; a fact phrased very differently from the question can be missed and the answer will be "not found" (`npm run eval:retrieval` with `WHOLE_CONTEXT_MAX_CHARS=0`, December 2026: 98% recall on 54 answerable questions over the six sample documents; the one miss is a paraphrase).
 4. **Third-party AI.** Gemini receives chunk text for embeddings at upload. The answer provider receives evidence passages when generating an answer. Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
@@ -96,7 +89,7 @@ With question generation removed, the six-document retrieval eval (December 2026
 ## Project map
 
 - `backend/src/ingest` — extraction, chunking, embedding, durable queue.
-- `backend/src/chat` — intent routing, retrieval, reranker, grounding guard, verifier.
+- `backend/src/chat` — the agent (`agent.ts`), retrieval and reranker.
 - `backend/src/routes` — auth, documents, chat (JSON and streaming).
 - `frontend/src` — Next.js app: library, chat with citations and source inspector.
 - `eval/` — question set and retrieval eval. `samples/` — test documents.

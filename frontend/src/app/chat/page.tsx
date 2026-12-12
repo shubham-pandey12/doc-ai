@@ -68,7 +68,7 @@ const THINKING_LINES = [
   'Almost there…',
 ];
 
-function RetrievalThinkingCard() {
+function RetrievalThinkingCard({ label }: { label?: string | null }) {
   const [lineIdx, setLineIdx] = useState(0);
 
   useEffect(() => {
@@ -103,14 +103,14 @@ function RetrievalThinkingCard() {
         </span>
         <AnimatePresence mode="wait">
           <motion.span
-            key={lineIdx}
+            key={label ?? lineIdx}
             initial={{ opacity: 0, y: 4 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -4 }}
             transition={{ duration: 0.2 }}
             className="text-[14px] text-[var(--text-primary)]"
           >
-            {THINKING_LINES[lineIdx]}
+            {label ?? THINKING_LINES[lineIdx]}
           </motion.span>
         </AnimatePresence>
       </div>
@@ -133,6 +133,8 @@ function ChatWorkspaceInner() {
   const [initialLoading, setInitialLoading] = useState(true);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<string | null>(null);
+  const [draft, setDraft] = useState('');
   const [clearing, setClearing] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [error, setError] = useState('');
@@ -320,7 +322,15 @@ function ChatWorkspaceInner() {
         body.documentIds = selectedDocIds;
       }
 
-      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body);
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, undefined, (event, data) => {
+        if (event === 'status') {
+          setLiveStatus(typeof data.label === 'string' ? data.label : null);
+          setDraft('');
+        } else if (typeof data.text === 'string') {
+          const text = data.text;
+          setDraft((prev) => prev + text);
+        }
+      });
 
       setMessages((prev) => [...prev, res.message]);
       if (res.message.sources.length > 0) {
@@ -335,6 +345,8 @@ function ChatWorkspaceInner() {
       setInput(trimmed);
     } finally {
       setSending(false);
+      setLiveStatus(null);
+      setDraft('');
     }
   }
 
@@ -745,7 +757,17 @@ function ChatWorkspaceInner() {
             )}
 
             <AnimatePresence>
-              {sending && <RetrievalThinkingCard />}
+              {sending && !draft && <RetrievalThinkingCard label={liveStatus} />}
+              {sending && draft && (
+                <motion.div key="draft" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="flex justify-start">
+                  <div
+                    aria-live="polite"
+                    className="max-w-[85%] whitespace-pre-wrap rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-5 py-4 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-xs"
+                  >
+                    {draft.replace(/\s*\[\d+(?:\s*[,;]\s*\d+)*\]/g, '')}
+                  </div>
+                </motion.div>
+              )}
             </AnimatePresence>
 
             <div ref={bottomRef} />

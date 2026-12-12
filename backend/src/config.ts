@@ -39,12 +39,7 @@ const envSchema = z.object({
   /** Local cross-encoder reranker (no API calls). 'off' falls back to fused search order. */
   RERANKER: z.enum(['local', 'off']).optional().default('local'),
   RERANKER_MODEL: z.string().optional().default('Xenova/ms-marco-MiniLM-L-6-v2'),
-  /** Local claim verifier (NLI): removes answer sentences their cited passage contradicts. */
-  VERIFIER: z.enum(['local', 'off']).optional().default('local'),
-  VERIFIER_MODEL: z.string().optional().default('Xenova/nli-deberta-v3-xsmall'),
-  /** Contradiction probability at which a sentence is removed (contradictions measured 0.80-1.00, correct claims <= 0.26; 0.9 so paraphrases are never removed). */
-  CONTRADICTION_THRESHOLD: z.coerce.number().min(0.5).max(1).default(0.9),
-  /** CPU threads for the reranker and verifier. Measured on 22 cores: 4 is fastest and steadiest. */
+  /** CPU threads for the reranker. Measured on 22 cores: 4 is fastest and steadiest. */
   RERANKER_THREADS: z.coerce.number().int().min(1).max(64).default(4),
   /**
    * Best reranker score below which the documents count as unrelated (together with MIN_SCORE).

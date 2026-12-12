@@ -249,8 +249,3 @@ export function classifyIntent(question: string, filenames: string[] = [], selec
   return { kind: 'lookup', ...references };
 }
 
-export function chatReply(question: string): string {
-  if (CHECK_IN.test(question)) return 'I’m here and ready to help. What would you like to look up in your documents?';
-  if (/^(?:thanks?|thx|ty|cheers)\b/i.test(question)) return 'You’re welcome!';
-  return 'Hi! Ask me about your documents or follow up on something we’ve already discussed.';
-}

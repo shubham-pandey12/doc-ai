@@ -302,21 +302,54 @@ async function* streamFake(input: GenerateTextInput, signal: AbortSignal): Async
   // Test double: answers with the passage line that shares the most words with the question,
   // cited with that passage's number (a table's first line is its header row, never an answer).
   const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
-  if (input.prompt.startsWith('<conversation_plan>')) {
+  if (input.system.startsWith('You are a friendly, helpful assistant')) {
+    // Agent test double: behaves like a model that reads the question and picks a tool.
     if (input.budget) input.budget.remaining--;
-    if (/^(?:okay understood|makes sense|got it thanks|alright cool|hmm interesting|that.s interesting)\b/i.test(question)) yield '{"action":"reply","reply":"acknowledge"}';
-    else if (/^that.s (?:wrong|not what I asked)/i.test(question)) yield '{"action":"reply","reply":"correction"}';
-    else if (/^and for sick leave/i.test(question)) yield '{"action":"search","query":"What is the sick leave policy?"}';
-    else if (/^no, i meant the travel policy/i.test(question)) yield '{"action":"search","query":"What is the travel policy?"}';
-    else if (/^(?:(?:okay understood, )?explain (?:in simple and easy way|that in simpler words)|summari[sz]e them)$/i.test(question)) yield '{"action":"revise"}';
-    else yield '{"action":"search"}';
-    return;
+    const unescape = (t: string) => t.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    const q = unescape(question).trim();
+    const results = [...input.prompt.matchAll(/<tool_result>\n([\s\S]*?)\n<\/tool_result>/g)].map((m) => m[1]!);
+    const lastCall = [...input.prompt.matchAll(/<tool_call>([\s\S]*?)<\/tool_call>/g)].at(-1)?.[1] ?? '';
+    const say = async function* (text: string) {
+      for (const word of text.split(/(?<= )/)) {
+        if (signal.aborted) throw abortError(signal);
+        await new Promise((r) => setTimeout(r, 2));
+        yield word;
+      }
+    };
+    const files = [...input.prompt.matchAll(/^- (.+?) \(ready(?:, selected)?\)$/gm)].map((m) => unescape(m[1]!));
+    if (/^(?:hi|hello|hey|thanks?(?: you)?|good (?:morning|evening)|how are you\??)[\s!.?]*$/i.test(q)) {
+      yield* say("Hello! I'm ready to help with your documents: ask me anything about them, or ask for a summary.");
+      return;
+    }
+    if (/^(?:explain (?:in simple and easy way|that in simpler words)|summari[sz]e them|make it shorter)$/i.test(q)) {
+      const prior = [...input.prompt.matchAll(/<assistant>([\s\S]*?)<\/assistant>/g)].map((m) => m[1]!).filter((t) => /\[\d+\]/.test(t)).at(-1);
+      const ref = /<previous_answer_sources[^>]*>[\s\S]*?<passage id="(\d+)"/.exec(input.prompt)?.[1];
+      if (prior && ref) {
+        yield* say(`${unescape(prior).replace(/\s*\[\d+\]\.?\s*$/, '').replace(/\[\d+\]/g, '')} [${ref}].`);
+        return;
+      }
+    }
+    if (results.length === 0) {
+      if (/<documents count="0 ready">/.test(input.prompt)) {
+        yield* say('Upload a document so I can look that up for you.');
+      } else if (/\b(?:documents?|files?)\b.*\b(?:have|uploaded)\b|^list my files/i.test(q)) {
+        yield '<tool>{"name":"list_documents"}</tool>';
+      } else if (/\b(?:summar|overview)/i.test(q)) {
+        const named = files.find((f) => q.toLowerCase().includes(f.toLowerCase().replace(/\.[a-z]+$/, '').split(/[-_ ]/).pop()!)) ?? files[0] ?? '';
+        yield `<tool>${JSON.stringify({ name: 'read_document', document: named })}</tool>`;
+      } else {
+        yield `<tool>${JSON.stringify({ name: 'search_documents', query: q })}</tool>`;
+      }
+      return;
+    }
+    if (lastCall.includes('list_documents')) {
+      yield* say(`Here are your documents:\n\n${results.at(-1)}`);
+      return;
+    }
   }
-  const revision = input.prompt.includes('<task>Revise the immediately preceding assistant answer');
-  const priorAnswer = revision ? /^Assistant: (.+)$/m.exec(input.prompt)?.[1] : undefined;
   const common = new Set(['the', 'for', 'and', 'what', 'is', 'are', 'how', 'much', 'many', 'of', 'in', 'to', 'do', 'does', 'get']);
   const words = (t: string) => new Set((t.toLowerCase().match(/[a-z0-9$,]{2,}/g) ?? []).filter((w) => !common.has(w)));
-  const q = words(priorAnswer ?? question);
+  const q = words(question);
   const candidates: { l: string; id: string; w: Set<string> }[] = [];
   for (const m of input.prompt.matchAll(/<passage id="(\d+)"([^>]*)>\n([\s\S]*?)\n<\/passage>/g)) {
     const lines = /type="table"/.test(m[2]!) ? m[3]!.split('\n').slice(1) : m[3]!.split('\n');

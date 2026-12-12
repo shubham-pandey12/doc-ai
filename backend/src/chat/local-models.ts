@@ -3,8 +3,8 @@ import { config } from '../config.js';
 import { DATA_DIR } from '../db.js';
 
 /**
- * Loads and runs small local cross-encoder models (ONNX, 8-bit, CPU) for the reranker and the
- * claim verifier: (text A, text B) pair → one row of logits per pair.
+ * Loads and runs small local cross-encoder models (ONNX, 8-bit, CPU), used by the reranker:
+ * (text A, text B) pair → one row of logits per pair.
  *
  * Models load lazily, once, in the background (warm-up at startup). A load failure (offline first
  * run, unsupported platform) is logged and retried after a cool-down; callers fall back to working
@@ -134,10 +134,3 @@ export class LocalPairModel {
     }
   }
 }
-
-export const softmax = (row: number[]): number[] => {
-  const max = Math.max(...row);
-  const exp = row.map((x) => Math.exp(x - max));
-  const sum = exp.reduce((a, b) => a + b, 0);
-  return exp.map((x) => x / sum);
-};

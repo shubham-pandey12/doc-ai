@@ -110,10 +110,8 @@ class Client {
 
 it('uses embeddings for uploads and calls the generation endpoint only for a question', async (t) => {
   const generationRequests: string[] = [];
-  const plannerInputs: string[] = [];
   const answerInputs: string[] = [];
   const summaryInputs: { page: number; text: string }[][] = [];
-  let plannerUnavailable = false;
   let embedded = 0;
   const provider = createServer(async (req, res) => {
     let body = '';
@@ -125,42 +123,38 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ embeddings: requests.map(() => ({ values: Array(1536).fill(1) })) }));
     } else if (endpoint.endsWith(':streamGenerateContent')) {
-      let text = 'The escalation contact is Avery [1].';
       const { contents } = JSON.parse(body) as { contents: { parts: { text: string }[] }[] };
       const prompt = contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
-      const question = /<question>(.*?)<\/question>/s.exec(prompt)?.[1];
-      if (prompt.startsWith('<conversation_plan>')) {
-        plannerInputs.push(prompt);
-        if (plannerUnavailable) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
-        const plans: Record<string, object> = {
-          'okay understood': { action: 'reply', reply: 'acknowledge' },
-          'makes sense': { action: 'reply', reply: 'acknowledge' },
-          'got it thanks': { action: 'reply', reply: 'thanks' },
-          'alright cool': { action: 'reply', reply: 'acknowledge' },
-          "that's not what I asked": { action: 'reply', reply: 'correction' },
-          'and for sick leave?': { action: 'search', query: 'What is the sick leave policy?' },
-          'no, I meant the travel policy': { action: 'search', query: 'What is the travel policy?' },
-          'explain that in simpler words': { action: 'revise' },
-        };
-        text = JSON.stringify(plans[question ?? ''] ?? { action: 'search' });
-      } else {
-        generationRequests.push(endpoint);
-        answerInputs.push(prompt);
-        if (prompt.includes('Revise the immediately preceding assistant answer')) {
-          text = 'You get 10 days of sick leave a year [1].';
-        } else if (prompt.includes('<task>')) {
-          const passages = [...prompt.matchAll(/<passage id="(\d+)"[^>]* page="(\d+)"[^>]*>\n([\s\S]*?)\n<\/passage>/g)];
-          summaryInputs.push(passages.map((p) => ({ page: Number(p[2]), text: p[3]! })));
-          // The stub can return a fact only if the request supplied its original cited passage.
-          text = summaryFacts.flatMap((fact) => {
-            const source = passages.find((p) => p[3]!.includes(fact));
-            return source ? [`${fact.slice(0, -1)} [${source[1]}].`] : [];
-          }).join('\n\n') || "I couldn't find this in your documents.";
-        } else if (question === 'What is the sick leave policy?') text = 'Sick leave is 10 days a year [1].';
-        else if (question === 'What is the travel policy?') text = 'Travel meals require itemized receipts [1].';
-        else if (question === 'How much annual leave is available?') text = 'Annual leave is 18 days a year [1].';
-        else if (question === 'Who is the satellite operator?') text = "I couldn't find this in your documents.";
-      }
+      const question = /<question>(.*?)<\/question>/s.exec(prompt)?.[1] ?? '';
+      generationRequests.push(endpoint);
+      answerInputs.push(prompt);
+      const searched = prompt.includes('<tool_result>');
+      const passages = [...prompt.matchAll(/<passage id="(\d+)"[^>]* page="(\d+)"[^>]*>\n([\s\S]*?)\n<\/passage>/g)];
+      const cite = (needle: string) => passages.find((p) => p[3]!.includes(needle))?.[1];
+      const tool = (call: object) => `<tool>${JSON.stringify(call)}</tool>`;
+      let text: string;
+      if (['hi', 'thanks', 'okay understood', 'makes sense'].includes(question)) {
+        text = 'Glad to help. Ask me anything about your documents.';
+      } else if (question === 'explain that in simpler words') {
+        const n = /<previous_answer_sources[^>]*>\n<passage id="(\d+)"/.exec(prompt)?.[1];
+        text = `You get 10 days of sick leave a year [${n}].`;
+      } else if (!searched) {
+        if (/^Summari[sz]e/.test(question)) {
+          text = tool({ name: 'read_document', document: /^- (.+?) \(ready, selected\)$/m.exec(prompt)?.[1] });
+        } else {
+          text = tool({ name: 'search_documents', query: question === 'and for sick leave?' ? 'sick leave policy' : question });
+        }
+      } else if (/^Summari[sz]e/.test(question)) {
+        summaryInputs.push(passages.map((p) => ({ page: Number(p[2]), text: p[3]! })));
+        // The stub can return a fact only if the request supplied its original cited passage.
+        text = summaryFacts.flatMap((fact) => {
+          const n = cite(fact);
+          return n ? [`${fact.slice(0, -1)} [${n}].`] : [];
+        }).join('\n\n') || 'The document does not say.';
+      } else if (question === 'and for sick leave?') text = `Sick leave is 10 days a year [${cite('Sick leave')}].`;
+      else if (question === 'How much annual leave is available?') text = `Annual leave is 18 days a year [${cite('Annual leave')}].`;
+      else if (question === 'Who is the satellite operator?') text = "Your documents don't mention a satellite operator; they cover leave and travel.";
+      else text = `The escalation contact is Avery [${cite('Avery') ?? 1}].`;
       const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
       res.setHeader('content-type', 'text/event-stream');
       res.end(`data: ${JSON.stringify(data)}\n\n`);
@@ -218,24 +212,24 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   assert.equal(docs.length, 1);
   assert.ok(embedded > 0);
   assert.deepEqual(generationRequests, []);
-  assert.deepEqual(plannerInputs, []);
 
   const answer = await client.ask('Who is the escalation contact?');
   assert.equal(answer.status, 200);
   assert.match(answer.body.message.content, /escalation contact is Avery/);
   assert.equal(answer.body.message.sources[0].filename, 'operations.txt');
-  assert.equal(generationRequests.length, 1);
+  assert.equal(generationRequests.length, 2, 'one call to choose a search, one to answer');
   assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
 
   await t.test('summarizes a long PDF from start to finish with the three exact source pages', async () => {
     const uploaded = await client.upload('operations-review.pdf', await makeLongSummaryPdf());
     assert.equal(uploaded.status, 201);
     await client.waitReady();
+    const before = generationRequests.length;
     const result = await client.ask('Summarize the operations-review.pdf', [uploaded.body.document.id]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
     const { message } = result.body;
     assert.equal(message.notFound, false);
-    assert.equal(generationRequests.length, 2, 'one generation call for the whole summary');
+    assert.equal(generationRequests.length, before + 2, 'read the document, then one call for the whole summary');
     assert.deepEqual([...new Set(summaryInputs[0]?.map((p) => p.page))], Array.from({ length: 13 }, (_, i) => i + 1));
     assert.ok(summaryInputs[0]!.reduce((n, p) => n + p.text.length, 0) > 24_000, 'exercises a document beyond the normal lookup budget');
     assert.deepEqual(message.sources.map((s: { page: number }) => s.page), [1, 7, 13]);
@@ -270,7 +264,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
     assert.equal(history.messages.find((m: { id: string }) => m.id === message.id)?.content, message.content);
   });
 
-  await t.test('interprets chat, corrections, revisions and follow-ups before document lookup', async () => {
+  await t.test('understands conversation, follow-ups and revisions', async () => {
     const uploaded = await client.upload('topic-policy.txt', Buffer.from(
       'Annual leave is 18 days a year.\nSick leave is 10 days a year.\nTravel meals require itemized receipts.',
     ));
@@ -287,69 +281,40 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
     try {
       const annual = await ask('How much annual leave is available?');
       assert.match(annual.content, /18 days/);
-      assert.equal(route(annual.id), 'search');
+      assert.equal(route(annual.id), 'agent');
       const calls = generationRequests.length;
       const embeddings = embedded;
-      const plans = plannerInputs.length;
       const lookups = retrievals();
-      for (const q of ['hi', 'thanks']) assert.equal(route((await ask(q)).id), 'reply');
-      assert.equal(plannerInputs.length, plans, 'obvious small talk skips the planner');
-      for (const q of ['okay understood', 'makes sense', 'got it thanks', 'alright cool', "that's not what I asked"]) {
+      for (const q of ['hi', 'thanks', 'okay understood', 'makes sense']) {
         const message = await ask(q);
-        assert.equal(route(message.id), 'reply', q);
-        assert.equal(message.notFound, false);
+        assert.match(message.content, /Glad to help/, q);
         assert.deepEqual(message.sources, []);
-        assert.equal(message.closestMatches, undefined);
-        assert.equal(message.followUps, undefined);
-        if (q.includes('not what I asked')) assert.match(message.content, /search again/);
       }
-      assert.equal(plannerInputs.length, plans + 5);
+      assert.equal(generationRequests.length, calls + 4, 'conversation is one model call, without a search');
       const streamedReply = await client.askStream('makes sense', undefined, undefined, scope);
-      assert.deepEqual(streamedReply.events.map(({ event }) => event), ['delta', 'final']);
-      assert.equal(route(streamedReply.events[1]!.data.message.id), 'reply');
-      assert.equal(generationRequests.length, calls);
+      assert.deepEqual([...new Set(streamedReply.events.map(({ event }) => event))], ['delta', 'final']);
       assert.equal(embedded, embeddings);
       assert.equal(retrievals(), lookups);
 
       const sick = await ask('and for sick leave?');
-      assert.equal(route(sick.id), 'search');
       assert.match(sick.content, /10 days/);
       assert.equal(retrievals(), lookups + 1);
-      assert.match(answerInputs.at(-1)!, /<question>What is the sick leave policy\?<\/question>/);
-      for (const prompt of [plannerInputs.at(-1)!, answerInputs.at(-1)!]) {
-        assert.match(prompt, /Annual leave is 18 days/);
-        assert.doesNotMatch(prompt, /okay understood|got it thanks|search again/);
-      }
+      assert.match(answerInputs.at(-1)!, /Annual leave is 18 days/, 'the model sees the conversation');
 
       const beforeRevision = embedded;
       const revised = await client.askStream('explain that in simpler words', undefined, undefined, scope);
       assert.equal(revised.status, 200);
       assert.ok(revised.events.some((e) => e.event === 'delta'));
       const message = revised.events.at(-1)!.data.message;
-      assert.equal(route(message.id), 'revise');
       assert.match(message.content, /10 days of sick leave/);
-      assert.deepEqual(message.sources, sick.sources);
+      assert.deepEqual(message.sources.map((s: { excerpt: string }) => s.excerpt), sick.sources.map((s: { excerpt: string }) => s.excerpt));
       assert.equal(embedded, beforeRevision);
-      assert.equal(retrievals(), lookups + 1);
-      assert.match(answerInputs.at(-1)!, /Revise the immediately preceding assistant answer/);
+      assert.equal(retrievals(), lookups + 1, 'a revision reuses the cited passages without searching');
 
-      const correction = await ask('no, I meant the travel policy');
-      assert.equal(route(correction.id), 'search');
-      assert.match(correction.content, /itemized receipts/);
       const missing = await ask('Who is the satellite operator?');
-      assert.equal(route(missing.id), 'search');
-      assert.equal(missing.notFound, true);
-      assert.ok(missing.closestMatches?.length);
-
-      plannerUnavailable = true;
-      const beforeFallback = generationRequests.length;
-      assert.equal(route((await ask('okay understood')).id), 'reply');
-      assert.equal(generationRequests.length, beforeFallback);
-      const fallback = await ask('How much annual leave is available?');
-      assert.equal(route(fallback.id), 'search');
-      assert.match(fallback.content, /18 days/);
+      assert.match(missing.content, /don't mention a satellite operator/);
+      assert.deepEqual(missing.sources, []);
     } finally {
-      plannerUnavailable = false;
       storage.close();
     }
   });
@@ -358,9 +323,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
 it('survives provider failures without burning quota: keyword fallback and a per-question call cap', async (t) => {
   let embedDown = false;
   let generationDown = false;
-  let forceRecovery = false;
   let sickPolicy = false;
-  let rewriteUnavailable = false;
   const generationRequests: string[] = [];
   const provider = createServer(async (req, res) => {
     let body = '';
@@ -376,27 +339,19 @@ it('survives provider failures without burning quota: keyword fallback and a per
       if (generationDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
       const prompt = (JSON.parse(body) as { contents: { parts: { text: string }[] }[] })
         .contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
-      const rewriting = prompt.includes('<search_rewrite>');
-      if (rewriting && rewriteUnavailable) {
-        return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
-      }
+      const question = /<question>(.*?)<\/question>/s.exec(prompt)?.[1] ?? '';
+      const searches = (prompt.match(/<tool_call>/g) ?? []).length;
       const sickSource = [...prompt.matchAll(/<passage id="(\d+)"[^>]* page="2"[^>]*>\n([\s\S]*?)<\/passage>/g)]
         .find((match) => match[2]!.includes('Medical documentation is required after three consecutive working days.'));
-      const text = prompt.startsWith('<conversation_plan>')
-        ? '{"action":"search"}'
-        : rewriting
-        ? JSON.stringify({ queries: sickPolicy ? ['medical documentation for sick leave', 'proof of illness and consecutive working days'] : ['escalation contact'] })
+      const tool = (query: string) => `<tool>${JSON.stringify({ name: 'search_documents', query })}</tool>`;
+      const text = searches === 0
+        ? tool(question.replace(/&#39;|&apos;/g, "'"))
         : sickPolicy
           ? sickSource
             ? `Medical documentation is required after three consecutive working days [${sickSource[1]}].`
-            : "I couldn't find this in your documents."
-        : forceRecovery
-        ? generationRequests.length === 2
-          ? 'The escalation contact is Morgan and the response time is 999 minutes [1].'
-          : prompt.includes('The escalation contact is Avery.')
-            ? JSON.stringify({ excerpts: [{ passage: 1, quote: 'The escalation contact is Avery.' }] })
-            : JSON.stringify({ excerpts: [] })
-        : 'The escalation contact is Avery [1].';
+            // Like a real model: nothing useful came back, so search again in the documents' words.
+            : searches < 2 ? tool('medical documentation sick leave consecutive working days') : "The documents don't say."
+          : 'The escalation contact is Avery [1].';
       const data = { candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }] };
       res.setHeader('content-type', 'text/event-stream');
       res.end(`data: ${JSON.stringify(data)}\n\n`);
@@ -461,17 +416,6 @@ it('survives provider failures without burning quota: keyword fallback and a per
   assert.match(log, /\[retrieve\] embeddings unavailable/);
 
   embedDown = false;
-  forceRecovery = true;
-  generationRequests.length = 0;
-  const recovered = await client.ask('Who should I get in touch with for escalation?');
-  assert.equal(recovered.status, 200, JSON.stringify(recovered.body));
-  assert.equal(recovered.body.message.notFound, false);
-  assert.match(recovered.body.message.content, /Avery.*\[1\]/);
-  assert.doesNotMatch(recovered.body.message.content, /Morgan/);
-  assert.equal(recovered.body.message.sources[0].filename, 'operations.txt');
-  assert.equal(generationRequests.length, 3, 'planner, grounded draft, and excerpt recovery share the request budget');
-  assert.match(log, /"recovery":true/);
-  assert.match(log, /recovered a cited source excerpt/);
 
   // An uploaded PDF uses different language from the question and the embedding service is down.
   const handbook = await PDFDocument.create();
@@ -485,7 +429,6 @@ it('survives provider failures without burning quota: keyword fallback and a per
   await client.waitReady();
   embedDown = true;
   sickPolicy = true;
-  forceRecovery = false;
   generationRequests.length = 0;
   const paraphrase = await client.ask("When do I need to provide a doctor's certificate?");
   assert.equal(paraphrase.status, 200);
@@ -493,30 +436,7 @@ it('survives provider failures without burning quota: keyword fallback and a per
   assert.match(paraphrase.body.message.content, /three consecutive working days/);
   assert.ok(paraphrase.body.message.sources.some((s: { filename: string; page: number }) =>
     s.filename === 'employee_handbook_v1.pdf' && s.page === 2));
-  assert.equal(generationRequests.length, 3, 'one plan, one rewrite and one grounded answer');
-  assert.match(log, /"rewrittenQueries":2/);
-
-  const ambiguous = await client.ask("When do I need a doctor's certificate under V1?");
-  assert.match(ambiguous.body.message.content, /Which document does/);
-  assert.equal(generationRequests.length, 4, 'clarification uses the planner without drafting an answer');
-  const scoped = await client.ask("When do I need a doctor's certificate under V1?", [uploaded.body.document.id]);
-  assert.equal(scoped.body.message.notFound, false);
-  assert.ok(scoped.body.message.sources.some((s: { filename: string; page: number }) =>
-    s.filename === 'employee_handbook_v1.pdf' && s.page === 2));
-  const beforeScopeMismatch = generationRequests.length;
-  const incompleteSelection = await client.ask('Compare employee_handbook_v1.pdf and Travel Policy V1.', [uploaded.body.document.id]);
-  assert.equal(incompleteSelection.status, 200);
-  assert.match(incompleteSelection.body.message.content, /outside the current selection/);
-  assert.deepEqual(incompleteSelection.body.message.sources, []);
-  assert.equal(generationRequests.length, beforeScopeMismatch + 1, 'a scope conflict uses the planner without drafting an answer');
-
-  rewriteUnavailable = true;
-  generationRequests.length = 0;
-  const unavailable = await client.ask("When do I need a clinician's letter?");
-  assert.equal(unavailable.status, 200);
-  assert.equal(unavailable.body.message.notFound, true);
-  assert.equal(generationRequests.length, 2, 'planning and a failed rewrite do not exhaust provider retries');
-  rewriteUnavailable = false;
+  assert.equal(generationRequests.length, 3, 'search, search again with other words, answer');
   sickPolicy = false;
   embedDown = false;
 
@@ -524,11 +444,9 @@ it('survives provider failures without burning quota: keyword fallback and a per
   generationDown = true;
   generationRequests.length = 0;
   const failed = await client.ask('What is the escalation contact called?');
-  // One failed planner request leaves two attempts for document generation.
   assert.equal(generationRequests.length, 3, `made ${generationRequests.length} generation requests`);
   assert.ok(!generationRequests.some((e) => e.includes('test-fallback-b')));
   assert.equal(failed.status, 503, JSON.stringify(failed.body));
-  assert.match(log, /request cap reached \(3\)/);
   assert.match(log, /\[usage\] test-chat answer: \d+ today/);
   assert.match(log, /\[usage\] test-embed embed: \d+ today/);
 });
@@ -658,12 +576,12 @@ describe('chat API (end to end)', () => {
     assert.equal(source.excerpt.split('\n')[0], 'Asset | Location | Category');
   });
 
-  it('only answers factual questions supported by the uploaded documents', async () => {
+  it('does not cite documents for questions they do not answer', async () => {
     for (const q of ['What is React?', 'What is the capital of France?', "What is the CEO's salary?"]) {
       const r = await alice.ask(q);
       assert.equal(r.status, 200);
-      assert.equal(r.body.message.notFound, true, q);
-      assert.equal(r.body.message.sources.length, 0);
+      assert.equal(r.body.message.sources.length, 0, q);
+      assert.equal(r.body.message.closestMatches, undefined);
     }
   });
 
@@ -755,7 +673,7 @@ describe('chat API (end to end)', () => {
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-policy.pdf');
   });
 
-  it('suggests grounded follow-up questions, kept with the answer and gone with its document', async () => {
+  it('removes an answer from history when its document is deleted', async () => {
     const doc = Buffer.from(
       'Leave Handbook\nEmployees get 18 days of annual leave each year.\nCan unused annual leave be carried forward?\n' +
         'Unused annual leave can be carried forward to the next year.\nWhat is the vesting schedule for stock options?\n',
@@ -766,12 +684,8 @@ describe('chat API (end to end)', () => {
     const r = await alice.ask('How many days of annual leave do employees get each year?');
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.match(r.body.message.content, /18 days/);
-    assert.doesNotMatch(r.body.message.content, /Follow-up questions/, 'suggestions are not part of the answer text');
-    assert.doesNotMatch(r.body.message.content, /may not include every item/, 'a stated figure needs no completeness note');
-    assert.deepEqual(r.body.message.followUps, ['Can unused annual leave be carried forward?']);
     const hist = await alice.json('GET', '/api/chat/history');
-    const saved = hist.body.messages.find((m: { id: string }) => m.id === r.body.message.id);
-    assert.deepEqual(saved.followUps, r.body.message.followUps);
+    assert.ok(hist.body.messages.some((m: { id: string }) => m.id === r.body.message.id));
 
     assert.equal((await alice.json('DELETE', `/api/documents/${up.body.document.id}`)).status, 200);
     const after = await alice.json('GET', '/api/chat/history');
@@ -962,18 +876,18 @@ describe('chat API (end to end)', () => {
     await deletion;
     assert.equal(r.events.at(-1)!.event, 'error');
     assert.equal(r.events.at(-1)!.data.code, 'stale_sources');
-    assert.match(r.events.at(-1)!.data.error, /history changed/);
+    assert.match(r.events.at(-1)!.data.error, /history changed|deleted or replaced/);
   });
 
-  it('answers greetings and library questions without search or an LLM call', async () => {
+  it('answers greetings directly and library questions from the document list', async () => {
     const hi = await alice.ask('hello');
     assert.equal(hi.status, 200);
     assert.equal(hi.body.message.notFound, false);
     assert.equal(hi.body.message.sources.length, 0);
     const lib = await alice.ask('What documents do I have?');
-    assert.match(lib.body.message.content, /^- \*\*sample-policy\.pdf\*\* \(\d+ pages?\) — ready$/mu);
-    assert.match(lib.body.message.content, /^- \*\*sample-notes\.txt\*\* \(\d+ pages?\) — ready$/mu);
-    assert.match(serverLog, /llm=0, notFound=false, sources=0, intent=meta/);
+    assert.match(lib.body.message.content, /sample-policy\.pdf \(\d+ pages?\): ready/);
+    assert.match(lib.body.message.content, /sample-notes\.txt \(\d+ pages?\): ready/);
+    assert.match(serverLog, /tools=list_documents/);
     // Bob's library is his own.
     assert.doesNotMatch((await bob.ask('list my files')).body.message.content, /sample-policy/);
   });
@@ -983,13 +897,12 @@ describe('chat API (end to end)', () => {
     assert.equal(r.status, 200);
     assert.equal(r.body.message.notFound, false);
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-notes.txt');
-    assert.match(serverLog, /intent=wholedoc/);
+    assert.match(serverLog, /tools=read_document/);
   });
 
   it('reports the local models in the health check', async () => {
     const health = await (await fetch(`${API}/api/health`)).json();
     assert.equal(health.reranker.ready, true);
-    assert.equal(health.verifier.enabled, true);
   });
 
   it('rejects unsupported and disguised files', async () => {

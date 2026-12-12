@@ -7,7 +7,6 @@ import { errorHandler } from './errors.js';
 import { seedDevAdmin } from './devAdmin.js';
 import { startWorker } from './ingest/worker.js';
 import { rerankerStatus, warmUpReranker } from './chat/reranker.js';
-import { verifierStatus, warmUpVerifier } from './chat/verifier.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
@@ -16,7 +15,6 @@ seedDevAdmin();
 startWorker();
 // Load the local reranker in the background so the first question doesn't wait for it.
 warmUpReranker();
-warmUpVerifier();
 
 const app = express();
 
@@ -58,19 +56,18 @@ app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
     db.prepare('SELECT 1').get();
     const reranker = rerankerStatus();
-    const verifier = verifierStatus();
     const missingKeys = missingAiKeys();
     // setup_needed: no AI key · starting: local models loading · degraded: a local model failed
     // (answers still work, less well) · ready.
     const status =
       missingKeys.length > 0
         ? 'setup_needed'
-        : [reranker, verifier].some((m) => m.state === 'failed')
+        : [reranker].some((m) => m.state === 'failed')
           ? 'degraded'
-          : [reranker, verifier].some((m) => m.state === 'loading')
+          : [reranker].some((m) => m.state === 'loading')
             ? 'starting'
             : 'ready';
-    res.json({ ok: true, status, db: true, ai: aiStatus, reranker, verifier, missingKeys });
+    res.json({ ok: true, status, db: true, ai: aiStatus, reranker, missingKeys });
   } catch (err) {
     next(err);
   }

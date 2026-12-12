@@ -62,7 +62,13 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
  * arrive as an `error` event. Both reject with ApiError. A stream that ends without `final`
  * (connection dropped) also rejects, so the caller never shows a half answer as complete.
  */
-export async function apiStream<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+export async function apiStream<T>(
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+  /** Progress while the answer is written: `status` (tool activity) and `delta` (answer text). */
+  onEvent?: (event: 'status' | 'delta', data: Record<string, unknown>) => void,
+): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, {
@@ -107,7 +113,12 @@ export async function apiStream<T>(path: string, body: unknown, signal?: AbortSi
           if (line.startsWith('event:')) event = line.slice(6).trim();
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
         }
-        if (dataLines.length === 0 || (event !== 'final' && event !== 'error')) continue;
+        if (dataLines.length === 0) continue;
+        if (event === 'status' || event === 'delta') {
+          onEvent?.(event, JSON.parse(dataLines.join('\n')) as Record<string, unknown>);
+          continue;
+        }
+        if (event !== 'final' && event !== 'error') continue;
         const data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
         if (event === 'final') return data as T;
         throw new ApiError(
