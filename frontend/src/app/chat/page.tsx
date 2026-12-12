@@ -135,6 +135,45 @@ function ChatWorkspaceInner() {
   const [sending, setSending] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
+  // Streamed text is revealed at a steady typing pace: the model sends ~100 characters at a time,
+  // which would otherwise appear in a few jumps. The pace speeds up when text piles up.
+  const typing = useRef({ target: '', shown: 0, frame: 0, waiters: [] as (() => void)[] });
+
+  function typeTick() {
+    const t = typing.current;
+    const remaining = t.target.length - t.shown;
+    if (remaining <= 0) {
+      t.frame = 0;
+      t.waiters.splice(0).forEach((resolve) => resolve());
+      return;
+    }
+    t.shown += Math.max(2, Math.ceil(remaining / 40));
+    setDraft(t.target.slice(0, t.shown));
+    t.frame = requestAnimationFrame(typeTick);
+  }
+
+  function typeAppend(text: string) {
+    const t = typing.current;
+    t.target += text;
+    if (!t.frame) t.frame = requestAnimationFrame(typeTick);
+  }
+
+  function typeReset() {
+    const t = typing.current;
+    if (t.frame) cancelAnimationFrame(t.frame);
+    t.target = '';
+    t.shown = 0;
+    t.frame = 0;
+    t.waiters.splice(0).forEach((resolve) => resolve());
+    setDraft('');
+  }
+
+  /** Resolves once every received character is on screen. */
+  function typeFinished(): Promise<void> {
+    const t = typing.current;
+    if (!t.frame || t.shown >= t.target.length) return Promise.resolve();
+    return new Promise((resolve) => t.waiters.push(resolve));
+  }
   const [clearing, setClearing] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [error, setError] = useState('');
@@ -236,6 +275,13 @@ function ChatWorkspaceInner() {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
 
+  // Follow the answer while it is typed, unless the user has scrolled up to read something else.
+  useEffect(() => {
+    const bottom = bottomRef.current;
+    if (!draft || !bottom) return;
+    if (bottom.getBoundingClientRect().top - window.innerHeight < 240) bottom.scrollIntoView({ block: 'end' });
+  }, [draft]);
+
   useEffect(() => {
     if (!mobileInspectorOpen) return;
     function onKey(e: globalThis.KeyboardEvent) {
@@ -325,12 +371,12 @@ function ChatWorkspaceInner() {
       const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, undefined, (event, data) => {
         if (event === 'status') {
           setLiveStatus(typeof data.label === 'string' ? data.label : null);
-          setDraft('');
+          typeReset();
         } else if (typeof data.text === 'string') {
-          const text = data.text;
-          setDraft((prev) => prev + text);
+          typeAppend(data.text);
         }
       });
+      await typeFinished();
 
       setMessages((prev) => [...prev, res.message]);
       if (res.message.sources.length > 0) {
@@ -346,7 +392,7 @@ function ChatWorkspaceInner() {
     } finally {
       setSending(false);
       setLiveStatus(null);
-      setDraft('');
+      typeReset();
     }
   }
 
@@ -759,14 +805,15 @@ function ChatWorkspaceInner() {
             <AnimatePresence>
               {sending && !draft && <RetrievalThinkingCard label={liveStatus} />}
               {sending && draft && (
-                <motion.div key="draft" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="flex justify-start">
-                  <div
-                    aria-live="polite"
-                    className="max-w-[85%] whitespace-pre-wrap rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] px-5 py-4 text-[14px] leading-relaxed text-[var(--text-primary)] shadow-xs"
-                  >
-                    {draft.replace(/\s*\[\d+(?:\s*[,;]\s*\d+)*\]/g, '')}
-                  </div>
-                </motion.div>
+                <MessageCard
+                  key="draft"
+                  message={{ id: 'draft', role: 'assistant', content: draft.replace(/\s*\[\d+(?:\s*[,;]\s*\d+)*\]?$|\s*\[\d+(?:\s*[,;]\s*\d+)*\]/g, ''), sources: [], notFound: false }}
+                  isSelectedMessage={false}
+                  activeCitation={null}
+                  onInspectCitation={() => {}}
+                  onOpenSources={() => {}}
+                  busy
+                />
               )}
             </AnimatePresence>
 
