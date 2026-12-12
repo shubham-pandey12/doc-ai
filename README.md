@@ -38,7 +38,7 @@ ViralLens Docs is a private, self-hosted document question-answering app. You up
 | **What it is** | A web app (Next.js frontend + Express API) that turns your documents into a searchable, citable knowledge base. |
 | **Who it's for** | Anyone who needs fast, trustworthy answers from policies, contracts, runbooks, reports, résumés or notes. |
 | **Supported files** | PDF (text-based), `.txt`, `.md` — up to 25 MiB each. |
-| **AI providers** | Google Gemini (embeddings + answers, required). Optionally Anthropic Claude for answers. |
+| **AI providers** | Google Gemini (embeddings + answers). Each user adds their own key in **AI settings**, or the server sets one in `.env`. Optionally Anthropic Claude for answers. |
 | **Storage** | Local only: one SQLite database plus an uploads folder under `data/`. |
 | **Accounts** | Email + password sign-up; each user sees only their own documents and history. |
 
@@ -178,7 +178,7 @@ Runs the backend with `node --watch` and the frontend with `next dev`. Run `npm 
 
 ### Non-interactive run (CI, scripts)
 
-Set `GEMINI_API_KEY` in `.env` or the environment before `npm start`; the launcher then won't prompt.
+`npm start` never prompts, so it runs unattended as is. Set `GEMINI_API_KEY` in `.env` or the environment if you want a server-wide key instead of per-user keys.
 
 ### First start notes
 
@@ -191,6 +191,10 @@ Set `GEMINI_API_KEY` in `.env` or the environment before `npm start`; the launch
 Open http://localhost:3000 and click **Get started** (or **Sign up**). Enter an email and a password (8+ characters). You're signed in and taken to your workspace. Next time use **Sign in**.
 
 If no server-wide `GEMINI_API_KEY` is set in `.env`, a banner prompts you to add your key. Click the gear icon (**AI settings**) in the navigation or header, paste your Gemini key from Google AI Studio, click **Save**, and use **Test Connection** to verify it. You can also pick which Gemini model answers your questions, or delete your saved key at any time.
+
+Your key is encrypted on the server, only the last four characters are ever shown back, and no other user can see or use it. Documents that failed because no key was set are retried automatically when you save one.
+
+![AI settings: masked Gemini key, Test Connection, model picker and key status](docs/images/10-ai-settings.png)
 
 | Landing page | Sign up |
 | --- | --- |
@@ -207,7 +211,11 @@ Try the files in [`samples/`](samples/) to get started.
 ![Document library with five sample files indexed and Ready](docs/images/03-documents.png)
 
 ### 3. Ask questions
-Open **Chat** and type a question, e.g.:
+Open **Chat**. The empty workspace shows how many documents are ready and offers starter questions; the source panel on the right fills in once an answer cites something.
+
+![Empty chat workspace with starter questions](docs/images/04-chat-empty.png)
+
+Type a question, e.g.:
 
 - *"How much is the home office stipend for new employees?"*
 - *"Summarize the on-call runbook."*
@@ -229,6 +237,10 @@ Click **5 docs** in the chat box (or **Documents** in the source panel) and unti
 Below: the document scope panel, and an off-topic question answered honestly instead of from general knowledge.
 
 ![Document scope panel and a refusal for an off-topic question](docs/images/07-scope-and-refusal.png)
+
+The same conversation in full: two budget answers grounded in the table, then a general-knowledge question the assistant declines because the answer isn't in your files.
+
+![Datadog and Figma answers with the cited table, then a refusal for "What is the capital of France?"](docs/images/07-refusal.png)
 
 ### 6. Delete documents and history
 Delete a document with the bin icon in the library. The confirmation explains exactly what goes: the file, any pending replacement, and the saved answers that used it. Your conversation is saved until you click **Clear chat**. Use the sign-out icon next to your email to end your session.
@@ -364,7 +376,7 @@ Tests use fake AI providers (`AI_FAKE=1`) and need no API keys. With the app run
 
 ## How to verify in 5 minutes
 
-Once the app is running, sign up and upload [the policy PDF](samples/sample-policy.pdf), [the budget table](samples/sample-table.pdf) and [the on-call runbook](samples/sample-runbook.txt). Wait for all three to show **Ready**, then open Chat.
+Once the app is running, sign up, save your Gemini key in **AI settings** (gear icon) unless `.env` already has one, and upload [the policy PDF](samples/sample-policy.pdf), [the budget table](samples/sample-table.pdf) and [the on-call runbook](samples/sample-runbook.txt). Wait for all three to show **Ready**, then open Chat.
 
 | Ask | Expect |
 | --- | --- |
