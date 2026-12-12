@@ -20,7 +20,6 @@ const AGENT_MAX_STEPS = 5;
 /** Provider requests for one answer, retries included (Claude reserves one retry per call). */
 const AGENT_REQUEST_BUDGET = 12;
 const ANSWER_MAX_TOKENS = 4096;
-const TOOL_MAX_TOKENS = 512;
 /** Characters of one earlier turn kept in the prompt. */
 const HISTORY_TURN_CHARS = 4000;
 
@@ -43,7 +42,7 @@ interface AgentResult {
   sources: CitationSource[];
   /** Every passage the model was shown (for the stale-document check before saving). */
   seenDocumentIds: string[];
-  toolCalls: { name: string; args: Record<string, unknown> }[];
+  toolNames: string[];
   llmCalls: number;
   truncated: boolean;
   /** Set when read_document had to sample a long document to fit the model's input. */
@@ -304,7 +303,7 @@ export async function runAgent(
     .join('\n');
   const budget = { remaining: AGENT_REQUEST_BUDGET };
   const work: string[] = [];
-  const toolCalls: AgentResult['toolCalls'] = [];
+  const toolNames: string[] = [];
   let llmCalls = 0;
   let truncated = false;
 
@@ -343,7 +342,7 @@ export async function runAgent(
     const call = finalStep ? null : parseToolCall(text);
     if (!call && decided === null && text) options.onDelta?.(text);
     if (call) {
-      toolCalls.push(call);
+      toolNames.push(call.name);
       const label = toolLabel(call.name, call.args);
       options.onStatus?.({ kind: 'tool', tool: call.name, label });
       console.info(`[agent] step ${step}: ${call.name}`);
@@ -380,7 +379,7 @@ export async function runAgent(
       content,
       sources,
       seenDocumentIds: [...new Set(registry.passages.map((p) => p.documentId))],
-      toolCalls,
+      toolNames,
       llmCalls,
       truncated,
       mentionedFilenames: [...new Set(docs.map((d) => d.filename).filter((f) => content.includes(f)))],

@@ -182,7 +182,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       GOOGLE_GENAI_USE_VERTEXAI: 'false',
       ANTHROPIC_API_KEY: '', GEMINI_API_KEY: 'local-stub', GEMINI_CHAT_MODEL: 'test-chat',
       GEMINI_EMBEDDING_MODEL: 'test-embed', GEMINI_EMBEDDING_DIM: '1536', EMBED_CACHE_PATH: '',
-      RERANKER: 'off', VERIFIER: 'off',
+      RERANKER: 'off',
     },
     stdio: ['ignore', 'pipe', 'ignore'],
   });
@@ -379,7 +379,6 @@ it('survives provider failures without burning quota: keyword fallback and a per
       GEMINI_FALLBACK_MODELS: 'test-fallback-a,test-fallback-b',
       WHOLE_CONTEXT_MAX_CHARS: '0',
       GEMINI_EMBEDDING_MODEL: 'test-embed', GEMINI_EMBEDDING_DIM: '1536', EMBED_CACHE_PATH: '',
-      VERIFIER: 'off',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });

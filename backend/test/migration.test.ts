@@ -166,7 +166,6 @@ describe('v4 database migration', () => {
       GEMINI_EMBEDDING_DIM: '1536',
       GEMINI_EMBEDDING_MODEL: 'gemini-embedding-001',
       WHOLE_CONTEXT_MAX_CHARS: '24000',
-      VERIFIER: 'off',
     };
     const previous = Object.entries(settings).map(([key]) => [key, process.env[key]] as const);
     Object.assign(process.env, settings);

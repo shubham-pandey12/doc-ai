@@ -188,7 +188,7 @@ async function answerTurn(
   });
 
   console.log(
-    `[chat] answered in ${Date.now() - started}ms (llm=${result.llmCalls}, tools=${result.toolCalls.map((t) => t.name).join(',') || 'none'}, sources=${sources.length})`,
+    `[chat] answered in ${Date.now() - started}ms (llm=${result.llmCalls}, tools=${result.toolNames.join(',') || 'none'}, sources=${sources.length})`,
   );
   return message;
 }

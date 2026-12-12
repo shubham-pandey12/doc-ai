@@ -39,7 +39,7 @@ const HIGHLIGHTS = [
   },
   {
     icon: ShieldCheck,
-    text: 'Honest refusals when your documents do not contain enough evidence',
+    text: 'Summaries and follow-up questions in the same chat',
   },
 ];
 

@@ -2,14 +2,8 @@ import { config } from '../config.js';
 import { LocalPairModel } from './local-models.js';
 
 /**
- * Local cross-encoder reranker (ms-marco MiniLM by default, ONNX, 8-bit, ~23 MB). It ORDERS the
- * search results by how well each passage answers the question, in-process (~30 ms per passage on
- * CPU), with no API cost or rate limit. It does not decide on its own whether a question is
- * answerable: a small model matches wording, not meaning, so that decision combines several signals
- * (see retrieve.ts) and is left to the answer model whenever the documents look related at all.
- *
- * RERANKER_MODEL can point at a larger model (e.g. mixedbread-ai/mxbai-rerank-xsmall-v1: better
- * ranking, ~4x slower on CPU); MIN_RERANK_SCORE must then be recalibrated for its score scale.
+ * Local cross-encoder reranker. Scores each query and passage pair in process.
+ * If RERANKER_MODEL changes, recalibrate MIN_RERANK_SCORE for that model's score scale.
  */
 const reranker = new LocalPairModel('reranker', () => config.RERANKER_MODEL, () => config.RERANKER !== 'off');
 

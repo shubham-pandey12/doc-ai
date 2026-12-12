@@ -1,6 +1,6 @@
 # ViralLens Docs
 
-Ask questions about your own documents and get answers you can check. Every sentence cites the passage it came from; when the documents don't say, the app says so instead of guessing. A wrong answer is treated as worse than no answer.
+Ask questions about your documents and check the cited passages. The assistant can also summarize files, compare documents and answer general questions.
 
 ---
 
@@ -15,7 +15,7 @@ npm start
 That one command installs dependencies, creates `.env` with a random JWT secret, asks for your Gemini key (or reads `GEMINI_API_KEY` from `.env`), builds both apps and starts them. Open **http://localhost:3000**, create an account, upload a file from `samples/`, and ask about it.
 
 - Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
-- The first start downloads two small local models (roughly 100 MB) into `data/models`; answers work while they load (`/api/health` shows `starting`).
+- The first start downloads the local reranker (about 23 MB) into `data/models`; search can use the fused keyword and vector results while it loads (`/api/health` shows `starting`).
 - Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates). To enable the local login shortcut, set `DEV_ADMIN_EMAIL` and `DEV_ADMIN_PASSWORD` (at least 8 characters) in `.env`, restart the backend, and open `/login`. The shortcut is available only outside production with a loopback backend host.
 - Tests: `npm test` (unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
 
@@ -25,12 +25,14 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 **Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. When a PDF omits table headers on later pages, the app carries them over if the columns align and the layout or text indicates a continuation. Each table passage cites the page containing its data rows.
 
-**Ask.** The LLM is the brain (`backend/src/chat/agent.ts`). It gets the whole recent conversation, the list of documents and the message, and decides what to do:
+**Ask.** The chat model (`backend/src/chat/agent.ts`) reads the recent conversation, document list and message before choosing how to respond.
+
 - ordinary conversation, general questions, or "make it shorter" → it answers directly;
 - a question about the documents → it calls `search_documents` (hybrid vector + keyword search with a local reranker), possibly several times with different wording;
 - a summary or overview → it calls `read_document`, which reads the document in order (sampled across long documents, with a coverage note);
 - "what have I uploaded?" → `list_documents`.
-It then writes a natural answer in the requested shape (short, detailed, table, bullets), citing passages as `[n]`; the sources panel shows file, section, page and excerpt. When the documents don't cover something it says so and suggests related topics. The UI shows what the assistant is doing ("Searching documents…") and streams the answer.
+
+It then writes a natural answer in the requested shape (short, detailed, table, bullets), citing passages as `[n]`; the sources panel shows the file, section, page and excerpt. When the documents don't cover something it says so and suggests related topics. The UI shows what the assistant is doing ("Searching documents…") and streams the answer.
 
 **Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
 
@@ -45,23 +47,17 @@ It then writes a natural answer in the requested shape (short, detailed, table, 
 | Decision | Why | Cost |
 |---|---|---|
 | SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
-| Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | A lookup in a small library may use a draft and an excerpt check before refusing |
-| Conversation planning and rule-based search routing | Uses recent context for follow-ups, while keeping document answers grounded | One bounded planning call for messages outside the fast path |
-| Verify the full answer before display | The guard checks all claims and citations together | The app shows a progress indicator until the check finishes |
-| Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
+| Read small scopes whole | The model sees details spread across multiple sections | More document text goes into the model request |
+| Let the model choose document tools | Follow-ups use the conversation and difficult questions can use several searches | Each tool round adds a model step |
 | Local reranker (ONNX, CPU) | No API cost or quota, no document text leaves the machine for it | A one-time model download and some CPU time per search |
 | Gemini for embeddings and answers (Claude optional for answers) | Free tier is enough to try the app | Document text is sent to Google (see Privacy); free-tier daily limits |
 | Local run, no deployment | A hosted backend would cost money for a take-home | Reviewers run it themselves |
 
 ---
 
-## Design decision
+## Retrieval and quota use
 
-Upload-time question generation was removed: it cost LLM calls on every upload and did not scale to large documents (only the first batches of a long document got questions). Search relies on keyword + vector search with a local reranker, the standard approach. Uploads make 0 LLM calls; Gemini is used only for chunk embeddings.
-
-With question generation removed, the six-document retrieval eval (December 2026) gives 100% recall with default settings, and 98% recall (MRR 0.93) with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`); the one miss is a paraphrase. A comparison against question generation switched on was not run.
-
-**Quota use.** Most questions use one answer request and up to one query embedding request. Draft, query rewriting, and excerpt selection share a cap of 3 generation requests, including provider retries and fallback models. If embeddings are unavailable, keyword search can use the alternate phrasings. Requests are counted per model in the server log (`[usage] <model> answer: N today`).
+Uploads use Gemini for chunk embeddings. Search combines vector and keyword results with a local reranker. Keyword search still runs when the embedding provider is unavailable. The agent has up to five model steps and a shared budget of 12 provider requests per turn, including retries and fallback models. Gemini also caps attempts at three per step. The server logs request counts by model.
 
 ---
 
@@ -78,9 +74,9 @@ With question generation removed, the six-document retrieval eval (December 2026
 
 ## Biggest risks
 
-1. **A wrong detail in a natural answer.** The model writes freely from what its tools returned; a sentence can cite a real passage and still misread it (wrong person, wrong year, wrong condition). The citation is always shown so the reader can check, and figures missing from the cited passages are logged.
+1. **A wrong detail in a natural answer.** The model can misread a person, year or condition in a cited passage. Readers can open the citation, and the server logs counts of numeric claims missing from the cited passages.
 2. **Untrusted documents.** Document text is passed as evidence, never as instructions, and answers render without remote images or unsafe links; a cleverly written document can still bias how the model words an answer.
-3. **Retrieval misses in large libraries.** Above 24k characters, search decides what the model sees; a fact phrased very differently from the question can be missed and the answer will be "not found" (`npm run eval:retrieval` with `WHOLE_CONTEXT_MAX_CHARS=0`, December 2026: 98% recall on 54 answerable questions over the six sample documents; the one miss is a paraphrase).
+3. **Retrieval misses in large scopes.** Ranked search can miss an answer when the wording differs from the document. The model may try another query or read the document.
 4. **Third-party AI.** Gemini receives chunk text for embeddings at upload. The answer provider receives evidence passages when generating an answer. Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
 5. **Single-machine data.** `data/` holds everything; there is no backup.
 
@@ -92,5 +88,5 @@ With question generation removed, the six-document retrieval eval (December 2026
 - `backend/src/chat` — the agent (`agent.ts`), retrieval and reranker.
 - `backend/src/routes` — auth, documents, chat (JSON and streaming).
 - `frontend/src` — Next.js app: library, chat with citations and source inspector.
-- `eval/` — question set and retrieval eval. `samples/` — test documents.
+- `eval/` — question set, retrieval eval and end-to-end chat eval. `samples/` — test documents.
 - [AI usage](AI_USAGE.md) and [architecture](ARCHITECTURE.md).

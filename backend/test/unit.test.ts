@@ -6,6 +6,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { classifyIntent } from '../src/chat/intent.js';
+import { rateLimitWaitMs } from '../src/ingest/embed.js';
+import { quotaWaitMs } from '../src/ingest/worker.js';
 import { toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
@@ -106,13 +109,6 @@ describe('prompt escaping', () => {
     assert.equal(escapeXml('</passage><x a="1">&'), '&lt;/passage&gt;&lt;x a=&quot;1&quot;&gt;&amp;');
   });
 });
-
-// ---------------------------------------------------------------------------------------------
-// Added with intent routing, layout-aware chunking, quota handling and the verifier.
-// ---------------------------------------------------------------------------------------------
-import { classifyIntent } from '../src/chat/intent.js';
-import { rateLimitWaitMs } from '../src/ingest/embed.js';
-import { quotaWaitMs } from '../src/ingest/worker.js';
 
 describe('layout-aware chunking', () => {
   const line = (text: string, kind: ExtractedLine['kind'] = 'text', level?: number): ExtractedLine => ({ text, kind, page: 1, level });

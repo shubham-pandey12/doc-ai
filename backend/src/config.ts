@@ -28,11 +28,7 @@ const envSchema = z.object({
   GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-flash-lite-latest,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
-  /**
-   * Best vector similarity below which the documents count as unrelated. A question is refused
-   * without an LLM call only when this AND the reranker both say so (see MIN_RERANK_SCORE).
-   * Calibrated for gemini-embedding-001 on eval/questions.json: off-topic 0.50-0.58.
-   */
+  /** Vector similarity threshold used to decide whether to send the full ranked result set. */
   MIN_SCORE: z.coerce.number().min(0).max(1).default(0.6),
   NODE_ENV: z.string().optional().default('development'),
   DATA_DIR: z.string().optional().default(''),
@@ -41,18 +37,9 @@ const envSchema = z.object({
   RERANKER_MODEL: z.string().optional().default('Xenova/ms-marco-MiniLM-L-6-v2'),
   /** CPU threads for the reranker. Measured on 22 cores: 4 is fastest and steadiest. */
   RERANKER_THREADS: z.coerce.number().int().min(1).max(64).default(4),
-  /**
-   * Best reranker score below which the documents count as unrelated (together with MIN_SCORE).
-   * Model-specific: calibrated for ms-marco-MiniLM on eval/questions.json (off-topic <= -10.6;
-   * one answerable paraphrase scored -10.1, which is why similarity must agree before refusing).
-   */
+  /** Reranker threshold used alongside vector similarity. The score scale depends on the model. */
   MIN_RERANK_SCORE: z.coerce.number().default(-9),
-  /**
-   * When the documents in scope total at most this many characters, the answer model reads all of
-   * them in order instead of the top search hits (about 6k tokens). Questions whose answer is spread
-   * over several sections (counts, lists, timelines) fail when only a few passages are retrieved.
-   * 0 turns it off.
-   */
+  /** Maximum characters for whole-scope search results. Zero forces ranked search. */
   WHOLE_CONTEXT_MAX_CHARS: z.coerce.number().int().min(0).default(24000),
   /**
    * Development/evaluation only (ignored in production): a persistent embedding cache file, so
