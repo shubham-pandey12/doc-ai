@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -118,6 +119,38 @@ function RetrievalThinkingCard({ label }: { label?: string | null }) {
   );
 }
 
+interface TypingState {
+  target: string;
+  shown: number;
+  frame: number;
+  lastPaint: number;
+  waiters: (() => void)[];
+  listener: ((text: string) => void) | null;
+}
+
+const noop = () => {};
+const CITATION_MARKS = /\s*\[\d+(?:\s*[,;]\s*\d+)*\]?$|\s*\[\d+(?:\s*[,;]\s*\d+)*\]/g;
+
+/** The answer being typed. Owns its text so each typed step re-renders this card, not the whole page. */
+function DraftAnswer({ typing, onGrow }: { typing: { current: TypingState }; onGrow: () => void }) {
+  const [text, setText] = useState(() => typing.current.target.slice(0, typing.current.shown));
+  useEffect(() => {
+    const t = typing.current;
+    t.listener = setText;
+    return () => {
+      t.listener = null;
+    };
+  }, [typing]);
+  useLayoutEffect(onGrow, [text, onGrow]);
+  const message = useMemo<ChatMessage>(
+    () => ({ id: 'draft', role: 'assistant', content: text.replace(CITATION_MARKS, ''), sources: [], notFound: false }),
+    [text],
+  );
+  return (
+    <MessageCard message={message} isSelectedMessage={false} activeCitation={null} onInspectCitation={noop} onOpenSources={noop} busy />
+  );
+}
+
 function ChatWorkspaceInner() {
   const { user, loading: authLoading } = useUser();
   const aiStatus = useAiStatus();
@@ -134,26 +167,33 @@ function ChatWorkspaceInner() {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [liveStatus, setLiveStatus] = useState<string | null>(null);
-  const [draft, setDraft] = useState('');
+  // Whether streamed text has started. The text itself lives in DraftAnswer so typing re-renders only that card.
+  const [hasDraft, setHasDraft] = useState(false);
   // Streamed text is revealed at a steady typing pace: the model sends ~100 characters at a time,
   // which would otherwise appear in a few jumps. The pace speeds up when text piles up.
-  const typing = useRef({ target: '', shown: 0, frame: 0, waiters: [] as (() => void)[] });
+  const typing = useRef<TypingState>({ target: '', shown: 0, frame: 0, lastPaint: 0, waiters: [], listener: null });
 
-  function typeTick() {
+  function typeTick(now: number) {
     const t = typing.current;
     const remaining = t.target.length - t.shown;
     if (remaining <= 0) {
       t.frame = 0;
+      t.listener?.(t.target);
       t.waiters.splice(0).forEach((resolve) => resolve());
       return;
     }
     t.shown += Math.max(2, Math.ceil(remaining / 40));
-    setDraft(t.target.slice(0, t.shown));
+    // Re-parsing the markdown every frame is costly: paint at most every ~50ms.
+    if (now - t.lastPaint >= 50 || t.shown >= t.target.length) {
+      t.lastPaint = now;
+      t.listener?.(t.target.slice(0, t.shown));
+    }
     t.frame = requestAnimationFrame(typeTick);
   }
 
   function typeAppend(text: string) {
     const t = typing.current;
+    if (!t.target) setHasDraft(true);
     t.target += text;
     if (!t.frame) t.frame = requestAnimationFrame(typeTick);
   }
@@ -165,7 +205,8 @@ function ChatWorkspaceInner() {
     t.shown = 0;
     t.frame = 0;
     t.waiters.splice(0).forEach((resolve) => resolve());
-    setDraft('');
+    t.listener?.('');
+    setHasDraft(false);
   }
 
   /** Resolves once every received character is on screen. */
@@ -186,6 +227,15 @@ function ChatWorkspaceInner() {
   const [activeCitation, setActiveCitation] = useState<number | null>(null);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  // True while the user is at (or near) the bottom of the conversation; scrolling up turns following off.
+  const followRef = useRef(true);
+  // Answers that replace a streamed draft already on screen: shown without the fade-in.
+  const streamedIds = useRef(new Set<string>());
+  const followBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
+  }, []);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const readyDocs = useMemo(
@@ -272,15 +322,27 @@ function ChatWorkspaceInner() {
   }, [user, toast]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, sending]);
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, [initialLoading]);
 
-  // Follow the answer while it is typed, unless the user has scrolled up to read something else.
+  // A new message (yours, or the finished answer) always brings the view to the bottom.
   useEffect(() => {
-    const bottom = bottomRef.current;
-    if (!draft || !bottom) return;
-    if (bottom.getBoundingClientRect().top - window.innerHeight < 240) bottom.scrollIntoView({ block: 'end' });
-  }, [draft]);
+    followRef.current = true;
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length]);
+
+  // Give focus back to the input once an answer is done.
+  const wasSending = useRef(false);
+  useEffect(() => {
+    if (wasSending.current && !sending) textareaRef.current?.focus();
+    wasSending.current = sending;
+  }, [sending]);
 
   useEffect(() => {
     if (!mobileInspectorOpen) return;
@@ -378,6 +440,7 @@ function ChatWorkspaceInner() {
       });
       await typeFinished();
 
+      if (typing.current.target) streamedIds.current.add(res.message.id);
       setMessages((prev) => [...prev, res.message]);
       if (res.message.sources.length > 0) {
         setSelectedMessageId(res.message.id);
@@ -402,9 +465,9 @@ function ChatWorkspaceInner() {
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      void submitQuestion();
+      if (!sending) void submitQuestion();
     }
   }
 
@@ -634,7 +697,7 @@ function ChatWorkspaceInner() {
           )}
         </div>
 
-        <div className="vl-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-6">
+        <div ref={scrollRef} className="vl-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-6">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
             <AiStatusBanner status={aiStatus} />
 
@@ -798,24 +861,14 @@ function ChatWorkspaceInner() {
                   onOpenSources={handleOpenSources}
                   onAskFollowUp={idx === messages.length - 1 ? (q) => void submitQuestion(q) : undefined}
                   busy={sending}
+                  animateIn={!streamedIds.current.has(msg.id)}
                 />
               ))
             )}
 
-            <AnimatePresence>
-              {sending && !draft && <RetrievalThinkingCard label={liveStatus} />}
-              {sending && draft && (
-                <MessageCard
-                  key="draft"
-                  message={{ id: 'draft', role: 'assistant', content: draft.replace(/\s*\[\d+(?:\s*[,;]\s*\d+)*\]?$|\s*\[\d+(?:\s*[,;]\s*\d+)*\]/g, ''), sources: [], notFound: false }}
-                  isSelectedMessage={false}
-                  activeCitation={null}
-                  onInspectCitation={() => {}}
-                  onOpenSources={() => {}}
-                  busy
-                />
-              )}
-            </AnimatePresence>
+            {/* No exit animation: a fading thinking card would sit above the draft and push it down. */}
+            {sending && !hasDraft && <RetrievalThinkingCard label={liveStatus} />}
+            {sending && hasDraft && <DraftAnswer key="draft" typing={typing} onGrow={followBottom} />}
 
             <div ref={bottomRef} />
           </div>
@@ -833,7 +886,6 @@ function ChatWorkspaceInner() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                disabled={sending}
                 placeholder="Ask about your documents…"
                 aria-label="Ask about your documents"
                 className="max-h-40 min-h-[40px] flex-1 resize-none bg-transparent px-2.5 py-2 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"

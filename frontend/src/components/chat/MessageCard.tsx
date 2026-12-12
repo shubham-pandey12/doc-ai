@@ -26,6 +26,8 @@ interface MessageCardProps {
   onAskFollowUp?: (question: string) => void;
   /** A question is being answered: suggestions cannot be asked yet. */
   busy?: boolean;
+  /** Fade in when mounted. Off for an answer that replaces its already visible streamed draft. */
+  animateIn?: boolean;
 }
 
 function formatPage(src: CitationSource): string {
@@ -61,6 +63,7 @@ export function MessageCard({
   onOpenSources,
   onAskFollowUp,
   busy = false,
+  animateIn = true,
 }: MessageCardProps) {
   const { toast } = useToast();
   const [copied, setCopied] = useState(false);
@@ -204,7 +207,7 @@ export function MessageCard({
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 12 }}
+      initial={animateIn ? { opacity: 0, y: 12 } : false}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.24, ease: 'easeOut' }}
       className="flex justify-start"
