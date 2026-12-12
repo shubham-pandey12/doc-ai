@@ -294,6 +294,14 @@ async function* streamAnthropic(input: GenerateTextInput, signal: AbortSignal): 
 
 /** Test provider that picks agent tools and streams short answers from their results. */
 async function* streamFake(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
+  if (input.prompt.includes('<followups_request/>')) {
+    input.budget.remaining--;
+    // Topic-only questions from the cited documents' section headings.
+    const block = /<section_headings>\n([\s\S]*?)\n?<\/section_headings>/.exec(input.prompt)?.[1] ?? '';
+    const topics = [...new Set(block.split('\n').map((h) => h.split(' \u203a ').pop()!.replace(/^[\d\s.)/-]+/, '').trim()).filter((t) => t.length >= 3 && t.length <= 60))];
+    yield JSON.stringify(topics.slice(0, 3).map((t) => `What do my documents say about ${t.toLowerCase()}?`));
+    return;
+  }
   const question = /<question>([\s\S]*?)<\/question>/.exec(input.prompt)?.[1] ?? '';
   input.budget.remaining--;
   const unescape = (t: string) => t.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');

@@ -29,5 +29,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   sources: CitationSource[];
+  /** Suggested next questions the documents can answer. */
+  followUps?: string[];
   createdAt?: number;
 }

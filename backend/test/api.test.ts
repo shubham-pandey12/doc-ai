@@ -111,6 +111,8 @@ class Client {
 
 it('uses embeddings for uploads and calls the generation endpoint only for a question', async (t) => {
   const generationRequests: string[] = [];
+  // Suggested follow-ups are one separate call after a cited answer; counted apart from answering.
+  let followUpRequests = 0;
   const answerInputs: string[] = [];
   const summaryInputs: { page: number; text: string }[][] = [];
   let embedded = 0;
@@ -127,6 +129,12 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       const { contents } = JSON.parse(body) as { contents: { parts: { text: string }[] }[] };
       const prompt = contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
       const question = /<question>(.*?)<\/question>/s.exec(prompt)?.[1] ?? '';
+      if (prompt.includes('<followups_request/>')) {
+        followUpRequests++;
+        const data = { candidates: [{ content: { role: 'model', parts: [{ text: '["Who is the backup contact?"]' }] }, finishReason: 'STOP' }] };
+        res.setHeader('content-type', 'text/event-stream');
+        return void res.end(`data: ${JSON.stringify(data)}\n\n`);
+      }
       generationRequests.push(endpoint);
       answerInputs.push(prompt);
       const searched = prompt.includes('<tool_result>');
@@ -219,6 +227,8 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   assert.match(answer.body.message.content, /escalation contact is Avery/);
   assert.equal(answer.body.message.sources[0].filename, 'operations.txt');
   assert.equal(generationRequests.length, 2, 'one call to choose a search, one to answer');
+  assert.equal(followUpRequests, 1, 'one call for suggested follow-ups');
+  assert.deepEqual(answer.body.message.followUps, ['Who is the backup contact?']);
   assert.match(generationRequests[0]!, /\/models\/test-chat:streamGenerateContent$/);
 
   await t.test('summarizes a long PDF from start to finish with the three exact source pages', async () => {
@@ -280,7 +290,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
     try {
       const annual = await ask('How much annual leave is available?');
       assert.match(annual.content, /18 days/);
-      assert.deepEqual(JSON.parse(String(storedCitations.get(annual.id)?.citations_json)), { sources: annual.sources });
+      assert.deepEqual(JSON.parse(String(storedCitations.get(annual.id)?.citations_json)), { sources: annual.sources, followUps: annual.followUps });
       const calls = generationRequests.length;
       const embeddings = embedded;
       const lookups = retrievals();
@@ -334,6 +344,12 @@ it('survives provider failures without burning quota: keyword fallback and a per
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ embeddings: requests.map(() => ({ values: Array(1536).fill(1) })) }));
     } else if (endpoint.endsWith(':streamGenerateContent')) {
+      if (body.includes('<followups_request/>')) {
+        // Suggestions are best effort: an unusable reply gives none and the answer still stands.
+        const data = { candidates: [{ content: { role: 'model', parts: [{ text: 'No suggestions.' }] }, finishReason: 'STOP' }] };
+        res.setHeader('content-type', 'text/event-stream');
+        return void res.end(`data: ${JSON.stringify(data)}\n\n`);
+      }
       generationRequests.push(endpoint);
       if (generationDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
       const prompt = (JSON.parse(body) as { contents: { parts: { text: string }[] }[] })
@@ -618,7 +634,10 @@ describe('chat API (end to end)', () => {
     assert.equal(kinds.at(-1), 'final');
     const message = r.events.at(-1)!.data.message;
     assert.equal(message.sources[0].filename, 'sample-policy.pdf');
-    assert.deepEqual(Object.keys(message).sort(), ['content', 'createdAt', 'id', 'role', 'sources']);
+    assert.deepEqual(Object.keys(message).sort(), ['content', 'createdAt', 'followUps', 'id', 'role', 'sources']);
+    assert.ok(message.followUps.length > 0 && message.followUps.every((q: string) => q.endsWith('?')));
+    const { body: history } = await alice.json('GET', '/api/chat/history');
+    assert.deepEqual(history.messages.find((m: { id: string }) => m.id === message.id)?.followUps, message.followUps);
     assert.equal(r.events.filter((e) => e.event === 'delta').map((e) => e.data.text).join('').trim().length > 0, true);
   });
 

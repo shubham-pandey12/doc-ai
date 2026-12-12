@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { parseFollowUps } from '../src/chat/followups.js';
 import { classifyIntent } from '../src/chat/intent.js';
 import { rateLimitWaitMs } from '../src/ingest/embed.js';
 import { quotaWaitMs } from '../src/ingest/worker.js';
@@ -378,5 +379,21 @@ describe('agent protocol', () => {
     assert.deepEqual(resolveDocuments('employee handbook v2', docs), { ids: ['a'], unknown: [] });
     assert.deepEqual(resolveDocuments(['Travel Policy'], docs), { ids: ['b'], unknown: [] });
     assert.deepEqual(resolveDocuments('budget.xlsx', docs), { ids: [], unknown: ['budget.xlsx'] });
+  });
+});
+
+describe('parseFollowUps', () => {
+  it('keeps up to three distinct questions and drops repeats of the asked question', () => {
+    const text = 'Sure: ["How many leave days do I get?", "How is sick leave approved?", "how is sick leave approved", 4, "Not a question", "Who approves remote work?", "What about carry-over?"]';
+    assert.deepEqual(parseFollowUps(text, 'How many leave days do I get?'), [
+      'How is sick leave approved?',
+      'Who approves remote work?',
+      'What about carry-over?',
+    ]);
+  });
+
+  it('returns nothing for text that is not a JSON array', () => {
+    assert.deepEqual(parseFollowUps('No suggestions.', 'q'), []);
+    assert.deepEqual(parseFollowUps('[not json?]', 'q'), []);
   });
 });

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth.js';
 import { runAgent, type AgentStatus, type HistoryTurn } from '../chat/agent.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
+import { suggestFollowUps } from '../chat/followups.js';
 import { missingAiKeys } from '../config.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
 import { AiServiceError } from '../llm.js';
@@ -33,6 +34,8 @@ interface AssistantMessage {
   role: 'assistant';
   content: string;
   sources: CitationSource[];
+  /** Suggested next questions, written from the cited documents. */
+  followUps?: string[];
   createdAt: number;
 }
 
@@ -146,6 +149,8 @@ async function answerTurn(
   if (result.coverageNote) content += `\n\n**Coverage is incomplete.** ${result.coverageNote}`;
   if (result.truncated) content += '\n\n_The answer was cut short. Ask about a narrower part to see the rest._';
   const { sources } = result;
+  const followUps = await suggestFollowUps(userId, question, result.content, sources, options.signal);
+  if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
 
   const now = Date.now();
   const message: AssistantMessage = {
@@ -153,11 +158,13 @@ async function answerTurn(
     role: 'assistant',
     content,
     sources,
+    ...(followUps.length ? { followUps } : {}),
     createdAt: now + 1,
   };
   const payload: StoredCitationsPayload = {
     sources,
     ...(result.mentionedFilenames.length ? { libraryFilenames: result.mentionedFilenames } : {}),
+    ...(followUps.length ? { followUps } : {}),
   };
 
   withTransaction(() => {
@@ -335,6 +342,7 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
         role: 'assistant' as const,
         content: row.content,
         sources: parsed.sources,
+        ...(parsed.followUps?.length ? { followUps: parsed.followUps } : {}),
         createdAt: row.created_at,
       };
     });

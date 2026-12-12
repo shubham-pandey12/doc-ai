@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   FileSearch,
+  MessageCircleQuestion,
 } from 'lucide-react';
 import { MarkdownAnswer } from '@/components/chat/MarkdownAnswer';
 import { useToast } from '@/components/ToastProvider';
@@ -18,6 +19,10 @@ interface MessageCardProps {
   activeCitation: number | null;
   onInspectCitation: (message: ChatMessage, citationNumber: number) => void;
   onOpenSources: (message: ChatMessage) => void;
+  /** Asks a suggested follow-up; only given for the latest answer. */
+  onAskFollowUp?: (question: string) => void;
+  /** A question is being answered: suggestions cannot be asked yet. */
+  busy?: boolean;
   /** Fade in when mounted. Off for an answer that replaces its already visible streamed draft. */
   animateIn?: boolean;
 }
@@ -28,6 +33,8 @@ export function MessageCard({
   activeCitation,
   onInspectCitation,
   onOpenSources,
+  onAskFollowUp,
+  busy = false,
   animateIn = true,
 }: MessageCardProps) {
   const { toast } = useToast();
@@ -79,6 +86,26 @@ export function MessageCard({
           activeCitation={isSelectedMessage ? activeCitation : null}
           onSelectCitation={(n) => onInspectCitation(message, n)}
         />
+
+        {onAskFollowUp && message.followUps && message.followUps.length > 0 && (
+          <div className="mt-4">
+            <p className="mb-2 text-xs font-medium text-[var(--text-muted)]">You could also ask</p>
+            <div className="flex flex-wrap gap-2">
+              {message.followUps.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onAskFollowUp(q)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-default)] px-3 py-1.5 text-left text-xs text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <MessageCircleQuestion className="h-3.5 w-3.5 shrink-0" />
+                  {q}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           {message.sources.length > 0 ? (
