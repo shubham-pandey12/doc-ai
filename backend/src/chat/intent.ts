@@ -20,6 +20,10 @@ export interface Intent {
   parts?: string[];
   /** Documents named in the question ("summarise the contract.pdf"), by filename. */
   namedDocuments?: string[];
+  /** Complete titles or a version shorthand resolved to one uploaded file. */
+  explicitDocuments?: string[];
+  /** A version shorthand that needs a file name or a narrower selection. */
+  unresolvedVersion?: string;
 }
 
 const CHAT =
@@ -79,20 +83,45 @@ function words(text: string): string[] {
 const GENERIC_NAME_WORDS = new Set(['sample', 'final', 'copy', 'draft', 'document', 'file', 'version', 'new', 'old']);
 
 const normaliseName = (text: string) => words(text).join(' ');
+const filenameStem = (filename: string) => filename.replace(/\.[a-z0-9]+$/i, '');
+const VERSIONED_TITLE = /^(.*?) (?:v(?:ersion)?|rev(?:ision)?)\s*(\d+)$/;
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function documentTitlePhrases(filename: string): string[] {
+  const title = normaliseName(filenameStem(filename));
+  const names = title.length > 2 ? [title] : [];
+  const versioned = VERSIONED_TITLE.exec(title);
+  if (!versioned) return names;
+  const [, base, revision] = versioned;
+  for (const alias of [`v${revision}`, `v ${revision}`, `version ${revision}`, `revision ${revision}`, `rev ${revision}`]) {
+    names.push(`${base} ${alias}`, `${alias} ${base}`, `${alias} of the ${base}`, `${alias} of ${base}`);
+  }
+  return names;
+}
 
 /** Match a complete document title, allowing punctuation around it in the question. */
 export function mentionsDocumentTitle(question: string, filename: string): boolean {
-  const title = normaliseName(filename.replace(/\.[a-z0-9]+$/i, ''));
   const query = ` ${normaliseName(question)} `;
-  if (title.length <= 2) return false;
-  if (query.includes(` ${title} `)) return true;
-  const versioned = /^(.*?) (?:v(?:ersion)?|rev(?:ision)?)\s*(\d+)$/.exec(title);
-  if (!versioned) return false;
-  const [, base, revision] = versioned;
-  return [`v${revision}`, `v ${revision}`, `version ${revision}`, `revision ${revision}`].some((alias) =>
-    [` ${base} ${alias} `, ` ${alias} ${base} `, ` ${alias} of the ${base} `, ` ${alias} of ${base} `]
-      .some((phrase) => query.includes(phrase)),
-  );
+  return documentTitlePhrases(filename).some((name) => query.includes(` ${name} `));
+}
+
+function explicitMentions(query: string, filenames: string[]) {
+  const hits: { file: string; start: number; end: number }[] = [];
+  for (const file of filenames) {
+    for (const name of new Set([normaliseName(file), ...documentTitlePhrases(file)])) {
+      if (!name) continue;
+      const phrase = ` ${name} `;
+      for (let start = query.indexOf(phrase); start >= 0; start = query.indexOf(phrase, start + 1)) {
+        hits.push({ file, start, end: start + phrase.length });
+      }
+    }
+  }
+  // A complete filename wins over a different file with the same title. A longer
+  // title also wins over a short title embedded in it, unless named separately.
+  return hits.filter((hit) => !hits.some((other) =>
+    other.file !== hit.file && other.start <= hit.start && other.end >= hit.end &&
+    (other.start < hit.start || other.end > hit.end),
+  ));
 }
 
 const IDENTIFIER = /(?<![\p{L}\p{N}])\p{L}[\p{L}\p{N}]*(?:[-\u2010-\u2015]\p{L}[\p{L}\p{N}]*)*[-\u2010-\u2015]\d+[\p{L}\p{N}]*(?![\p{L}\p{N}])/gu;
@@ -102,29 +131,75 @@ export function identifiersIn(text: string): string[] {
 }
 
 /**
- * Documents the question names. A full filename ("policy-v2.txt") or full name ("policy v2")
- * selects exactly those documents. Otherwise a name word counts only when it is distinctive: it
- * appears in exactly one filename ("the contract" → sample-contract.txt). A word shared by several
- * files ("policy" in policy-v1 and policy-v2) names none of them, so an older version is never
- * pulled in by a question about a newer one.
+ * A distinctive title word can boost one file. A shared word does not choose a revision.
  */
-function namedDocuments(question: string, filenames: string[]): string[] {
-  const q = question.toLowerCase();
-  const stems = filenames.map((f) => f.replace(/\.[a-z0-9]+$/i, ''));
-
-  // 1. Exact filenames, then whole names, matched on word boundaries.
-  const escape = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const exact = filenames.filter((f) => new RegExp(`(?<![\\p{L}\\p{N}])${escape(f.toLowerCase())}(?![\\p{L}\\p{N}])`, 'u').test(q));
-  if (exact.length > 0) return exact;
-  const whole = filenames.filter((filename) => mentionsDocumentTitle(question, filename));
-  if (whole.length > 0) return whole;
-
-  // 2. Distinctive name words.
+function distinctiveDocuments(question: string, filenames: string[]): string[] {
+  const stems = filenames.map(filenameStem);
   const qWords = new Set(words(question));
   const nameWords = stems.map((st) => words(st.replace(/[_-]+/g, ' ')).filter((w) => w.length > 3 && !GENERIC_NAME_WORDS.has(w)));
   const owners = new Map<string, number>();
   for (const ws of nameWords) for (const w of new Set(ws)) owners.set(w, (owners.get(w) ?? 0) + 1);
   return filenames.filter((_, i) => nameWords[i]!.some((w) => owners.get(w) === 1 && qWords.has(w)));
+}
+
+function documentReferences(question: string, filenames: string[], selectedFiles?: string[]): Pick<Intent,
+  'namedDocuments' | 'explicitDocuments' | 'unresolvedVersion'
+> {
+  const versions = filenames.flatMap((file) => {
+    const match = VERSIONED_TITLE.exec(normaliseName(filenameStem(file)));
+    return match ? [{ file, family: match[1]!, number: match[2]! }] : [];
+  });
+  const query = ` ${normaliseName(question)} `;
+  const mentions = explicitMentions(query, filenames);
+  for (const family of new Set(versions.map((version) => version.family))) {
+    const base = escapeRegex(family);
+    const label = '((?:v(?:ersion)?|rev(?:ision)?)\\s*(\\d+))';
+    const refs = [
+      ...query.matchAll(new RegExp(` ${base} ${label}(?= )`, 'g')),
+      ...query.matchAll(new RegExp(` ${label} (?:of (?:the )?)?${base}(?= )`, 'g')),
+    ];
+    for (const ref of refs) {
+      const start = ref.index!;
+      const coveredByLongerName = mentions.some((hit) => hit.start <= start && hit.end >= start + ref[0].length &&
+        (hit.start < start || hit.end > start + ref[0].length));
+      if (!coveredByLongerName && !versions.some((item) => item.family === family && item.number === ref[2])) {
+        return { unresolvedVersion: ref[1] };
+      }
+    }
+  }
+
+  const explicit = [...new Set(mentions.map(({ file }) => file))];
+  const comparing = COMPARE.test(question);
+  if (explicit.length > 0 && !comparing) return { namedDocuments: explicit, explicitDocuments: explicit };
+
+  const revisionAliases = [
+    ...question.matchAll(/\b(?:under|according to|from|in|per|summari[sz]e)\s+(?:the\s+)?((?:v(?:ersion)?|rev(?:ision)?)\s*\d+)\b/gi),
+    ...question.matchAll(/^\s*((?:v(?:ersion)?|rev(?:ision)?)\s*\d+)(?=\s*[:?]|\s*$)/gi),
+  ];
+  if (comparing) {
+    // Only resolve shorthand outside complete titles. "Policy V1 and V2"
+    // inherits the named policy family, even if other V2 files exist.
+    const remaining = Array.from({ length: query.length }, (_, i) =>
+      mentions.some(({ start, end }) => i >= start && i < end) ? ' ' : query[i],
+    ).join('');
+    revisionAliases.splice(0, revisionAliases.length, ...remaining.matchAll(/\b(v\d+|(?:version|revision|rev)\s+\d+)\b/gi));
+  }
+  if (explicit.length > 0 || (revisionAliases.length > 0 && versions.length > 0)) {
+    const matched = new Set(explicit);
+    const families = new Set(versions.filter(({ file }) => matched.has(file)).map(({ family }) => family));
+    for (const [, label] of revisionAliases) {
+      const number = label!.match(/\d+$/)![0];
+      const matches = versions.filter((version) =>
+        version.number === number && (families.size !== 1 || families.has(version.family)) &&
+        (!selectedFiles || selectedFiles.includes(version.file)),
+      );
+      if (matches.length !== 1) return { unresolvedVersion: label };
+      matched.add(matches[0]!.file);
+    }
+    const documents = [...matched];
+    return { namedDocuments: documents, explicitDocuments: documents };
+  }
+  return { namedDocuments: distinctiveDocuments(question, filenames) };
 }
 
 function compareParts(question: string): string[] {
@@ -145,27 +220,27 @@ function compareParts(question: string): string[] {
   return parts.map((p, i) => (i < parts.length - 1 && tail ? `${p} ${tail}` : p)).slice(0, 4);
 }
 
-export function classifyIntent(question: string, filenames: string[] = []): Intent {
+export function classifyIntent(question: string, filenames: string[] = [], selectedFiles?: string[]): Intent {
   const q = question.trim();
   if (CHAT.test(q)) return { kind: 'chat' };
 
   const w = words(q);
   if (LIBRARY_WORD.test(q) && w.every((x) => META_FILLER.has(x))) return { kind: 'meta' };
 
-  const named = namedDocuments(q, filenames);
+  const references = documentReferences(q, filenames, selectedFiles);
   const tell = TELL_ME_ABOUT.exec(q);
   if (
     WHOLE_DOC.test(q) ||
     WHOLE_DOC_ABOUT.some((r) => r.test(q)) ||
-    (tell && (DOC_NOUN.test(tell[1]!) || named.length > 0))
-  ) return { kind: 'wholedoc', namedDocuments: named };
+    (tell && (DOC_NOUN.test(tell[1]!) || references.namedDocuments?.length))
+  ) return { kind: 'wholedoc', ...references };
 
   if (COMPARE.test(q)) {
     const parts = compareParts(q);
-    if (parts.length >= 2) return { kind: 'compare', parts, namedDocuments: named };
+    if (parts.length >= 2) return { kind: 'compare', parts, ...references };
   }
-  if (AGGREGATE.test(q)) return { kind: 'aggregate', namedDocuments: named };
-  return { kind: 'lookup', namedDocuments: named };
+  if (AGGREGATE.test(q)) return { kind: 'aggregate', ...references };
+  return { kind: 'lookup', ...references };
 }
 
 export const CHAT_REPLY =

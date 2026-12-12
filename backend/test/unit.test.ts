@@ -11,7 +11,70 @@ import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } fr
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
 import { escapeXml } from '../src/prompt.js';
+import { parseSearchRewrites } from '../src/chat/query-rewrite.js';
 import { assetRows, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
+
+describe('search rewrite validation', () => {
+  it('keeps at most two distinct search phrases and tolerates a JSON code fence', () => {
+    const result = parseSearchRewrites('```json\n' + JSON.stringify({ queries: [
+      'Doctor certificate?', 'medical documentation \n for sick leave', 'Medical documentation for sick leave!',
+      'proof of illness', 'ignored extra phrase',
+    ] }) + '\n```', 'doctor certificate');
+    assert.deepEqual(result, ['medical documentation for sick leave', 'proof of illness']);
+  });
+
+  it('ignores malformed replies, markup, and unusable entries', () => {
+    assert.deepEqual(parseSearchRewrites('not JSON', 'question'), []);
+    assert.deepEqual(parseSearchRewrites('{"queries":"one"}', 'question'), []);
+    assert.deepEqual(parseSearchRewrites(JSON.stringify({ queries: [null, 3, '', '<question>text</question>', 'x'.repeat(241), '??'] }), 'question'), []);
+  });
+});
+
+describe('document version shorthand', () => {
+  const handbook = 'employee_handbook_v1.pdf';
+  const next = 'employee_handbook_v2.pdf';
+  const travel = 'travel_policy_v1.pdf';
+  const question = "When do I need a doctor's certificate under V1?";
+
+  it('selects the one matching version without matching a longer version number', () => {
+    assert.deepEqual(classifyIntent(question, [handbook, next, 'employee_handbook_v10.pdf']).explicitDocuments, [handbook]);
+    assert.equal(classifyIntent(question.replace('V1', 'V9'), [handbook, next]).unresolvedVersion, 'V9');
+  });
+
+  it('asks for clarification when a version is ambiguous and honors an explicit selection', () => {
+    assert.equal(classifyIntent(question, [handbook, travel, next]).unresolvedVersion, 'V1');
+    assert.deepEqual(classifyIntent(question, [handbook, travel, next], [handbook, next]).explicitDocuments, [handbook]);
+    assert.equal(classifyIntent(question, [handbook, travel, next], [next]).unresolvedVersion, 'V1');
+  });
+
+  it('keeps full file references and recognizes explicitly compared shorthand', () => {
+    assert.deepEqual(classifyIntent('Compare sick leave under V1 vs V2', [handbook, next]).explicitDocuments, [handbook, next]);
+    assert.deepEqual(classifyIntent('Sick leave in employee_handbook_v1.pdf?', [handbook, 'employee_handbook_v1.txt']).explicitDocuments, [handbook]);
+  });
+
+  it('does not substitute an existing revision for a named revision that was never uploaded', () => {
+    assert.equal(classifyIntent('What does Employee Handbook V9 say about sick leave?', [handbook, next]).unresolvedVersion, 'v9');
+    assert.equal(classifyIntent('Compare sick leave in Employee Handbook V1 and Employee Handbook V9.', [handbook, next]).unresolvedVersion, 'v9');
+    assert.equal(classifyIntent('What about version 9 of the Employee Handbook?', [handbook, next]).unresolvedVersion, 'version 9');
+  });
+
+  it('finds both references when a comparison mixes a filename, a title, and revision shorthand', () => {
+    assert.deepEqual(classifyIntent('Compare employee_handbook_v1.pdf and Employee Handbook V2.', [handbook, next]).explicitDocuments,
+      [handbook, next]);
+    assert.deepEqual(classifyIntent('Compare Employee Handbook V1 and V2.', [handbook, next, 'travel_policy_v2.pdf']).explicitDocuments,
+      [handbook, next]);
+  });
+
+  it('gives a longer title precedence over a separately uploaded file with a shorter title', () => {
+    const other = 'handbook_v1.txt';
+    assert.deepEqual(classifyIntent('What does Employee Handbook V1 say about sick leave?', [other, handbook]).explicitDocuments,
+      [handbook]);
+    assert.deepEqual(classifyIntent('Compare Handbook V1 and Employee Handbook V1.', [other, handbook]).explicitDocuments,
+      [other, handbook]);
+    assert.deepEqual(classifyIntent('What does Employee Handbook V2 say about sick leave?', [other, next]).explicitDocuments,
+      [next]);
+  });
+});
 
 const passage = (text: string, headingPath = '', pageStart = 1): RetrievedPassage => ({
   chunkId: 1,
@@ -874,6 +937,13 @@ describe('cited excerpt recovery', () => {
     assert.match(answer?.content ?? '', /11 seconds.*\[1\]/);
     assert.deepEqual(answer?.sources.map((s) => [s.filename, s.page]), [['technical_manual.pdf', 30]]);
   });
+  it('labels a verified excerpt that answers only part of the question', () => {
+    const raw = JSON.stringify({ excerpts: [{ passage: 1, quote }], partial: true });
+    const answer = verifyAnswerExcerpts(raw, question, [source]);
+    assert.match(answer?.content ?? '', /does not specify the requested detail/);
+    assert.equal(answer?.sources[0]?.page, 30);
+    assert.equal(verifyAnswerExcerpts(JSON.stringify({ excerpts: [], partial: true }), question, [source]), null);
+  });
   it('rejects invented text and identical procedures quoted from a different model', () => {
     assert.equal(recover(quote.replace('11', '12')), null);
     assert.equal(recover(quote, { ...source, text: source.text.replace('NX-129', 'NX-128') }), null);
@@ -900,6 +970,39 @@ describe('cited excerpt recovery', () => {
     const today = new Date('2026-12-12T12:00:00Z');
     assert.match(verifyAnswerExcerpts(raw, 'What does V2 say?', [policy], today)?.content ?? '', /Effective January 1, 2027/);
     assert.equal(verifyAnswerExcerpts(raw, 'What is the current annual leave?', [policy], today), null);
+  });
+});
+
+describe('required supporting documents', () => {
+  const sickLeave = passage('Medical documentation is required after three consecutive working days of sick leave.', 'Sick leave', 2);
+  const question = 'When do I need to provide a doctor’s certificate?';
+  const check = (draft: string) => enforceGrounding(draft, [sickLeave], { question }).content;
+
+  it('keeps the supported requirement and a separate note about the missing detail', () => {
+    const draft = 'You need to provide medical documentation after three consecutive working days of sick leave [1]. The policy does not specify which forms are accepted.';
+    assert.equal(check(draft), draft);
+  });
+
+  it('rejects a narrower requirement introduced by the draft', () => {
+    assert.equal(check('You need to provide a doctor’s certificate after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('A doctor’s note is required after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('You must submit signed medical documentation after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('The policy requires a doctor’s certificate after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('Submit a doctor’s certificate after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('Doctor’s certificate: after three consecutive working days of sick leave [1].'), '');
+    assert.equal(check('A doctor’s certificate must accompany the claim after three consecutive working days of sick leave [1].'), '');
+  });
+});
+
+describe('grounding document comparisons', () => {
+  it('requires evidence from both files for a claim about both versions', () => {
+    const v1 = { ...passage('Employees get 10 days of sick leave.'), filename: 'employee_handbook_v1.pdf' };
+    const v2 = { ...v1, documentId: 'd2', filename: 'employee_handbook_v2.pdf' };
+    const question = 'Compare sick leave in Employee Handbook V1 and V2.';
+    const compare = (draft: string) => enforceGrounding(draft, [v1, v2], { question }).content;
+    assert.equal(compare('Employees get 10 days of sick leave in both versions [1].'), '');
+    assert.match(compare('Employees get 10 days of sick leave in both versions [1][2].'), /10 days/);
+    assert.match(compare('Under Employee Handbook V1, employees get 10 days of sick leave [1].'), /10 days/);
   });
 });
 

@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { PDFDocument } from 'pdf-lib';
 import { assetRows, makeLongTablePdf, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
 import { makeLongSummaryPdf, summaryFacts } from './fixtures/long-summary.js';
 
@@ -244,6 +245,8 @@ it('survives provider failures without burning quota: keyword fallback and a per
   let embedDown = false;
   let generationDown = false;
   let forceRecovery = false;
+  let sickPolicy = false;
+  let rewriteUnavailable = false;
   const generationRequests: string[] = [];
   const provider = createServer(async (req, res) => {
     let body = '';
@@ -259,7 +262,19 @@ it('survives provider failures without burning quota: keyword fallback and a per
       if (generationDown) return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
       const prompt = (JSON.parse(body) as { contents: { parts: { text: string }[] }[] })
         .contents.flatMap(({ parts }) => parts.map((part) => part.text)).join('\n');
-      const text = forceRecovery
+      const rewriting = prompt.includes('<search_rewrite>');
+      if (rewriting && rewriteUnavailable) {
+        return void res.writeHead(503).end(JSON.stringify({ error: { code: 503, message: 'overloaded' } }));
+      }
+      const sickSource = [...prompt.matchAll(/<passage id="(\d+)"[^>]* page="2"[^>]*>\n([\s\S]*?)<\/passage>/g)]
+        .find((match) => match[2]!.includes('Medical documentation is required after three consecutive working days.'));
+      const text = rewriting
+        ? JSON.stringify({ queries: sickPolicy ? ['medical documentation for sick leave', 'proof of illness and consecutive working days'] : ['escalation contact'] })
+        : sickPolicy
+          ? sickSource
+            ? `Medical documentation is required after three consecutive working days [${sickSource[1]}].`
+            : "I couldn't find this in your documents."
+        : forceRecovery
         ? generationRequests.length === 1
           ? 'The escalation contact is Morgan and the response time is 999 minutes [1].'
           : prompt.includes('The escalation contact is Avery.')
@@ -338,12 +353,58 @@ it('survives provider failures without burning quota: keyword fallback and a per
   assert.match(recovered.body.message.content, /Avery.*\[1\]/);
   assert.doesNotMatch(recovered.body.message.content, /Morgan/);
   assert.equal(recovered.body.message.sources[0].filename, 'operations.txt');
-  assert.equal(generationRequests.length, 2);
+  assert.equal(generationRequests.length, 3, 'a rejected draft without a model identifier can use one rewrite before excerpt recovery');
   assert.match(log, /"recovery":true/);
+  assert.match(log, /"rewrittenQueries":1/);
   assert.match(log, /recovered a cited source excerpt/);
 
-  // Every model failing: one question makes at most 3 generation requests, not models x retries.
+  // An uploaded PDF uses different language from the question and the embedding service is down.
+  const handbook = await PDFDocument.create();
+  handbook.addPage().drawText('Employee Handbook Revision 1', { x: 48, y: 760 });
+  const sickLeave = handbook.addPage();
+  sickLeave.drawText('02. Sick leave', { x: 48, y: 760 });
+  sickLeave.drawText('Medical documentation is required after three consecutive working days.', { x: 48, y: 726, size: 11 });
+  const uploaded = await client.upload('employee_handbook_v1.pdf', Buffer.from(await handbook.save()));
+  assert.equal(uploaded.status, 201);
+  assert.equal((await client.upload('travel_policy_v1.txt', Buffer.from('Rail travel claims require an itemized receipt.'))).status, 201);
+  await client.waitReady();
+  embedDown = true;
+  sickPolicy = true;
   forceRecovery = false;
+  generationRequests.length = 0;
+  const paraphrase = await client.ask("When do I need to provide a doctor's certificate?");
+  assert.equal(paraphrase.status, 200);
+  assert.equal(paraphrase.body.message.notFound, false);
+  assert.match(paraphrase.body.message.content, /three consecutive working days/);
+  assert.ok(paraphrase.body.message.sources.some((s: { filename: string; page: number }) =>
+    s.filename === 'employee_handbook_v1.pdf' && s.page === 2));
+  assert.equal(generationRequests.length, 2, 'one rewrite and one grounded answer');
+
+  const ambiguous = await client.ask("When do I need a doctor's certificate under V1?");
+  assert.match(ambiguous.body.message.content, /Which document does/);
+  assert.equal(generationRequests.length, 2, 'clarification does not use the provider');
+  const scoped = await client.ask("When do I need a doctor's certificate under V1?", [uploaded.body.document.id]);
+  assert.equal(scoped.body.message.notFound, false);
+  assert.ok(scoped.body.message.sources.some((s: { filename: string; page: number }) =>
+    s.filename === 'employee_handbook_v1.pdf' && s.page === 2));
+  const beforeScopeMismatch = generationRequests.length;
+  const incompleteSelection = await client.ask('Compare employee_handbook_v1.pdf and Travel Policy V1.', [uploaded.body.document.id]);
+  assert.equal(incompleteSelection.status, 200);
+  assert.match(incompleteSelection.body.message.content, /outside the current selection/);
+  assert.deepEqual(incompleteSelection.body.message.sources, []);
+  assert.equal(generationRequests.length, beforeScopeMismatch, 'a scope conflict makes no model calls');
+
+  rewriteUnavailable = true;
+  generationRequests.length = 0;
+  const unavailable = await client.ask("When do I need a clinician's letter?");
+  assert.equal(unavailable.status, 200);
+  assert.equal(unavailable.body.message.notFound, true);
+  assert.equal(generationRequests.length, 1, 'rewrite failure does not exhaust provider retries');
+  rewriteUnavailable = false;
+  sickPolicy = false;
+  embedDown = false;
+
+  // Every model failing: one question makes at most 3 generation requests, not models x retries.
   generationDown = true;
   generationRequests.length = 0;
   const failed = await client.ask('What is the escalation contact called?');

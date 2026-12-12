@@ -293,17 +293,24 @@ function documentIdsByName(userId: string, filenames: string[]): string[] {
 export async function retrievePassages(
   userId: string,
   question: string,
-  options: { documentIds?: string[]; history?: HistoryTurn[]; intent?: Intent; recovery?: boolean; keywordOnly?: boolean } = {},
+  options: {
+    documentIds?: string[];
+    history?: HistoryTurn[];
+    intent?: Intent;
+    recovery?: boolean;
+    keywordOnly?: boolean;
+    rewrites?: string[];
+  } = {},
 ): Promise<RetrievalResult> {
   const t0 = Date.now();
   const intent: Intent = options.intent ?? { kind: 'lookup' };
   let { documentIds } = options;
   const comparing = intent.kind === 'compare';
-  const explicitFiles = (intent.namedDocuments ?? []).filter((file) => mentionsDocumentTitle(question, file));
+  const explicitFiles = intent.explicitDocuments ?? (intent.namedDocuments ?? []).filter((file) => mentionsDocumentTitle(question, file));
   if (explicitFiles.length >= (comparing ? 2 : 1)) {
     const explicitIds = documentIdsByName(userId, explicitFiles)
       .filter((id) => !documentIds?.length || documentIds.includes(id));
-    if (explicitIds.length === 0) {
+    if (explicitIds.length < explicitFiles.length) {
       return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'named document outside scope' } };
     }
     documentIds = explicitIds;
@@ -335,10 +342,15 @@ export async function retrievePassages(
   if (whole) return whole;
 
   const queries = [...buildSearchQueries(question, options.history ?? []), ...(intent.parts ?? [])];
+  const followUpQuery = !comparing && queries[1]?.endsWith(`\n${question}`) ? queries[1] : undefined;
+  const rewrites = (options.rewrites ?? []).filter((q) => !queries.includes(q));
   if (recovery) {
     const focused = question.match(/[\p{L}\p{N}][\p{L}\p{N}\u2010-\u2015-]*/gu)
       ?.filter((word) => !QUESTION_WORDS.has(word.toLowerCase())).join(' ');
     if (focused && !queries.includes(focused)) queries.push(focused);
+  }
+  for (const rewrite of rewrites) {
+    if (!queries.includes(rewrite)) queries.push(rewrite);
   }
   // Embeddings down (outage, quota): search by keywords alone. The reranker still judges every
   // candidate; without it there is no meaning-based signal left and the question is refused.
@@ -358,6 +370,8 @@ export async function retrievePassages(
 
   const similarity = new Map<number, number>();
   const fused = new Map<number, number>();
+  const rewrittenHits = new Set<number>();
+  const rewriteSet = new Set(rewrites);
   const anchorIds = new Set(identifiers.flatMap((id) => keywordSearch(userId, id, k, documentIds)));
   const addList = (ids: number[]) =>
     ids.forEach((id, rank) => fused.set(id, (fused.get(id) ?? 0) + 1 / (RRF_K + rank + 1)));
@@ -366,7 +380,9 @@ export async function retrievePassages(
     const vecHits = vectors ? vectorSearch(userId, vectors[i]!, k, documentIds) : [];
     for (const h of vecHits) similarity.set(h.id, Math.max(similarity.get(h.id) ?? 0, h.similarity));
     addList(vecHits.map((h) => h.id));
-    addList(keywordSearch(userId, query, k, documentIds));
+    const hits = keywordSearch(userId, query, k, documentIds);
+    if (rewriteSet.has(query)) hits.forEach((id) => rewrittenHits.add(id));
+    addList(hits);
   });
   addList([...anchorIds]);
 
@@ -398,9 +414,10 @@ export async function retrievePassages(
     return { passages: [], closestMatches: [], notFound: true, confidence: 'none', debug: { reason: 'no candidates', embeddingUnavailable } };
   }
 
-  // Follow-ups are scored against the question with its context; everything else against the question itself.
-  const followUp = !comparing && queries.length > 1 && queries[1]!.endsWith(`\n${question}`);
-  const scores = await rerankScores(followUp ? queries[1]! : question, pool.map(rerankText));
+  // The model sees the original question as well as alternate terminology that recovered matches.
+  const originalQuery = followUpQuery ?? question;
+  const rerankQuery = rewrites.length > 0 ? [originalQuery.slice(0, 600), ...rewrites].join('\n') : originalQuery;
+  const scores = await rerankScores(rerankQuery, pool.map(rerankText));
   const t2 = Date.now();
 
   const finalK = comparing ? COMPARE_K : aggregating ? AGGREGATE_K : recovery ? COMPARE_K : FINAL_K;
@@ -416,9 +433,10 @@ export async function retrievePassages(
     else if (best >= config.MIN_RERANK_SCORE || bestSimilarity >= config.MIN_SCORE) confidence = 'medium';
     else confidence = 'none';
   } else {
-    // Reranker unavailable: fused order; similarity is the only semantic signal left.
+    // Fused order. A rewritten lexical match can be sent for a grounded answer even
+    // if both the embedding provider and the reranker are unavailable.
     ordered = pool;
-    confidence = bestSimilarity >= config.MIN_SCORE ? 'medium' : 'none';
+    confidence = bestSimilarity >= config.MIN_SCORE || pool.some((p) => rewrittenHits.has(p.chunkId)) ? 'medium' : 'none';
   }
 
   if (anchored.length > 0 && confidence === 'none') confidence = 'medium';
@@ -445,6 +463,8 @@ export async function retrievePassages(
     pool: pool.length,
     reranked: Boolean(scores),
     recovery,
+    rewrittenQueries: rewrites.length,
+    matchedIdentifier: anchored.length > 0,
     embeddingUnavailable,
     confidence,
     ...(coverage ? { coverage, passages: passages.length } : {}),

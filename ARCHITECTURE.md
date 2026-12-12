@@ -83,7 +83,7 @@ A trigger on `chunks` deletes matching vector and keyword rows when a document d
 ## Question flow
 
 0. **Intent** (rule-based, microseconds, tested): greetings get a short reply and library questions ("what documents do I have?") are answered from the database, both with **no search and no LLM call**. Summary requests read the target document's opening sections plus its best search hits. Comparisons search each compared item separately. A document named in the question ("…in the contract") gets its chunks ranked up. Anything not clearly recognised is a normal lookup, so a wrong guess degrades gracefully.
-1. **Queries**: the question; for follow-ups (starts with "and/what about…", uses "it/that/they…", or ≤ 5 words with history) also "previous question + question". No LLM rewrite: all queries are embedded in **one** request, and query embeddings are cached (LRU, 500).
+1. **Queries** use the question and, for a follow-up, the previous question plus the latest one. An unambiguous version shorthand narrows the selected files. Weak or failed retrieval can retry once with up to two alternate phrasings from the model. The original question and scope remain in use. Each search batches its query embeddings and caches them.
 2. **Hybrid search** per query: vector KNN over chunks and BM25 (every term quoted so user text can't inject FTS syntax). All partitioned/filtered by user.
 3. **Fuse** all lists with reciprocal-rank fusion (k=60); keep only ready documents in the current embedding space, within the user's document selection (validated as owned).
 4. **Diversify**: drop near-duplicates (overlapping chunks), cap 4 chunks per document (6 for comparisons), keep 12.

@@ -29,7 +29,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 - A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
 - Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
-- A streamed LLM call drafts the answer from passages marked as untrusted evidence. The **grounding guard** checks the response. Lookups can retry search once with a focused query and wider coverage. If the draft fails, a second model call can select a verbatim excerpt that the server checks against the cited page.
+- A streamed LLM call drafts the answer from passages marked as untrusted evidence. The **grounding guard** checks the response. When evidence is weak or missing, the app can retry search once with up to two alternate phrasings and wider coverage. If the draft fails verification, the server can check a verbatim excerpt against its cited page.
 
 **The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
 - sentences without a valid citation (only a short "not mentioned" note may stand alone);
@@ -66,7 +66,7 @@ Upload-time question generation was removed: it cost LLM calls on every upload a
 
 With question generation removed, the six-document retrieval eval (December 2026) gives 100% recall with default settings, and 98% recall (MRR 0.93) with search forced (`WHOLE_CONTEXT_MAX_CHARS=0`); the one miss is a paraphrase. A comparison against question generation switched on was not run.
 
-**Quota use.** Most questions use one answer request and up to one query embedding request. Search can run twice when recovery is needed. Draft and excerpt generation share a cap of 3 provider requests, including provider retries and fallback models. If embeddings are unavailable, the app searches by keyword and reranks the matches. Requests are counted per model in the server log (`[usage] <model> answer: N today`).
+**Quota use.** Most questions use one answer request and up to one query embedding request. Draft, query rewriting, and excerpt selection share a cap of 3 generation requests, including provider retries and fallback models. If embeddings are unavailable, keyword search can use the alternate phrasings. Requests are counted per model in the server log (`[usage] <model> answer: N today`).
 
 ---
 

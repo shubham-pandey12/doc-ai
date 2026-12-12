@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { requireAuth } from '../auth.js';
 import { NOT_FOUND_MESSAGE, generateGroundedAnswer, recoverAnswerFromExcerpts, type HistoryTurn } from '../chat/answer.js';
 import { CHAT_REPLY, classifyIntent } from '../chat/intent.js';
+import { rewriteSearchQuery } from '../chat/query-rewrite.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
 import { retrievePassages, type RetrievedPassage } from '../chat/retrieve.js';
 import { missingAiKeys } from '../config.js';
@@ -163,10 +164,11 @@ function describeLibrary(userId: string): { content: string; filenames: string[]
   };
 }
 
-function readyFilenames(userId: string): string[] {
-  return (
-    db.prepare("SELECT filename FROM documents WHERE user_id = ? AND status = 'ready'").all(userId) as { filename: string }[]
-  ).map((r) => r.filename);
+function readyDocuments(userId: string): { id: string; filename: string }[] {
+  return db.prepare("SELECT id, filename FROM documents WHERE user_id = ? AND status = 'ready'").all(userId) as {
+    id: string;
+    filename: string;
+  }[];
 }
 
 /**
@@ -184,7 +186,11 @@ async function answerTurn(
   const scope = ownedDocumentIds(userId, documentIds);
   const history = recentHistory(userId, scope);
 
-  const intent = classifyIntent(question, readyFilenames(userId));
+  const documents = readyDocuments(userId);
+  const selectedFiles = scope?.length
+    ? documents.filter(({ id }) => scope.includes(id)).map(({ filename }) => filename)
+    : undefined;
+  const intent = classifyIntent(question, documents.map(({ filename }) => filename), selectedFiles);
 
   let content = NOT_FOUND_MESSAGE;
   let sources: CitationSource[] = [];
@@ -202,33 +208,49 @@ async function answerTurn(
     }
     notFound = false;
     options.onDelta?.(content);
+  } else if (intent.unresolvedVersion) {
+    content = `Which document does “${intent.unresolvedVersion}” refer to? Use the full file name or select the document in your library.`;
+    notFound = false;
+    options.onDelta?.(content);
   } else {
     const searchOptions = { documentIds: scope, history, intent };
     const summaryMode = intent.kind === 'wholedoc';
     const budget = { remaining: MAX_REQUESTS_PER_ANSWER };
     let retriedSearch = false;
-    retrieval = await retrievePassages(userId, question, searchOptions);
-    if (retrieval.notFound && !summaryMode && !options.signal?.aborted && retrieval.debug.reason !== 'named document outside scope') {
-      const retry = await retrievePassages(userId, question, {
-        ...searchOptions, recovery: true, keywordOnly: retrieval.debug.embeddingUnavailable === true,
-      });
-      if (!retry.notFound || retry.closestMatches.length > 0) retrieval = retry;
+    const retrySearch = async (first: Awaited<ReturnType<typeof retrievePassages>>, allowRewrite = true) => {
+      if (retriedSearch || summaryMode || options.signal?.aborted || first.debug.intent === 'whole-scope' ||
+          first.debug.reason === 'named document outside scope' || (selectedFiles?.length ?? documents.length) === 0) return first;
       retriedSearch = true;
+      let rewrites: string[] = [];
+      if (allowRewrite && budget.remaining >= 2) {
+        llmCalls++;
+        rewrites = await rewriteSearchQuery(question, history, budget, options.signal);
+      }
+      if (options.signal?.aborted) return first;
+      const retry = await retrievePassages(userId, question, {
+        ...searchOptions,
+        recovery: true,
+        keywordOnly: first.debug.embeddingUnavailable === true,
+        rewrites,
+      });
+      return !retry.notFound || (first.notFound && retry.closestMatches.length > 0) ? retry : first;
+    };
+    retrieval = await retrievePassages(userId, question, searchOptions);
+    if (retrieval.notFound || (retrieval.confidence === 'medium' && retrieval.debug.embeddingUnavailable === true)) {
+      retrieval = await retrySearch(retrieval);
     }
-    if (!retrieval.notFound) {
-      llmCalls = 1;
+    if (!retrieval.notFound && !options.signal?.aborted) {
+      llmCalls++;
       let answer = await generateGroundedAnswer(question, retrieval.passages, history, {
         ...options,
         mode: summaryMode ? 'summary' : 'answer',
         budget,
       });
       if (answer.notFound && !summaryMode && budget.remaining > 0 && !options.signal?.aborted) {
-        if (!retriedSearch && retrieval.debug.intent !== 'whole-scope') {
-          const retry = await retrievePassages(userId, question, {
-            ...searchOptions, recovery: true, keywordOnly: retrieval.debug.embeddingUnavailable === true,
-          });
-          if (!retry.notFound) retrieval = retry;
-        }
+        // A strong exact-ID match can be recovered by quoting its source.
+        // For other rejected drafts the first search might have found the wrong topic.
+        const exactEvidence = retrieval.confidence === 'high' && retrieval.debug.matchedIdentifier === true;
+        retrieval = await retrySearch(retrieval, !exactEvidence || answer.dropped.length === 0);
         if (!options.signal?.aborted) {
           llmCalls++;
           try {
@@ -260,6 +282,11 @@ async function answerTurn(
     }
   }
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
+  if (retrieval?.debug.reason === 'named document outside scope') {
+    content = 'Your question names a document outside the current selection. Select all the documents named in your question and try again.';
+    notFound = false;
+    options.onDelta?.(content);
+  }
 
   const summary = retrieval?.summaryCoverage;
   if (summary) {

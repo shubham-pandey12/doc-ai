@@ -1,7 +1,7 @@
 import { escapeXml } from '../prompt.js';
 import { streamText } from '../llm.js';
 import type { CitationSource } from './citations.js';
-import { classifyIntent, identifiersIn, mentionsDocumentTitle } from './intent.js';
+import { classifyIntent, identifiersIn } from './intent.js';
 import type { RetrievedPassage } from './retrieve.js';
 import { verifyClaims, type Claim } from './verifier.js';
 
@@ -25,10 +25,13 @@ const SYSTEM_PROMPT = [
   '   For any other question, do not add a count or total. If the evidence states the figure asked for, just give it.',
   '3. End EVERY sentence that states a fact with its citation, e.g. [1] or [2][3]. A sentence without a citation will be deleted.',
   `4. Only if no part of the question is answered by the evidence, reply exactly: "${NOT_FOUND_MESSAGE}"`,
-  '5. If the evidence only partly answers it, answer that part and say plainly what is missing.',
+  '5. If the evidence only partly answers it, first state the supported rule with its citation. Then say in a separate sentence what the cited rule leaves unspecified.',
+  '   This also applies when the question asks which specific forms of proof are accepted and the source only states a broader requirement.',
   '6. If passages disagree, say so and cite each side.',
+  '   For comparisons of named documents, cite evidence from each document before claiming they agree or differ.',
   '7. Copy figures, dates and names exactly as written.',
   '8. Keep every condition the passage attaches to a fact (who it applies to, probation, grade, tenure, "up to").',
+  '   Copy the source wording for required forms or supporting documents. User wording can help find the source but does not establish a requirement.',
   '9. Cite the passage containing the matching table row. Its page label locates the data rows.',
   '   Column labels may have been carried over from an earlier page to explain the data.',
   '',
@@ -84,7 +87,7 @@ const NUMBER = /(?:(?<![\p{L}\p{N}.])[-−]\s?[$€£¥₹]?\s?)?(?<![\p{L}\p{N}
 const LIST_MARKER = /^(\s*(?:[-*•]\s+|\d+[.)]\s+)?)/;
 /** Uncited sentences allowed through: they state that something is missing, not a fact. */
 export const MISSING_NOTE =
-  /\b(couldn't find|could not find|not (?:mentioned|specified|stated|included|covered|provided)|(?:does|do) not (?:say|mention|specify|state|include)|no information)\b/i;
+  /\b(couldn't find|could not find|not (?:mentioned|specified|stated|included|covered|provided)|(?:does|do)(?: not|n['’]t) (?:say|mention|specify|state|include|list)|no information)\b/i;
 
 /** Numbers compare by value: "1,200" = "1200", "1.50" = "1.5", "05" = "5", "1,00,000" = "100000"; signs kept. */
 function normaliseNumber(n: string): string {
@@ -183,11 +186,17 @@ const COUNT_QUESTION = /\b(?:how many|number of|count|total number)\b/i;
 const SUM_CUE = /\b(?:total|sum|together|combined|altogether|in all|overall|add(?:s|ed)? up)\b/i;
 /** The sentence states a difference between two figures. */
 const DIFFERENCE_CUE = /\b(?:difference|differ(?:s|ence)?|more than|less than|higher than|lower than|increase[sd]?|decrease[sd]?)\b/i;
+const ACROSS_FILES = /\b(?:both\s+(?:versions?|revisions?|files?|documents?|handbooks?|policies)|(?:each|every)\s+(?:version|revision|file|document|handbook|policy)|(?:same|different|unchanged)\s+(?:in|across|between|under)|(?:are|is|remains?)\s+(?:unchanged|the same))\b/i;
 /** "4 years", "3+ yrs": a duration whose value is checked against the years the answer states. */
 const DURATION = /(\d+(?:\.\d+)?)\s*\+?\s*(?:years?|yrs?)\b/gi;
 const NOW_WORDS = /\b(?:present|now|current(?:ly)?|today|ongoing)\b/i;
 /** Words that may join a missing-information note to a claim ("not mentioned, so it is Bob"). */
 const CLAUSE_JOIN = /\b(?:but|however|although|though|while|whereas|instead|so|therefore|thus|hence|because|and|which|who)\b|[;,]/i;
+
+function isMissingNote(text: string): boolean {
+  const note = text.replace(/(\b(?:does|do)(?: not|n['’]t) (?:say|mention|specify|state|include|list))\s+(?:which|who)\b/gi, '$1');
+  return MISSING_NOTE.test(text) && !CLAUSE_JOIN.test(note) && text.split(/\s+/).length <= 20;
+}
 
 const TOKEN = /[\p{L}\p{N}]{2,}/gu;
 const FILLER = new Set(['the', 'and', 'of', 'in', 'at', 'on', 'for', 'to', 'a', 'an', 'is', 'are', 'was', 'with', 'by', 'as', 'or']);
@@ -387,6 +396,29 @@ export function unsupportedWords(sentence: string, source: string): string[] {
   const tokens = new Set(source.toLowerCase().match(TOKEN) ?? []);
   const stems = new Set([...tokens].filter((t) => t.length >= 5).map((t) => t.slice(0, 5)));
   return contentWords(sentence).filter((w) => !tokens.has(w) && !(w.length >= 5 && stems.has(w.slice(0, 5))));
+}
+
+const ARTIFACT = '(?:certificate|note|letter|documentation|document|form|record|receipt|proof|statement|report|permit|licen[cs]e|transcript|identification)s?';
+const ARTIFACT_WORD = new RegExp(`\\b${ARTIFACT}\\b`, 'i');
+const FORM_LABEL = new RegExp(`^([^.!?;,:]*\\b${ARTIFACT})\\s*[:–—]`, 'iu');
+const REQUIRED_FORM = /\b(?:must|need(?:s|ed)?|have to|has to|required|mandatory|requires?)\b|^(?:please\s+)?(?:provide|submit|present|bring|attach|upload)\b/i;
+const FORM_ACTION = /\b(?:provide|submit|present|supply|bring|show|attach|upload|need(?:s)?(?!\s+to\b)|requires?(?!\s+(?:that|to)\b))\s+([^,.!?;:]+?)(?=\s+(?:after|before|once|until|when|if|within|during|for|through|to|from)\b|[,.!?;:]|$)/gi;
+const PASSIVE_FORM = new RegExp(
+  `((?:[\\p{L}'’-]+\\s+){0,4}${ARTIFACT})\\s+(?:(?:is|are)\\s+(?:not\\s+)?(?:required|mandatory|needed)|must\\s+(?:accompany|be\\s+(?:submitted|provided|presented|attached)))\\b`,
+  'giu',
+);
+
+/** An answer can paraphrase a policy, but cannot introduce a narrower form of proof. */
+function requiredArtifactSupported(claim: string, source: string): boolean {
+  const text = claim.replace(/[*_`]/g, '');
+  const label = FORM_LABEL.exec(text)?.[1];
+  if ((!REQUIRED_FORM.test(text) && !label) || isMissingNote(text)) return true;
+  const artifacts = [
+    ...(label ? [label] : []),
+    ...[...text.matchAll(FORM_ACTION)].map((m) => m[1]!).filter((phrase) => ARTIFACT_WORD.test(phrase)),
+    ...[...text.matchAll(PASSIVE_FORM)].map((m) => m[1]!),
+  ];
+  return artifacts.every((artifact) => unsupportedWords(artifact, source).length === 0);
 }
 
 /** What a sentence's computed numbers may be derived from: figures stated right around it. */
@@ -740,6 +772,11 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   const allNumbers = new Set(passages.flatMap((_, i) => [...passageNumbers[i]!]));
 
   const question = options.question ?? '';
+  const intent = classifyIntent(question, [...new Set(passages.map((p) => p.filename))]);
+  const comparedFiles = intent.kind === 'compare' ? intent.explicitDocuments ?? [] : [];
+  const comparisonSupported = (plain: string, ids: number[]) =>
+    comparedFiles.length < 2 || !ACROSS_FILES.test(plain) ||
+    comparedFiles.every((file) => ids.some((id) => passages[id - 1]!.filename === file));
   const confirmed = (text: string) => figuresOf(text).filter((f) => allNumbers.has(String(f.v)));
   const isItem = (l: string) => LIST_ITEM.test(l) || (TABLE_ROW.test(l) && !TABLE_SEPARATOR.test(l));
   const sourceText = (ids: number[]) =>
@@ -752,6 +789,8 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
   };
   /** A claim is backed by its cited passages: the verifier entails it, or its words are there. */
   const backed = (plain: string, ids: number[]) => Boolean(options.entailed?.has(plain)) || wordsSupported(plain, sourceText(ids));
+  const formSupported = (plain: string, ids: number[]) => requiredArtifactSupported(plain,
+    ids.map((id) => `${passages[id - 1]!.headingPath} ${passages[id - 1]!.text}`).join('\n'));
   /** A list item (or table row) the guard keeps as it stands: cited, its numbers in its passages, backed. */
   /**
    * A sentence narrowed to the versions in effect (another cited version takes effect later). The
@@ -783,7 +822,8 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const plain = body.replace(CITATION, '').trim();
     const cited = validIds(body);
     const ids = inEffectIds(plain, cited);
-    if (!ids || ids.length === 0 || options.contradicted?.has(plain) || !identifiersSupported(plain, ids)) return false;
+    if (!ids || ids.length === 0 || options.contradicted?.has(plain) ||
+        !identifiersSupported(plain, ids) || !formSupported(plain, ids) || !comparisonSupported(plain, ids)) return false;
     const nums = numbersIn(plain);
     const entailed = ids.length === cited.length && Boolean(options.entailed?.has(plain));
     if (!nums.every((n) => anchored(n, plain, nums, ids, entailed))) return false;
@@ -813,8 +853,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const numbers = numbersIn(NOW_WORDS.test(plain) ? stripToday(plain, options.today ?? new Date()) : plain);
     if (valid.length === 0) {
       // Only a short, pure note about missing information may stand uncited, never one joined to a claim.
-      const pureNote = MISSING_NOTE.test(plain) && !CLAUSE_JOIN.test(plain.replace(/[.!]+$/, '')) && plain.split(/\s+/).length <= 20;
-      if (numbers.length === 0 && (/:$/.test(plain) || pureNote)) return sentence;
+      if (numbers.length === 0 && (/:$/.test(plain) || isMissingNote(plain))) return sentence;
       return null;
     }
     let computed = false;
@@ -827,7 +866,7 @@ export function enforceGrounding(raw: string, passages: RetrievedPassage[], opti
     const narrowed = present.length !== valid.length;
     const futureIds = valid.filter((id) => !present.includes(id));
     valid = present;
-    if (!identifiersSupported(plain, valid)) return null;
+    if (!identifiersSupported(plain, valid) || !formSupported(plain, valid) || !comparisonSupported(plain, valid)) return null;
     const entailed = !narrowed && Boolean(options.entailed?.has(plain));
     const unverified = numbers.filter((n) => !anchored(n, plain, numbers, valid, entailed));
     if (unverified.length > 0) {
@@ -929,9 +968,11 @@ export function presentVersionIds(plain: string, ids: number[], passages: Retrie
   if (CURRENT_CLAIM.test(plain)) return null;
   // The question asking about the newer version ("in the updated handbook") frames it already.
   if (statesFuture(plain, future.map((id) => passages[id - 1]!)) || NEWER_VERSION.test(question)) return ids;
+  const filenames = [...new Set(passages.map((p) => p.filename))];
+  const explicit = classifyIntent(question, filenames).explicitDocuments ?? [];
   const rest = ids.filter((id) => {
     const { filename } = passages[id - 1]!;
-    return !future.includes(id) || (NUMBERED_VERSION.test(filename) && mentionsDocumentTitle(question, filename));
+    return !future.includes(id) || (NUMBERED_VERSION.test(filename) && explicit.includes(filename));
   });
   return rest.length > 0 ? rest : null;
 }
@@ -1212,7 +1253,12 @@ export async function generateGroundedAnswer(
     today,
   });
   if (dropped.length > 0) console.warn(`[answer] grounding guard removed ${dropped.length} unsupported sentence(s)`);
-  if (cited.size === 0) {
+  const targetIds = options.mode === 'summary' ? [] : identifiersIn(question);
+  const targetCited = targetIds.length !== 1 || [...cited].some((n) => {
+    const p = passages[n - 1]!;
+    return identifiersIn(`${p.filename} ${p.headingPath} ${p.text}`).includes(targetIds[0]!);
+  });
+  if (cited.size === 0 || !targetCited) {
     console.info('[answer] no cited claims passed grounding');
     return { content: NOT_FOUND_MESSAGE, sources: [], notFound: true, dropped, followUps: [] };
   }
@@ -1271,7 +1317,8 @@ const EXCERPT_PROMPT = [
   'Use the named model, person, file or revision. Honor effective dates. Do not quote an unrelated or merely similar policy, part number or value.',
   'When a passage describes multiple similar models, include the requested model identifier in the quote.',
   'Copy a complete source sentence or table row, including any units or conditions that change the answer. For comparisons, include evidence for both sides in order.',
-  'If the question asks for a calculation or a complete list that these excerpts cannot directly answer, or if the answer is missing, return {"excerpts":[]}.',
+  'If the source states a rule that directly addresses the topic but leaves a requested detail unspecified, return its exact excerpt and include "partial": true at the root.',
+  'For a missing answer with no directly relevant rule, or a requested calculation or complete list that the excerpts cannot answer, return {"excerpts":[]}.',
 ].join('\n');
 
 /** Only quotes that occur verbatim in their cited passage can become a recovered answer. */
@@ -1287,14 +1334,15 @@ export function verifyAnswerExcerpts(
   } catch {
     return null;
   }
-  const excerpts = (parsed as { excerpts?: unknown } | null)?.excerpts;
+  const result = parsed as { excerpts?: unknown; partial?: unknown } | null;
+  const excerpts = result?.excerpts;
   if (!Array.isArray(excerpts) || excerpts.length < 1 || excerpts.length > 3) return null;
 
   const ids = identifiersIn(question);
   const filenames = [...new Set(passages.map((p) => p.filename))];
   const intent = classifyIntent(question, filenames);
   const comparing = intent.kind === 'compare';
-  const requiredFiles = comparing ? filenames.filter((file) => mentionsDocumentTitle(question, file)) : [];
+  const requiredFiles = comparing ? intent.explicitDocuments ?? [] : [];
   const idFamilies = ids.map((id) => id.slice(0, id.lastIndexOf('-') + 1));
   const recoveredIds = new Set<string>();
   const seen = new Set<string>();
@@ -1327,6 +1375,7 @@ export function verifyAnswerExcerpts(
   }
   if (!ids.every((id) => recoveredIds.has(id))) return null;
   if (!requiredFiles.every((file) => sources.some((source) => source.filename === file))) return null;
+  if (result?.partial === true) lines.push('The quoted text does not specify the requested detail.');
   return { content: lines.join('\n\n'), sources, notFound: false, dropped: [], followUps: [] };
 }
 
