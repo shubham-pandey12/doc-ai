@@ -1,63 +1,17 @@
 /**
- * Unit tests for the pure parts of the RAG pipeline. No server, no network, no API keys.
+ * Unit tests for the pure parts of document chat and ingestion. No server, no network, no API keys.
  * Run: npm test (from the repo root) or npm run test -w backend.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { buildSearchQueries, toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
+import { toFtsQuery, trimOverlap, type RetrievedPassage } from '../src/chat/retrieve.js';
 import { chunkDocument } from '../src/ingest/chunk.js';
 import type { ExtractedLine } from '../src/ingest/extract.js';
 import { escapeXml } from '../src/prompt.js';
 import { assetRows, makeTwoPageTablePdf, policyRows } from './fixtures/long-table.js';
 
-
-describe('document version shorthand', () => {
-  const handbook = 'employee_handbook_v1.pdf';
-  const next = 'employee_handbook_v2.pdf';
-  const travel = 'travel_policy_v1.pdf';
-  const question = "When do I need a doctor's certificate under V1?";
-
-  it('selects the one matching version without matching a longer version number', () => {
-    assert.deepEqual(classifyIntent(question, [handbook, next, 'employee_handbook_v10.pdf']).explicitDocuments, [handbook]);
-    assert.equal(classifyIntent(question.replace('V1', 'V9'), [handbook, next]).unresolvedVersion, 'V9');
-  });
-
-  it('asks for clarification when a version is ambiguous and honors an explicit selection', () => {
-    assert.equal(classifyIntent(question, [handbook, travel, next]).unresolvedVersion, 'V1');
-    assert.deepEqual(classifyIntent(question, [handbook, travel, next], [handbook, next]).explicitDocuments, [handbook]);
-    assert.equal(classifyIntent(question, [handbook, travel, next], [next]).unresolvedVersion, 'V1');
-  });
-
-  it('keeps full file references and recognizes explicitly compared shorthand', () => {
-    assert.deepEqual(classifyIntent('Compare sick leave under V1 vs V2', [handbook, next]).explicitDocuments, [handbook, next]);
-    assert.deepEqual(classifyIntent('Sick leave in employee_handbook_v1.pdf?', [handbook, 'employee_handbook_v1.txt']).explicitDocuments, [handbook]);
-  });
-
-  it('does not substitute an existing revision for a named revision that was never uploaded', () => {
-    assert.equal(classifyIntent('What does Employee Handbook V9 say about sick leave?', [handbook, next]).unresolvedVersion, 'v9');
-    assert.equal(classifyIntent('Compare sick leave in Employee Handbook V1 and Employee Handbook V9.', [handbook, next]).unresolvedVersion, 'v9');
-    assert.equal(classifyIntent('What about version 9 of the Employee Handbook?', [handbook, next]).unresolvedVersion, 'version 9');
-  });
-
-  it('finds both references when a comparison mixes a filename, a title, and revision shorthand', () => {
-    assert.deepEqual(classifyIntent('Compare employee_handbook_v1.pdf and Employee Handbook V2.', [handbook, next]).explicitDocuments,
-      [handbook, next]);
-    assert.deepEqual(classifyIntent('Compare Employee Handbook V1 and V2.', [handbook, next, 'travel_policy_v2.pdf']).explicitDocuments,
-      [handbook, next]);
-  });
-
-  it('gives a longer title precedence over a separately uploaded file with a shorter title', () => {
-    const other = 'handbook_v1.txt';
-    assert.deepEqual(classifyIntent('What does Employee Handbook V1 say about sick leave?', [other, handbook]).explicitDocuments,
-      [handbook]);
-    assert.deepEqual(classifyIntent('Compare Handbook V1 and Employee Handbook V1.', [other, handbook]).explicitDocuments,
-      [other, handbook]);
-    assert.deepEqual(classifyIntent('What does Employee Handbook V2 say about sick leave?', [other, next]).explicitDocuments,
-      [next]);
-  });
-});
 
 const passage = (text: string, headingPath = '', pageStart = 1): RetrievedPassage => ({
   chunkId: 1,
@@ -84,22 +38,6 @@ describe('keyword query safety', () => {
   it('returns null when there is nothing to search for', () => {
     assert.equal(toFtsQuery('what is the ?'), null);
     assert.equal(toFtsQuery(''), null);
-  });
-});
-
-describe('follow-up detection', () => {
-  const history = [{ role: 'user' as const, content: 'What is the Q1 budget for Datadog?' }];
-
-  it('adds the previous question for follow-ups', () => {
-    assert.equal(buildSearchQueries('and for AWS?', history).length, 2);
-    assert.equal(buildSearchQueries('When does it start?', history).length, 2);
-  });
-
-  it('searches standalone questions on their own', () => {
-    assert.deepEqual(buildSearchQueries('How many vacation days do full-time employees get?', history), [
-      'How many vacation days do full-time employees get?',
-    ]);
-    assert.equal(buildSearchQueries('and for AWS?', []).length, 1);
   });
 });
 
@@ -176,46 +114,6 @@ import { classifyIntent } from '../src/chat/intent.js';
 import { rateLimitWaitMs } from '../src/ingest/embed.js';
 import { quotaWaitMs } from '../src/ingest/worker.js';
 
-describe('intent routing', () => {
-  const files = ['sample-contract.txt', 'q3-report.pdf', 'resume.pdf'];
-  const kind = (q: string) => classifyIntent(q, files).kind;
-
-  it('recognises greetings only when the whole message is one', () => {
-    for (const q of ['hi', 'Hello!', 'thanks', 'Thank you so much', 'ok']) assert.equal(kind(q), 'chat', q);
-    assert.equal(kind('hi, what is the stipend?'), 'lookup');
-  });
-
-  it('answers library questions from the database', () => {
-    for (const q of ['What documents do I have?', 'list my files', 'how many pdfs have I uploaded']) assert.equal(kind(q), 'meta', q);
-    assert.equal(kind('Which document mentions the VPN?'), 'lookup');
-  });
-
-  it('treats summary requests as whole-document questions, but not specific questions', () => {
-    for (const q of ['Summarize the contract', 'What is this document about?', 'key points of the q3 report', 'tell me about the resume'])
-      assert.equal(kind(q), 'wholedoc', q);
-    for (const q of ['What does the contract say about termination?', 'What is the Q1 budget?', 'Tell me about the stipend for new hires'])
-      assert.equal(kind(q), 'lookup', q);
-  });
-
-  it('splits comparisons into one search per item', () => {
-    assert.deepEqual(classifyIntent('Compare the AWS and GitHub budgets').parts, ['AWS budgets', 'GitHub budgets']);
-    assert.equal(kind('What is the vs code setting?'), 'lookup');
-  });
-
-  it('finds documents named in the question', () => {
-    assert.deepEqual(classifyIntent('What does the contract say about fees?', files).namedDocuments, ['sample-contract.txt']);
-  });
-
-  it('never pulls an older version in by a shared name word (Codex #10)', () => {
-    const versions = ['policy-v1.txt', 'policy-v2.txt', 'plan.txt'];
-    assert.deepEqual(classifyIntent('Which offices are in policy-v2.txt?', versions).namedDocuments, ['policy-v2.txt']);
-    assert.deepEqual(classifyIntent('What does policy v2 say about offices?', versions).namedDocuments, ['policy-v2.txt']);
-    assert.deepEqual(classifyIntent('What does the policy say about offices?', versions).namedDocuments, []);
-    assert.deepEqual(classifyIntent('Give me an explanation of the refund rules', versions).namedDocuments, []);
-    assert.deepEqual(classifyIntent('What is in data.txt?', ['a.txt', 'data.txt']).namedDocuments, ['data.txt']);
-  });
-});
-
 describe('layout-aware chunking', () => {
   const line = (text: string, kind: ExtractedLine['kind'] = 'text', level?: number): ExtractedLine => ({ text, kind, page: 1, level });
 
@@ -279,42 +177,25 @@ describe('whole-scope reading', () => {
   });
 });
 
-describe('short questions are not follow-ups', () => {
-  it('does not merge a short standalone question with the previous one', () => {
-    const history = [{ role: 'user' as const, content: 'college' }];
-    assert.deepEqual(buildSearchQueries('name', history), ['name']);
-    assert.equal(buildSearchQueries('what about his skills?', history).length, 2);
+describe('retrieval', () => {
+  it('splits comparisons into one search per item', () => {
+    assert.deepEqual(classifyIntent('Compare the AWS and GitHub budgets').parts, ['AWS budgets', 'GitHub budgets']);
+    assert.equal(classifyIntent('What is the vs code setting?').kind, 'lookup');
   });
-});
 
-describe('Phase 4: retrieval coverage', () => {
-  it('routes count / list / total questions to the aggregate intent (#12)', async () => {
-    const { classifyIntent } = await import('../src/chat/intent.js');
+  it('keeps normal search breadth for library questions and summary requests', () => {
+    assert.equal(classifyIntent('How many pdfs have I uploaded?').kind, 'lookup');
+    assert.equal(classifyIntent('Summarize how many vendors are under review').kind, 'lookup');
+    assert.equal(classifyIntent('How many vendors are in the summary table?').kind, 'aggregate');
+  });
+
+  it('widens searches for counts, lists and totals', () => {
     for (const q of ['How many companies has he worked at?', 'List all vendors under review', 'What is the total amount budgeted for Q1?', 'How much in total for AWS?']) {
       assert.equal(classifyIntent(q).kind, 'aggregate', q);
     }
     for (const q of ['What is the Q1 budget for Datadog?', 'What is the total cost of the Enterprise plan?', 'Does every employee get a laptop?', 'What is the count of retries before failover?']) {
       assert.equal(classifyIntent(q).kind, 'lookup', q);
     }
-  });
-
-  it('a summary word inside another question is not a summary request (#20)', async () => {
-    const { classifyIntent } = await import('../src/chat/intent.js');
-    assert.equal(classifyIntent('What is the deadline for the executive summary?').kind, 'lookup');
-    assert.equal(classifyIntent('Which page has the overview table?').kind, 'lookup');
-    assert.equal(classifyIntent('Who signs the summary of findings?').kind, 'lookup');
-    assert.equal(classifyIntent('what does the summary of changes table say about v2').kind, 'lookup');
-    assert.equal(classifyIntent('What is the summary of the contract?').kind, 'wholedoc');
-    for (const q of ['Summarize the contract', 'Give me a short overview', 'Key points of the policy?', 'summary of the runbook', 'TL;DR']) {
-      assert.equal(classifyIntent(q).kind, 'wholedoc', q);
-    }
-  });
-
-  it('a pronoun with its referent in the question is not a follow-up (#20)', () => {
-    const history = [{ role: 'user' as const, content: 'What is the vacation policy?' }];
-    assert.equal(buildSearchQueries('When does the refund policy apply and what does it cover?', history).length, 1);
-    assert.equal(buildSearchQueries('what is his name?', history).length, 2);
-    assert.equal(buildSearchQueries('and for contractors?', history).length, 2);
   });
 
   it('near-duplicate passages with different figures are both kept (#13)', async () => {

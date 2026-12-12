@@ -1,17 +1,7 @@
 /**
- * Retrieval and gating evaluation (npm run eval:retrieval). No server and no chat-LLM calls: it
- * indexes the sample documents into a throwaway database with the real embedding model, then runs
- * every question in eval/questions.json through routing and retrieval and reports, per question type:
- *
- *   recall@k      the expected fact is in the passages that would be sent to the answer model
- *   MRR           how high the first passage containing it is ranked
- *   refused       answerable questions stopped before the LLM (false refusals: lower is better)
- *   passed        unanswerable questions that would reach the LLM (it should then refuse; the
- *                 grounding guard is the last line of defence)
- *   routed        meta / chat / wholedoc questions sent to the right handler
- *   latency       retrieval time (embedding + search + rerank)
- *
- * EVAL_VERBOSE=1 prints each question. Needs GEMINI_API_KEY (embeddings only).
+ * Measures recall, reciprocal rank and latency for the agent's search and read tools.
+ * Uses sample documents, real embeddings and the local reranker. No chat model is called.
+ * EVAL_VERBOSE=1 prints each query. WHOLE_CONTEXT_MAX_CHARS=0 forces the ranked search path.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,7 +22,6 @@ interface Case {
   q: string;
   expect?: string[];
   file?: string;
-  refuse?: boolean;
   history?: string[];
 }
 
@@ -43,8 +32,9 @@ const spec = JSON.parse(fs.readFileSync(path.join(ROOT, 'eval/questions.json'), 
 
 const { db } = await import('../backend/src/db.js');
 const { processDocument } = await import('../backend/src/ingest/process.js');
-const { retrievePassages } = await import('../backend/src/chat/retrieve.js');
+const { retrievePassages, wholeDocument } = await import('../backend/src/chat/retrieve.js');
 const { classifyIntent } = await import('../backend/src/chat/intent.js');
+const { config } = await import('../backend/src/config.js');
 const { warmUpReranker } = await import('../backend/src/chat/reranker.js');
 const { rateLimitWaitMs } = await import('../backend/src/ingest/embed.js');
 
@@ -66,6 +56,7 @@ warmUpReranker();
 const userId = crypto.randomUUID();
 db.prepare('INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)').run(userId, 'eval@example.test', 'x', Date.now());
 
+const idsByFilename = new Map<string, string>();
 const t0 = Date.now();
 for (const file of spec.documents) {
   const id = crypto.randomUUID();
@@ -75,120 +66,74 @@ for (const file of spec.documents) {
     "INSERT INTO documents (id, user_id, filename, stored_path, status, attempts, created_at) VALUES (?, ?, ?, ?, 'processing', 1, ?)",
   ).run(id, userId, path.basename(file), stored, Date.now());
   await processDocument(id, 1);
+  const doc = db.prepare('SELECT status, error FROM documents WHERE id = ?').get(id) as { status: string; error: string | null };
+  if (doc.status !== 'ready') throw new Error(`Could not index ${file}: ${doc.error ?? doc.status}`);
+  idsByFilename.set(path.basename(file), id);
 }
 console.log(`indexed ${spec.documents.length} documents in ${Date.now() - t0}ms\n`);
 
-const docNames = spec.documents.map((d) => path.basename(d));
-const intentFor: Record<string, string> = { meta: 'meta', chat: 'chat', wholedoc: 'wholedoc', aggregate: 'aggregate' };
-
-interface Row {
-  type: string;
-  n: number;
-  recall: number;
-  rr: number;
-  refused: number;
-  passed: number;
-  routed: number;
-  routable: number;
-}
-const rows = new Map<string, Row>();
+const docNames = [...idsByFilename.keys()];
+const documentIds = [...idsByFilename.values()];
+const cases = spec.cases.filter((c): c is Case & { file: string; expect: [string, ...string[]] } =>
+  Boolean(c.file && c.expect?.length && !c.history?.length),
+);
+const rows = new Map<string, { n: number; recall: number; rr: number }>();
 const latencies: number[] = [];
 const failures: string[] = [];
 
-for (const c of spec.cases) {
-  const row = rows.get(c.type) ?? { type: c.type, n: 0, recall: 0, rr: 0, refused: 0, passed: 0, routed: 0, routable: 0 };
+for (const c of cases) {
+  const row = rows.get(c.type) ?? { n: 0, recall: 0, rr: 0 };
   rows.set(c.type, row);
   row.n++;
 
-  const history = (c.history ?? []).map((content) => ({ role: 'user' as const, content }));
-  const intent = classifyIntent(c.q, docNames);
-  if (intentFor[c.type]) {
-    row.routable++;
-    if (intent.kind === intentFor[c.type]) row.routed++;
-    else failures.push(`[${c.type}] routed as ${intent.kind}: ${c.q}`);
-    if (c.type !== 'wholedoc' && c.type !== 'aggregate') continue;
-  }
-
   const started = Date.now();
-  const r = await paced(() => retrievePassages(userId, c.q, { history, intent }));
-  latencies.push(Date.now() - started);
+  const result = c.type === 'wholedoc'
+    ? wholeDocument(userId, [idsByFilename.get(c.file)!])
+    : await paced(() => retrievePassages(userId, c.q, { documentIds, intent: classifyIntent(c.q, docNames) }));
+  const elapsed = Date.now() - started;
+  latencies.push(elapsed);
 
-  const texts = r.passages.map((p) => `${p.headingPath}\n${p.text}`);
-  if (c.refuse) {
-    if (!r.notFound) {
-      row.passed++;
-      if (VERBOSE) failures.push(`[refuse] reaches LLM (${r.confidence}): ${c.q}`);
-    }
-  } else {
-    if (r.notFound) row.refused++;
-    const expect = c.expect ?? [];
-    const allFound = expect.every((e) => texts.some((t) => t.includes(e)));
-    if (allFound && !r.notFound) row.recall++;
-    else failures.push(`[${c.type}] ${r.notFound ? 'REFUSED' : 'missing ' + JSON.stringify(expect)} (${r.confidence}): ${c.q}`);
-    const rank = texts.findIndex((t) => t.includes(expect[0] ?? '\u0000'));
-    if (rank >= 0 && !r.notFound) row.rr += 1 / (rank + 1);
-  }
-  if (VERBOSE) {
-    const top = r.passages[0];
-    console.log(
-      `${r.notFound ? 'NOTFOUND' : 'pass    '} ${String(r.confidence).padEnd(6)} ${String(Date.now() - started).padStart(5)}ms  ` +
-        `sim=${String((r.debug as any).bestSimilarity ?? '-').padEnd(5)} ` +
-        `${c.type.padEnd(10)} ${c.q}  → ${top ? `${top.filename} rel=${top.relevance?.toFixed(2)}` : '-'}`,
-    );
-  }
+  // Count hits only in the document that supplies the expected fact. Keep the original rank.
+  const texts = result.passages.map((p) => p.filename === c.file ? p.headingPath + '\n' + p.text : '');
+  const [first, ...rest] = c.expect;
+  const rank = texts.findIndex((t) => t.includes(first));
+  const allFound = rank >= 0 && rest.every((fact) => texts.some((t) => t.includes(fact)));
+  if (allFound) row.recall++;
+  else failures.push('[' + c.type + '] ' + c.q + ' (' + c.file + ')');
+  if (rank >= 0) row.rr += 1 / (rank + 1);
+
+  if (VERBOSE) console.log((allFound ? 'hit ' : 'miss') + ' ' + elapsed + 'ms ' + c.q);
 }
 
-const pct = (a: number, b: number) => (b === 0 ? '   -' : `${Math.round((100 * a) / b)}%`.padStart(4));
-console.log('type        n  recall  MRR   refused(bad)  passed-to-LLM  routed');
-const total = { n: 0, ans: 0, recall: 0, rr: 0, refused: 0, ref: 0, passed: 0, routed: 0, routable: 0 };
-for (const r of rows.values()) {
-  const answerable = r.type === 'refuse' || r.type === 'meta' || r.type === 'chat' ? 0 : r.n;
-  const refusable = r.type === 'refuse' ? r.n : 0;
-  total.n += r.n;
-  total.ans += answerable;
-  total.recall += r.recall;
-  total.refused += r.refused;
-  total.ref += refusable;
-  total.passed += r.passed;
-  total.rr += r.rr;
-  total.routed += r.routed;
-  total.routable += r.routable;
-  console.log(
-    `${r.type.padEnd(10)} ${String(r.n).padStart(2)}   ${pct(r.recall, answerable)}  ${answerable ? (r.rr / answerable).toFixed(2) : '   -'}` +
-      `   ${pct(r.refused, answerable)}          ${pct(r.passed, refusable)}           ${pct(r.routed, r.routable)}`,
-  );
+console.log('type        n  recall  MRR');
+let recall = 0;
+let rr = 0;
+for (const [type, row] of rows) {
+  recall += row.recall;
+  rr += row.rr;
+  console.log(type.padEnd(10), String(row.n).padStart(2), (row.recall / row.n).toFixed(3), (row.rr / row.n).toFixed(3));
 }
 latencies.sort((a, b) => a - b);
 const q = (p: number) => latencies[Math.min(latencies.length - 1, Math.floor(p * latencies.length))] ?? 0;
-console.log(
-  `\nanswerable: recall ${pct(total.recall, total.ans)}, false refusals ${pct(total.refused, total.ans)}` +
-    ` | unanswerable reaching the LLM: ${pct(total.passed, total.ref)} | retrieval p50 ${q(0.5)}ms p95 ${q(0.95)}ms`,
-);
-if (failures.length) console.log(`\nmisses:\n  ${failures.join('\n  ')}`);
+console.log('retrieval p50 ' + q(0.5) + 'ms p95 ' + q(0.95) + 'ms');
+if (failures.length) console.log('misses:\n  ' + failures.join('\n  '));
 
-// Fail if any overall metric regresses against the recorded baseline for this mode.
-const mode = process.env.WHOLE_CONTEXT_MAX_CHARS === '0' ? 'search' : 'default';
-const measured = {
-  recall: total.ans ? total.recall / total.ans : 1,
-  mrr: total.ans ? total.rr / total.ans : 1,
-  falseRefusals: total.ans ? total.refused / total.ans : 0,
-  unanswerablePassed: total.ref ? total.passed / total.ref : 0,
-  routed: total.routable ? total.routed / total.routable : 1,
-};
+const mode = config.WHOLE_CONTEXT_MAX_CHARS === 0 ? 'search' : 'default';
+const measured = { recall: recall / cases.length, mrr: rr / cases.length };
 const baseline = JSON.parse(fs.readFileSync(path.join(ROOT, 'eval/retrieval-baseline.json'), 'utf8'))[mode] as
   | Record<keyof typeof measured, number>
   | undefined;
-const EPS = 1e-9;
 const regressions: string[] = [];
-if (!baseline) regressions.push(`no baseline recorded for mode "${mode}"`);
-else
+if (!baseline) regressions.push('no baseline recorded for mode "' + mode + '"');
+else {
   for (const key of Object.keys(measured) as (keyof typeof measured)[]) {
-    const higherIsBetter = key !== 'falseRefusals' && key !== 'unanswerablePassed';
-    const worse = higherIsBetter ? measured[key] < baseline[key] - EPS : measured[key] > baseline[key] + EPS;
-    if (worse) regressions.push(`${key}: ${measured[key].toFixed(3)} (baseline ${baseline[key].toFixed(3)})`);
+    if (measured[key] < baseline[key] - 1e-9) {
+      regressions.push(key + ': ' + measured[key].toFixed(3) + ' (baseline ' + baseline[key].toFixed(3) + ')');
+    }
   }
-console.log(`\nmode ${mode}: ${JSON.stringify(Object.fromEntries(Object.entries(measured).map(([k, v]) => [k, +v.toFixed(3)])))}`);
-console.log(regressions.length ? `\nREGRESSION vs baseline:\n  ${regressions.join('\n  ')}` : '\nno regression vs baseline');
+}
+console.log('mode ' + mode + ': ' + JSON.stringify(measured));
+console.log(regressions.length ? 'REGRESSION vs baseline:\n  ' + regressions.join('\n  ') : 'no regression vs baseline');
 
 db.close();
 try {

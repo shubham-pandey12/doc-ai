@@ -3,7 +3,7 @@ import { AiServiceError, streamText } from '../llm.js';
 import { escapeXml } from '../prompt.js';
 import type { CitationSource } from './citations.js';
 import { classifyIntent } from './intent.js';
-import { retrievePassages, type HistoryTurn, type RetrievedPassage } from './retrieve.js';
+import { retrievePassages, wholeDocument, type RetrievedPassage } from './retrieve.js';
 
 /**
  * The chat brain. The LLM reads the conversation and the candidate's message and decides what to
@@ -25,6 +25,11 @@ const TOOL_MAX_TOKENS = 512;
 const HISTORY_TURN_CHARS = 4000;
 
 export type AgentStatus = { kind: 'tool'; tool: string; label: string };
+
+export interface HistoryTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
 
 export interface AgentOptions {
   signal?: AbortSignal;
@@ -167,25 +172,19 @@ async function runTool(name: string, args: Record<string, unknown>, ctx: ToolCon
     }
     const documentIds = ids.length ? ids : available.map((d) => d.id);
 
-    let result;
-    if (name === 'read_document') {
-      result = await retrievePassages(ctx.userId, '', { documentIds, intent: { kind: 'wholedoc' } });
-    } else {
-      const query = typeof args.query === 'string' && args.query.trim() ? args.query.trim() : '';
-      if (!query) return 'search_documents needs a "query".';
-      const classified = classifyIntent(query, available.map((d) => d.filename));
-      const intent = classified.kind === 'compare' || classified.kind === 'aggregate'
-        ? { kind: classified.kind, parts: classified.parts }
-        : { kind: 'lookup' as const };
-      result = await retrievePassages(ctx.userId, query, { documentIds, intent });
-    }
+    const query = typeof args.query === 'string' ? args.query.trim() : '';
+    if (name === 'search_documents' && !query) return 'search_documents needs a "query".';
+    const search = name === 'search_documents'
+      ? await retrievePassages(ctx.userId, query, { documentIds, intent: classifyIntent(query, available.map((d) => d.filename)) })
+      : undefined;
+    const read = name === 'read_document' ? wholeDocument(ctx.userId, documentIds) : undefined;
 
-    const passages = result.passages.length ? result.passages : result.closestMatches;
+    const passages = search?.passages ?? read?.passages ?? [];
     if (passages.length === 0) return 'Nothing relevant was found. Try other wording, or read the whole document.';
-    const header = result.passages.length
-      ? ''
-      : 'No passage clearly matches; these are the closest. Use them only if they really answer the question.\n';
-    const summary = result.summaryCoverage;
+    const header = search?.weakMatch
+      ? 'No passage clearly matches; these are the closest. Use them only if they really answer the question.\n'
+      : '';
+    const summary = read?.summaryCoverage;
     const coverage = summary && summary.passagesRead < summary.totalPassages
       ? `\n(The document is long: ${summary.passagesRead} of ${summary.totalPassages} passages, sampled across the whole document, are shown.)`
       : '';

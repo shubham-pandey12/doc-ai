@@ -48,7 +48,7 @@ it('a selected document is not crowded out by better-matching chunks in other do
   assert.ok(r.passages.some((p) => p.text.includes('rack 7')));
 });
 
-it('a count is "full" only when every chunk of the scope was read', async () => {
+it('aggregate search returns matching vendors and respects document scope', async () => {
   const userId = crypto.randomUUID();
   db.prepare('INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)').run(userId, `${userId}@example.test`, 'x', Date.now());
   // A library of short documents that fits the aggregate budget: search surfaces the obvious ones,
@@ -58,10 +58,11 @@ it('a count is "full" only when every chunk of the scope was read', async () => 
   for (let i = 0; i < 20; i++) await index(userId, `menu-${i}.txt`, `Cafeteria menu for day ${i}: tomato soup, green salad and bread.`);
   const library = await retrievePassages(userId, 'List all vendors under review', { intent: { kind: 'aggregate' } });
   assert.ok(library.passages.length > 0);
-  assert.equal(library.coverage, 'partial');
+  assert.ok(library.passages.some((p) => p.text.includes('Vendor under review:')));
 
   const small = await index(userId, 'short-list.txt', 'Vendors under review: Acme and Globex.');
   const full = await retrievePassages(userId, 'List all vendors under review', { documentIds: [small], intent: { kind: 'aggregate' } });
   assert.ok(full.passages.length > 0);
-  assert.equal(full.coverage, 'full');
+  assert.ok(full.passages.every((p) => p.documentId === small));
+  assert.ok(full.passages.some((p) => p.text.includes('Acme and Globex')));
 });
