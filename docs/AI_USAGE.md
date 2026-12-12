@@ -7,6 +7,15 @@ This record describes how AI tools were used to build ViralLens Docs: coding age
 - **Claude Code** and **OpenAI Codex** wrote and refactored most of the backend, frontend and tests from written task briefs. Each change was reviewed against the diff and the test suite before commit; when an agent's report and the code disagreed, the code was treated as the source of truth.
 - The final cleanup (removing the old schema migration and legacy chat fields, then reorganising these docs) was done in reviewed phases: one agent made the change, a second reviewed the diff and re-ran the checks.
 
+## Main prompts
+
+Project-wide rules for the agents are in [CLAUDE.md](../CLAUDE.md). The final cleanup was run as phased task briefs: one agent did the work, a second reviewed the diff, re-ran the checks and committed. Condensed versions of those briefs:
+
+- **Phase 1, remove old code.** "Remove all schema migration and repair logic from `db.ts`, keep `createSchema()` and the re-index on embedding or chunker changes. Delete the migration test and its v4 fixture. Remove legacy citation fields. Run knip and remove unused exports. Don't change behavior. Verify with tests, typecheck, lint, build and a fresh `npm start`; report what you kept and why."
+- **Phase 2, documentation.** "Move the docs into `docs/` with `git mv`. Every fact must come from the current code: read the source before writing. Document every route and every environment variable from the code, not the old docs. Report anything in the old docs that was wrong."
+- **Phase 3, readability.** "Split the 1,000-line chat page, the documents page and the API test file into components, hooks and suites. Replace `console.*` with a leveled logger and remove `any`. Behavior, UI text and CSS classes must not change; the test count must stay at 111."
+- **Final audit.** "Check every requirement in the brief against the code, then run the app against a fresh database: two users, upload, cited answers, follow-ups, an injected instruction inside a document, replacement, deletion."
+
 ## UI design work
 
 - **Google Antigravity** helped audit the existing interface, prepare the redesign, implement React and Tailwind changes, and run browser and API checks.
@@ -21,6 +30,8 @@ The repository's archived design and implementation notes are in commit `d7a296d
 The brief asked for a UI audit, three design concepts, selection of a direction, incremental implementation, and browser and regression verification. It required preserving the Next.js, TypeScript, Tailwind, Express and SQLite stack and the existing authentication, document chat, per-user isolation, replacement and deletion behavior. Proposed interface controls had to reflect the backend contract.
 
 ## Mistakes caught during the work
+
+- **A fallback model that did not exist.** The AI-written default for `GEMINI_FALLBACK_MODELS` was `gemini-flash-lite-latest`. That alias exists on Gemini's v1beta API but not on v1, which the SDK calls. Fake-provider tests can't see this. The final live audit asked a dozen questions on a free key, hit the quota (429), and the fallback returned 404, so the user saw "AI service unavailable" instead of an answer from the next model. The server log showed the 404, the model list from the v1 API confirmed it, and the default became `gemini-3.1-flash-lite,gemini-3.5-flash`.
 
 - **Unsupported controls in the design mockups.** Stitch proposed settings and history navigation, a password-reset link, and confidence and retrieval-score badges. The redesign review compared these elements with the routes and excluded unsupported controls from the implementation. The current contract is documented in the [API reference](API.md).
 - **Stalled connectivity check on Windows.** The redesign record notes that a PowerShell request to the Stitch endpoint stalled. The check was retried using Node.js `fetch`.

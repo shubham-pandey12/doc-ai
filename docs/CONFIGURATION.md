@@ -14,7 +14,7 @@ The backend reads the repository-root `.env` and keeps values already set in the
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | No | Gemini embedding model. A model change requeues indexed documents on startup. |
 | `GEMINI_EMBEDDING_DIM` | `1536` | No | Positive integer for embedding size. Changing it rebuilds the vector table and queues re-indexing. |
 | `GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | No | Primary Gemini generation model when Claude is disabled. |
-| `GEMINI_FALLBACK_MODELS` | `gemini-flash-lite-latest,gemini-3.5-flash` | No | Comma-separated Gemini alternatives, tried in order when the primary model is unavailable under the provider retry policy. |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite,gemini-3.5-flash` | No | Comma-separated Gemini alternatives, tried in order when the primary model is unavailable under the provider retry policy. |
 | `ANTHROPIC_API_KEY` | Empty | Only for Claude | Enables Claude for generation. |
 | `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | No | Claude generation model. Used when the Anthropic key is set. |
 | `RERANKER` | `local` | No | `local` enables cross-encoder reranking. `off` uses fused retrieval order when ranking is needed. |

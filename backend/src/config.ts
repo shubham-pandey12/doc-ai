@@ -26,7 +26,7 @@ const envSchema = z.object({
   GEMINI_EMBEDDING_MODEL: z.string().optional().default('gemini-embedding-001'),
   GEMINI_EMBEDDING_DIM: z.coerce.number().int().positive().default(1536),
   GEMINI_CHAT_MODEL: z.string().optional().default('gemini-3.5-flash-lite'),
-  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-flash-lite-latest,gemini-3.5-flash'),
+  GEMINI_FALLBACK_MODELS: z.string().optional().default('gemini-3.1-flash-lite,gemini-3.5-flash'),
   ANTHROPIC_API_KEY: z.string().optional().default(''),
   ANTHROPIC_MODEL: z.string().optional().default('claude-sonnet-5-5'),
   /** Vector similarity threshold used to decide whether to send the full ranked result set. */
