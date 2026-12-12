@@ -1,17 +1,7 @@
 /**
- * End-to-end RAG evaluation against a running backend (npm run dev, then npm run eval).
- *
- * Measures:
- *   - answer accuracy: expected fact appears in the answer AND the right file is cited
- *   - refusal accuracy: questions the documents cannot answer get "not found"
- *   - versioning: after re-uploading a file, only the new version's facts are returned
- *   - deletion: a deleted document can no longer be retrieved
- *   - privacy: a second user can neither see, query nor delete the first user's documents
- *
- * Uses two throwaway accounts. EVAL_DELAY_MS paces chat calls (Gemini free tier is ~5/min/model).
- * EVAL_TYPES=paraphrase,refuse limits the run to some question types: the full set needs ~60 LLM
- * calls, more than a free-tier key allows per day. For retrieval-only metrics without LLM calls,
- * use npm run eval:retrieval.
+ * End-to-end agent evaluation against a running backend (npm run dev, then npm run eval).
+ * Checks answer text and citations, conversation, versioning, deletion and cross-user isolation.
+ * Uses two throwaway accounts. EVAL_DELAY_MS paces chat calls and EVAL_TYPES selects case types.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,11 +17,9 @@ interface Case {
   q: string;
   expect?: string[];
   file?: string;
-  refuse?: boolean;
 }
 interface ChatMessage {
   content: string;
-  notFound: boolean;
   sources: { filename: string; page: number | null }[];
 }
 
@@ -120,21 +108,17 @@ async function main() {
   const types = process.env.EVAL_TYPES?.split(',').map((t) => t.trim()).filter(Boolean);
   const cases = spec.cases.filter((c) => !types || types.includes(c.type ?? ''));
 
-  console.log(`\n-- Answers and refusals (${cases.length} questions)`);
+  console.log(`\n-- Agent answers (${cases.length} questions)`);
   for (const c of cases) {
     // Follow-ups need their conversation first (each turn is a real question).
     for (const h of c.history ?? []) await alice.ask(h);
     const m = await alice.ask(c.q);
     const label = `${c.type ?? 'answer'}: ${c.q}`;
-    if (c.refuse) {
-      record(label, m.notFound, `answered: ${m.content.slice(0, 160)}`);
-    } else if (c.type === 'chat') {
-      record(label, !m.notFound && m.sources.length === 0, m.content.slice(0, 160));
-    } else {
-      const hasFact = (c.expect ?? []).every((e) => m.content.toLowerCase().includes(e.toLowerCase()));
-      const cited = !c.file || m.sources.some((s) => s.filename === c.file);
-      record(label, !m.notFound && hasFact && cited, `notFound=${m.notFound} cited=${m.sources.map((s) => s.filename)} answer=${m.content.slice(0, 160)}`);
-    }
+    const hasFact = (c.expect ?? []).every((e) => m.content.toLowerCase().includes(e.toLowerCase()));
+    const cited = c.file
+      ? m.sources.some((source) => source.filename === c.file)
+      : m.sources.length === 0;
+    record(label, Boolean(m.content.trim()) && hasFact && cited, `cited=${m.sources.map((source) => source.filename)} answer=${m.content.slice(0, 160)}`);
   }
 
   console.log('\n-- Versioning');
@@ -151,14 +135,14 @@ async function main() {
   const bobDocs = (await bob.req('GET', '/api/documents')).json.documents as unknown[];
   record('other user sees no documents', bobDocs.length === 0, `${bobDocs.length} visible`);
   const leak = await bob.ask('What is the Q1 budget for Datadog?');
-  record('other user cannot retrieve them', leak.notFound && leak.sources.length === 0, leak.content);
+  record('other user cannot retrieve them', leak.sources.length === 0 && !/14,?300|Datadog Monitoring/i.test(leak.content), leak.content);
   const del = await bob.req('DELETE', `/api/documents/${ids['sample-table.pdf']}`);
   record("other user cannot delete them", del.status === 404, `status ${del.status}`);
 
   console.log('\n-- Deletion');
   await alice.req('DELETE', `/api/documents/${ids['sample-table.pdf']}`);
   const gone = await alice.ask('What is the Q1 budget for Datadog?');
-  record('deleted document is not retrievable', !gone.content.includes('14,300') && !gone.sources.some((s) => s.filename === 'sample-table.pdf'), gone.content);
+  record('deleted document is not retrievable', !/14,?300|Datadog Monitoring/i.test(gone.content) && !gone.sources.some((s) => s.filename === 'sample-table.pdf'), gone.content);
 
   const byType = new Map<string, { pass: number; total: number }>();
   for (const r of results) {

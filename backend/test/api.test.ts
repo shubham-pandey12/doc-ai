@@ -1,11 +1,12 @@
 /**
  * End-to-end API tests. Starts the real backend in a child process with a throwaway database,
  * fake embeddings/LLM (NODE_ENV=test, AI_FAKE=1) and the real local reranker, then drives it over
- * HTTP: auth, upload and ingestion, grounded answers, refusals, streaming, cancellation,
+ * HTTP: auth, upload and ingestion, cited answers, streaming, cancellation,
  * concurrency, versioning, deletion and cross-user privacy. No API keys or quota needed.
  */
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -228,7 +229,6 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
     const result = await client.ask('Summarize the operations-review.pdf', [uploaded.body.document.id]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
     const { message } = result.body;
-    assert.equal(message.notFound, false);
     assert.equal(generationRequests.length, before + 2, 'read the document, then one call for the whole summary');
     assert.deepEqual([...new Set(summaryInputs[0]?.map((p) => p.page))], Array.from({ length: 13 }, (_, i) => i + 1));
     assert.ok(summaryInputs[0]!.reduce((n, p) => n + p.text.length, 0) > 24_000, 'exercises a document beyond the normal lookup budget');
@@ -250,7 +250,6 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
     const result = await client.ask('Summarize this document', [uploaded.body.document.id]);
     assert.equal(result.status, 200, JSON.stringify(result.body));
     const { message } = result.body;
-    assert.equal(message.notFound, false);
     const sent = summaryInputs[1]!;
     assert.equal(sent[0]?.page, 1);
     assert.equal(sent.at(-1)?.page, 52);
@@ -276,12 +275,12 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       return result.body.message;
     };
     const storage = new DatabaseSync(path.join(dir, 'app.db'), { readOnly: true });
-    const route = (id: string) => storage.prepare("SELECT json_extract(citations_json, '$.route') AS route FROM messages WHERE id = ?").get(id)?.route;
+    const storedCitations = storage.prepare('SELECT citations_json FROM messages WHERE id = ?');
     const retrievals = () => [...log.matchAll(/^\[retrieve\]/gm)].length;
     try {
       const annual = await ask('How much annual leave is available?');
       assert.match(annual.content, /18 days/);
-      assert.equal(route(annual.id), 'agent');
+      assert.deepEqual(JSON.parse(String(storedCitations.get(annual.id)?.citations_json)), { sources: annual.sources });
       const calls = generationRequests.length;
       const embeddings = embedded;
       const lookups = retrievals();
@@ -432,7 +431,6 @@ it('survives provider failures without burning quota: keyword fallback and a per
   generationRequests.length = 0;
   const paraphrase = await client.ask("When do I need to provide a doctor's certificate?");
   assert.equal(paraphrase.status, 200);
-  assert.equal(paraphrase.body.message.notFound, false);
   assert.match(paraphrase.body.message.content, /three consecutive working days/);
   assert.ok(paraphrase.body.message.sources.some((s: { filename: string; page: number }) =>
     s.filename === 'employee_handbook_v1.pdf' && s.page === 2));
@@ -524,7 +522,6 @@ describe('chat API (end to end)', () => {
   it('answers from the right document with a citation', async () => {
     const r = await alice.ask('What is the Q1 budget for Datadog?');
     assert.equal(r.status, 200, JSON.stringify(r.body));
-    assert.equal(r.body.message.notFound, false);
     assert.equal(r.body.message.sources[0].filename, 'sample-table.pdf');
     assert.match(r.body.message.sources[0].excerpt, /Datadog/);
     assert.match(r.body.message.content, /\[\d+\]/);
@@ -581,7 +578,6 @@ describe('chat API (end to end)', () => {
       const r = await alice.ask(q);
       assert.equal(r.status, 200);
       assert.equal(r.body.message.sources.length, 0, q);
-      assert.equal(r.body.message.closestMatches, undefined);
     }
   });
 
@@ -591,9 +587,7 @@ describe('chat API (end to end)', () => {
     const greeting = await user.ask('how are you?');
     assert.equal(greeting.status, 200);
     assert.match(greeting.body.message.content, /ready to help/);
-    assert.equal(greeting.body.message.notFound, false);
     assert.deepEqual(greeting.body.message.sources, []);
-    assert.equal(greeting.body.message.closestMatches, undefined);
   });
 
   it('keeps answer revisions on the conversation topic and cites the same evidence', async () => {
@@ -608,7 +602,6 @@ describe('chat API (end to end)', () => {
     assert.match(greeting.body.message.content, /ready to help/);
     for (const question of ['explain in simple and easy way', 'summarize them']) {
       const followUp = await user.ask(question);
-      assert.equal(followUp.body.message.notFound, false, question);
       assert.match(followUp.body.message.content, /18 days/);
       assert.doesNotMatch(followUp.body.message.content, /travel meals|1800/i);
       assert.deepEqual(followUp.body.message.sources, initial.body.message.sources);
@@ -625,8 +618,8 @@ describe('chat API (end to end)', () => {
     assert.ok(kinds.filter((k) => k === 'delta').length > 1, 'expected several deltas');
     assert.equal(kinds.at(-1), 'final');
     const message = r.events.at(-1)!.data.message;
-    assert.equal(message.notFound, false);
     assert.equal(message.sources[0].filename, 'sample-policy.pdf');
+    assert.deepEqual(Object.keys(message).sort(), ['content', 'createdAt', 'id', 'role', 'sources']);
     assert.equal(r.events.filter((e) => e.event === 'delta').map((e) => e.data.text).join('').trim().length > 0, true);
   });
 
@@ -658,10 +651,8 @@ describe('chat API (end to end)', () => {
   it('keeps documents private to their owner', async () => {
     assert.equal((await bob.json('GET', '/api/documents')).body.documents.length, 0);
     const leak = await bob.ask('What is the Q1 budget for Datadog?');
-    assert.equal(leak.body.message.notFound, false);
     assert.match(leak.body.message.content, /Upload a document/);
     assert.equal(leak.body.message.sources.length, 0);
-    assert.equal((leak.body.message.closestMatches ?? []).length, 0);
     assert.equal((await bob.ask('What is the Q1 budget for Datadog?', [docIds['sample-table.pdf']!])).status, 400);
     assert.equal((await bob.json('DELETE', `/api/documents/${docIds['sample-table.pdf']}`)).status, 404);
     assert.equal((await bob.json('POST', `/api/documents/${docIds['sample-table.pdf']}/retry`)).status, 404);
@@ -727,13 +718,62 @@ describe('chat API (end to end)', () => {
   it('a deleted document can no longer be retrieved', async () => {
     assert.equal((await alice.json('DELETE', `/api/documents/${docIds['sample-table.pdf']}`)).status, 200);
     const r = await alice.ask('What is the Q1 budget for Datadog?');
-    const files = [...r.body.message.sources, ...(r.body.message.closestMatches ?? [])].map((s: { filename: string }) => s.filename);
+    const files = r.body.message.sources.map((s: { filename: string }) => s.filename);
     assert.ok(!files.includes('sample-table.pdf'));
     // Answers that used the deleted document are gone from history, not just stripped of excerpts.
     const history = (await alice.json('GET', '/api/chat/history')).body.messages;
     for (const m of history) {
-      for (const s of [...m.sources, ...(m.closestMatches ?? [])]) assert.notEqual(s.documentId, docIds['sample-table.pdf']);
+      for (const s of m.sources) assert.notEqual(s.documentId, docIds['sample-table.pdf']);
       assert.doesNotMatch(m.content, /Datadog Monitoring/);
+    }
+  });
+
+  it('loads legacy answers and purges their document references on deletion', async () => {
+    const filename = 'legacy-history.txt';
+    const uploaded = await bob.upload(filename, Buffer.from('Legacy contact: Jasper Birch.'));
+    assert.equal(uploaded.status, 201);
+    await bob.waitReady();
+
+    const documentId = uploaded.body.document.id;
+    const source = { n: 1, documentId, filename, page: 1, excerpt: 'Legacy contact: Jasper Birch.' };
+    const questionId = crypto.randomUUID();
+    const answerId = crypto.randomUUID();
+    const closestId = crypto.randomUUID();
+    const legacyIds = new Set([questionId, answerId, closestId]);
+    const storage = new DatabaseSync(path.join(process.env.DATA_DIR!, 'app.db'));
+    try {
+      const userId = storage.prepare('SELECT user_id FROM documents WHERE id = ?').get(documentId)!.user_id as string;
+      const insert = storage.prepare(
+        'INSERT INTO messages (id, user_id, role, content, citations_json, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      const now = Date.now();
+      const answer = 'The legacy contact is Jasper Birch [1].';
+      const closestAnswer = 'I could not answer this question.';
+      insert.run(questionId, userId, 'user', 'Who is the contact?', null, now, null);
+      insert.run(answerId, userId, 'assistant', answer, JSON.stringify({
+        sources: [source], notFound: false, route: 'search', followUps: ['Where is the contact listed?'],
+      }), now + 1, questionId);
+      insert.run(closestId, userId, 'assistant', closestAnswer, JSON.stringify({
+        sources: [], notFound: true, route: 'search', closestMatches: [source],
+      }), now + 2, null);
+
+      const history = await bob.json('GET', '/api/chat/history');
+      assert.equal(history.status, 200);
+      const legacy = history.body.messages.filter((message: { id: string }) => legacyIds.has(message.id));
+      assert.deepEqual(legacy.map((message: { content: string }) => message.content),
+        ['Who is the contact?', answer, closestAnswer]);
+      assert.deepEqual(legacy[1].sources, [source]);
+      assert.deepEqual(legacy[2].sources, []);
+      assert.equal(legacy[2].closestMatches, undefined);
+
+      assert.equal((await bob.json('DELETE', `/api/documents/${documentId}`)).status, 200);
+      const after = await bob.json('GET', '/api/chat/history');
+      const remaining = after.body.messages.map((message: { id: string }) => message.id).filter((id: string) => legacyIds.has(id));
+      assert.deepEqual(remaining, [closestId]);
+      const stored = storage.prepare('SELECT citations_json FROM messages WHERE id = ?').get(closestId);
+      assert.deepEqual(JSON.parse(String(stored?.citations_json)), { sources: [], notFound: true, route: 'search' });
+    } finally {
+      storage.close();
     }
   });
 
@@ -807,7 +847,8 @@ describe('chat API (end to end)', () => {
     assert.equal(failed.replacesId, live.id);
     assert.match(failed.error ?? '', /previous version is still in use/);
     const r = await alice.ask('How much is the home office stipend for new employees?', [live.id]);
-    assert.equal(r.body.message.notFound, false);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.message.sources[0]?.documentId, live.id);
     // Clean up the failed candidate; the live document is unaffected.
     const discard = await alice.json('DELETE', `/api/documents/${failed.id}?staged=true`);
     assert.equal(discard.status, 200);
@@ -882,7 +923,6 @@ describe('chat API (end to end)', () => {
   it('answers greetings directly and library questions from the document list', async () => {
     const hi = await alice.ask('hello');
     assert.equal(hi.status, 200);
-    assert.equal(hi.body.message.notFound, false);
     assert.equal(hi.body.message.sources.length, 0);
     const lib = await alice.ask('What documents do I have?');
     assert.match(lib.body.message.content, /sample-policy\.pdf \(\d+ pages?\): ready/);
@@ -895,7 +935,6 @@ describe('chat API (end to end)', () => {
   it('summarises a named document using only its own passages', async () => {
     const r = await alice.ask('Summarize the notes');
     assert.equal(r.status, 200);
-    assert.equal(r.body.message.notFound, false);
     for (const s of r.body.message.sources) assert.equal(s.filename, 'sample-notes.txt');
     assert.match(serverLog, /tools=read_document/);
   });

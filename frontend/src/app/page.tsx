@@ -164,7 +164,7 @@ export default function LandingPage() {
               transition={{ duration: 0.42, delay: 0.12 }}
               className="mx-auto mt-5 max-w-2xl text-base leading-relaxed text-[var(--text-secondary)] sm:text-lg"
             >
-              Upload PDF, TXT, and Markdown files into your isolated workspace. ViralLens Docs combines hybrid vector and keyword search with a server-side grounding guard so every claim links directly to its source passage.
+              Upload PDF, TXT, and Markdown files into your isolated workspace. The assistant searches your documents and links cited passages so you can check the answer.
             </motion.p>
 
             <motion.div
@@ -395,7 +395,7 @@ export default function LandingPage() {
                 step: '02',
                 icon: SearchCheck,
                 title: 'Hybrid Search & Grounding',
-                body: 'Combines vector similarity search and BM25 keyword retrieval with reciprocal-rank fusion, optional reranking, and a server-side grounding guard.',
+                body: 'Combines vector similarity search and BM25 keyword retrieval with reciprocal-rank fusion and a local reranker.',
               },
               {
                 step: '03',
@@ -475,8 +475,8 @@ export default function LandingPage() {
                 },
                 {
                   icon: ShieldAlert,
-                  title: 'Explicit refusal when evidence is missing',
-                  body: "If your documents don't support an answer, the app refuses rather than guessing and highlights the distinction clearly.",
+                  title: 'Clear answers when document evidence is limited',
+                  body: 'The assistant can search again, read a file, or explain what the documents cover.',
                 },
               ].map((item, idx) => {
                 const Icon = item.icon;

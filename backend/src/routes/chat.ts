@@ -28,15 +28,11 @@ interface MessageRow {
   created_at: number;
 }
 
-export interface AssistantMessage {
+interface AssistantMessage {
   id: string;
   role: 'assistant';
   content: string;
   sources: CitationSource[];
-  notFound: boolean;
-  closestMatches?: CitationSource[];
-  /** Suggested next questions the documents can answer. */
-  followUps?: string[];
   createdAt: number;
 }
 
@@ -157,13 +153,10 @@ async function answerTurn(
     role: 'assistant',
     content,
     sources,
-    notFound: false,
     createdAt: now + 1,
   };
   const payload: StoredCitationsPayload = {
     sources,
-    notFound: false,
-    route: 'agent',
     ...(result.mentionedFilenames.length ? { libraryFilenames: result.mentionedFilenames } : {}),
   };
 
@@ -333,7 +326,6 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
           role: 'user' as const,
           content: row.content,
           sources: [] as CitationSource[],
-          notFound: false,
           createdAt: row.created_at,
         };
       }
@@ -343,9 +335,6 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
         role: 'assistant' as const,
         content: row.content,
         sources: parsed.sources,
-        notFound: parsed.notFound,
-        ...(parsed.closestMatches ? { closestMatches: parsed.closestMatches } : {}),
-        ...(parsed.followUps ? { followUps: parsed.followUps } : {}),
         createdAt: row.created_at,
       };
     });

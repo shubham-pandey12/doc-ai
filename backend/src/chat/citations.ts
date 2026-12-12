@@ -16,29 +16,28 @@ export interface CitationSource {
 
 export interface StoredCitationsPayload {
   sources: CitationSource[];
-  notFound: boolean;
-  general?: boolean;
-  route?: 'reply' | 'revise' | 'search' | 'meta' | 'agent';
-  closestMatches?: CitationSource[];
-  /** Filenames included in a saved library overview. */
+  /** Filenames mentioned in saved answers. */
   libraryFilenames?: string[];
-  /** Suggested next questions; written from the cited documents, so removed when one is replaced. */
+  // Legacy fields can still occur in saved rows. Closest passages and suggestions are
+  // scrubbed when their documents change, even though the UI only shows the saved answer.
+  notFound?: boolean;
+  route?: 'reply' | 'revise' | 'search' | 'meta';
+  closestMatches?: CitationSource[];
   followUps?: string[];
 }
 
 export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
   if (!raw) {
-    return { sources: [], notFound: false };
+    return { sources: [] };
   }
   try {
     const parsed = JSON.parse(raw) as Partial<StoredCitationsPayload> | CitationSource[];
     if (Array.isArray(parsed)) {
-      return { sources: parsed, notFound: false };
+      return { sources: parsed };
     }
     return {
       sources: Array.isArray(parsed.sources) ? parsed.sources : [],
-      notFound: Boolean(parsed.notFound),
-      general: parsed.general === true,
+      notFound: parsed.notFound === undefined ? undefined : Boolean(parsed.notFound),
       route: parsed.route === 'reply' || parsed.route === 'revise' || parsed.route === 'search' || parsed.route === 'meta'
         ? parsed.route : undefined,
       closestMatches: Array.isArray(parsed.closestMatches) ? parsed.closestMatches : undefined,
@@ -46,7 +45,7 @@ export function parseCitationsJson(raw: string | null): StoredCitationsPayload {
       followUps: Array.isArray(parsed.followUps) ? parsed.followUps.filter((q): q is string => typeof q === 'string') : undefined,
     };
   } catch {
-    return { sources: [], notFound: false };
+    return { sources: [] };
   }
 }
 

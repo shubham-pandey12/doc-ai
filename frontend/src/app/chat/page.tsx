@@ -143,11 +143,11 @@ function DraftAnswer({ typing, onGrow }: { typing: { current: TypingState }; onG
   }, [typing]);
   useLayoutEffect(onGrow, [text, onGrow]);
   const message = useMemo<ChatMessage>(
-    () => ({ id: 'draft', role: 'assistant', content: text.replace(CITATION_MARKS, ''), sources: [], notFound: false }),
+    () => ({ id: 'draft', role: 'assistant', content: text.replace(CITATION_MARKS, ''), sources: [] }),
     [text],
   );
   return (
-    <MessageCard message={message} isSelectedMessage={false} activeCitation={null} onInspectCitation={noop} onOpenSources={noop} busy />
+    <MessageCard message={message} isSelectedMessage={false} activeCitation={null} onInspectCitation={noop} onOpenSources={noop} />
   );
 }
 
@@ -417,7 +417,6 @@ function ChatWorkspaceInner() {
       role: 'user',
       content: trimmed,
       sources: [],
-      notFound: false,
     };
     setMessages((prev) => [...prev, optimisticUserMsg]);
     if (!overrideText) setInput('');
@@ -851,7 +850,7 @@ function ChatWorkspaceInner() {
                 </div>
               </motion.div>
             ) : (
-              messages.map((msg, idx) => (
+              messages.map((msg) => (
                 <MessageCard
                   key={msg.id}
                   message={msg}
@@ -859,8 +858,6 @@ function ChatWorkspaceInner() {
                   activeCitation={activeCitation}
                   onInspectCitation={handleInspectCitation}
                   onOpenSources={handleOpenSources}
-                  onAskFollowUp={idx === messages.length - 1 ? (q) => void submitQuestion(q) : undefined}
-                  busy={sending}
                   animateIn={!streamedIds.current.has(msg.id)}
                 />
               ))

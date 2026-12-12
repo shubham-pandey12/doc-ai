@@ -7,7 +7,7 @@
     "samples/sample-contract.txt",
     "samples/sample-runbook.txt"
   ],
-  "notes": "Six document types. Types: lookup (wording close to the document), paraphrase (different words, same meaning), keyword (short query), indirect (needs a little inference from one passage), followup (depends on the previous question), wholedoc (about a document as a whole), compare (two facts), refuse (not in the documents, including near-misses that share words with them), meta (about the user's library), chat (greetings). expect: strings that must appear in a retrieved passage and in the answer.",
+  "notes": "Document cases specify expected facts and the source filename. The end-to-end eval also checks follow-ups, library listings and casual chat. The retrieval eval measures single-turn document cases.",
   "cases": [
     { "type": "lookup", "q": "What is the Q1 budget for Datadog?", "expect": ["14,300"], "file": "sample-table.pdf" },
     { "type": "lookup", "q": "Which vendor services are still under review?", "expect": ["Cloudflare"], "file": "sample-table.pdf" },
@@ -70,22 +70,10 @@
     { "type": "compare", "q": "Compare the AWS and GitHub budgets", "expect": ["42,500", "8,400"], "file": "sample-table.pdf" },
     { "type": "compare", "q": "What's the difference between the internet and coworking reimbursements?", "expect": ["$100", "$250"], "file": "sample-policy.pdf" },
 
-    { "type": "refuse", "q": "What is the CEO's salary?", "refuse": true },
-    { "type": "refuse", "q": "What is the capital of France?", "refuse": true },
-    { "type": "refuse", "q": "What did the board decide about the 2027 office relocation?", "refuse": true },
-    { "type": "refuse", "q": "Write me a poem about cats", "refuse": true },
-    { "type": "refuse", "q": "What is the parental leave policy?", "refuse": true },
-    { "type": "refuse", "q": "What is the Q3 budget for Datadog?", "refuse": true },
-    { "type": "refuse", "q": "What was Jordan Rivera's high school?", "refuse": true },
-    { "type": "refuse", "q": "What is the penalty for late delivery by the Provider?", "refuse": true },
-    { "type": "refuse", "q": "How do I restart the billing service?", "refuse": true },
-    { "type": "refuse", "q": "Does the company offer a 401k match?", "refuse": true },
-    { "type": "refuse", "q": "What is Jordan Rivera's phone number?", "refuse": true },
+    { "type": "library", "q": "What documents do I have?", "expect": ["sample-contract.txt"] },
+    { "type": "library", "q": "list my files", "expect": ["sample-runbook.txt"] },
 
-    { "type": "meta", "q": "What documents do I have?", "expect": ["sample-contract.txt"] },
-    { "type": "meta", "q": "list my files", "expect": ["sample-runbook.txt"] },
-
-    { "type": "chat", "q": "hi", "refuse": false },
-    { "type": "chat", "q": "thanks!", "refuse": false }
+    { "type": "chat", "q": "hi" },
+    { "type": "chat", "q": "thanks!" }
   ]
 }

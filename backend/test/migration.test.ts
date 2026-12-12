@@ -216,7 +216,6 @@ describe('v4 database migration', () => {
       const answer = await request('/chat', 'Who is the escalation contact?');
       assert.equal(answer.status, 200);
       const { message } = await answer.json();
-      assert.equal(message.notFound, false);
       assert.ok(message.content.includes(text[i]!.slice(0, -1)));
       assert.deepEqual(message.sources.map((source: { filename: string }) => source.filename), [filename]);
     }
