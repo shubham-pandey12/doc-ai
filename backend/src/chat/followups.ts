@@ -45,10 +45,11 @@ export function parseFollowUps(text: string, question: string): string[] {
     return [];
   }
   if (!Array.isArray(parsed)) return [];
+  const items: readonly unknown[] = parsed;
   const norm = (q: string) => q.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   const seen = new Set([norm(question)]);
   const out: string[] = [];
-  for (const item of parsed) {
+  for (const item of items) {
     if (typeof item !== 'string') continue;
     const q = item.replace(/\s+/g, ' ').trim();
     if (q.length < 8 || q.length > 140 || !q.endsWith('?') || seen.has(norm(q))) continue;
@@ -66,14 +67,16 @@ export async function suggestFollowUps(
   sources: CitationSource[],
   signal?: AbortSignal,
 ): Promise<string[]> {
-  const cited = sources.filter((s) => s.excerpt && !s.deleted);
+  const cited = sources.filter((source): source is CitationSource & { excerpt: string } =>
+    Boolean(source.excerpt) && !source.deleted,
+  );
   if (cited.length === 0) return [];
   const headings = sectionHeadings(userId, [...new Set(cited.map((s) => s.documentId))]);
   const prompt = [
     `<question>${escape(question)}</question>`,
     `<answer>${escape(answer.slice(0, 2000))}</answer>`,
     '<passages>',
-    ...cited.map((s) => `<passage section="${escape(s.section ?? '')}">\n${escape(s.excerpt!.slice(0, EXCERPT_CHARS))}\n</passage>`),
+    ...cited.map((s) => `<passage section="${escape(s.section ?? '')}">\n${escape(s.excerpt.slice(0, EXCERPT_CHARS))}\n</passage>`),
     '</passages>',
     `<section_headings>\n${headings.map(escape).join('\n')}\n</section_headings>`,
     '<followups_request/>',

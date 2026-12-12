@@ -48,7 +48,7 @@ export function purgeDocumentFromHistory(userId: string, documentIds: Set<string
       `SELECT id, citations_json, reply_to FROM messages
        WHERE user_id = ? AND role = 'assistant' AND citations_json IS NOT NULL`,
     )
-    .all(userId) as unknown as { id: string; citations_json: string; reply_to: string | null }[];
+    .all(userId) as { id: string; citations_json: string; reply_to: string | null }[];
   const deleteMessage = db.prepare('DELETE FROM messages WHERE id = ? AND user_id = ?');
   const deleteQuestion = db.prepare("DELETE FROM messages WHERE id = ? AND user_id = ? AND role = 'user'");
   let removed = 0;
@@ -72,7 +72,7 @@ export function scrubDocumentCitations(userId: string, documentId: string): void
        FROM messages
        WHERE user_id = ? AND citations_json IS NOT NULL`,
     )
-    .all(userId) as unknown as { id: string; citations_json: string }[];
+    .all(userId) as { id: string; citations_json: string }[];
 
   const updateStmt = db.prepare(
     'UPDATE messages SET citations_json = ? WHERE id = ? AND user_id = ?',

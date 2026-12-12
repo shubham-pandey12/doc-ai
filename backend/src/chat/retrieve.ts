@@ -3,6 +3,7 @@ import { EMBED_SPACE, db } from '../db.js';
 import { embedQueries } from '../ingest/embed.js';
 import { identifiersIn, type SearchIntent } from './intent.js';
 import { rerankScores } from './reranker.js';
+import { logger } from '../logger.js';
 
 /**
  * Hybrid retrieval fuses scoped vector and keyword rankings, removes near-duplicates and
@@ -50,7 +51,7 @@ const SUMMARY_INPUT_BYTES = 96_000;
 /** Reranker score at which a passage clearly answers the question. */
 const HIGH_RELEVANCE = 0;
 
-interface ChunkRow {
+type ChunkRow = {
   id: number;
   document_id: string;
   filename: string;
@@ -59,7 +60,7 @@ interface ChunkRow {
   page_start: number | null;
   page_end: number | null;
   text: string;
-}
+};
 
 function loadChunks(userId: string, ids: number[], documentIds?: string[]): Map<number, ChunkRow> {
   if (ids.length === 0) return new Map();
@@ -71,7 +72,7 @@ function loadChunks(userId: string, ids: number[], documentIds?: string[]): Map<
        WHERE c.id IN (${ids.map(() => '?').join(',')})
          AND c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ? ${docFilter}`,
     )
-    .all(...ids, userId, userId, EMBED_SPACE, ...(documentIds ?? [])) as unknown as ChunkRow[];
+    .all(...ids, userId, userId, EMBED_SPACE, ...(documentIds ?? [])) as ChunkRow[];
   return new Map(rows.map((r) => [r.id, r]));
 }
 
@@ -145,7 +146,7 @@ function keywordSearch(userId: string, query: string, k: number, documentIds?: s
       .all(match, userId, ...scope.args, k) as { rowid: number }[];
     return rows.map((r) => Number(r.rowid));
   } catch (err) {
-    console.warn('[retrieve] keyword search failed:', (err as Error).message);
+    logger.warn('retrieve', 'keyword search failed:', (err as Error).message);
     return [];
   }
 }
@@ -226,7 +227,7 @@ export async function retrievePassages(
     const status = (err as { status?: number }).status;
     if (typeof status !== 'number') throw err;
     embeddingUnavailable = true;
-    console.warn(`[retrieve] embeddings unavailable, searching by keywords only: ${status}`);
+    logger.warn('retrieve', `embeddings unavailable, searching by keywords only: ${status}`);
   }
   const t1 = Date.now();
 
@@ -301,7 +302,7 @@ export async function retrievePassages(
     })),
     ms: { embed: t1 - t0, searchAndRerank: t2 - t1 },
   };
-  console.log('[retrieve]', JSON.stringify(debug));
+  logger.info('retrieve', JSON.stringify(debug));
 
   return { passages, weakMatch: !relevant };
 }
@@ -341,7 +342,7 @@ function expandSections(userId: string, top: RetrievedPassage[]): RetrievedPassa
            AND d.status = 'ready' AND d.embed_space = ?
          ORDER BY c.idx`,
       )
-      .all(s.documentId, s.headingPath, userId, userId, EMBED_SPACE) as unknown as ChunkRow[];
+      .all(s.documentId, s.headingPath, userId, userId, EMBED_SPACE) as ChunkRow[];
     let prev: RetrievedPassage | null = null;
     for (const r of rows) {
       const base = toPassage(r, null);
@@ -390,7 +391,7 @@ function wholeScope(userId: string, documentIds?: string[]): RetrievedPassage[] 
       `SELECT c.id, c.document_id, d.filename, c.heading_path, c.kind, c.page_start, c.page_end, c.text
        ${base} ORDER BY d.filename COLLATE NOCASE, c.document_id, c.idx`,
     )
-    .all(...args) as unknown as ChunkRow[];
+    .all(...args) as ChunkRow[];
   const passages: RetrievedPassage[] = [];
   for (const r of rows) {
     const prev = passages[passages.length - 1];
@@ -401,7 +402,7 @@ function wholeScope(userId: string, documentIds?: string[]): RetrievedPassage[] 
   }
   if (passages.reduce((n, p) => n + p.text.length, 0) > limit) return null;
   const debug = { intent: 'whole-scope', documents: new Set(rows.map((r) => r.document_id)).size, passages: passages.length, chars: size.n };
-  console.log('[retrieve]', JSON.stringify(debug));
+  logger.info('retrieve', JSON.stringify(debug));
   return passages;
 }
 
@@ -414,7 +415,7 @@ export function wholeDocument(userId: string, documentIds: string[]) {
      WHERE c.user_id = ? AND d.user_id = ? AND d.status = 'ready' AND d.embed_space = ?
        AND d.id IN (${documentIds.map(() => '?').join(',')})
      ORDER BY d.filename COLLATE NOCASE, d.id, c.idx`,
-  ).all(userId, userId, EMBED_SPACE, ...documentIds) as unknown as {
+  ).all(userId, userId, EMBED_SPACE, ...documentIds) as {
     id: number; document_id: string; page_start: number | null; page_end: number | null; pages: number | null; bytes: number;
   }[];
 
@@ -457,6 +458,6 @@ export function wholeDocument(userId: string, documentIds: string[]) {
     return chunk ? [toPassage(chunk, null)] : [];
   });
   const summaryCoverage = { passagesRead: passages.length, totalPassages: rows.length, unindexedPages };
-  console.log('[retrieve]', JSON.stringify({ intent: 'wholedoc', documents: documentIds.length, ...summaryCoverage }));
+  logger.info('retrieve', JSON.stringify({ intent: 'wholedoc', documents: documentIds.length, ...summaryCoverage }));
   return { passages, summaryCoverage };
 }

@@ -9,6 +9,7 @@ import { missingAiKeys } from '../config.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
 import { AiServiceError } from '../llm.js';
 import { clearQueryCache } from '../ingest/embed.js';
+import { logger } from '../logger.js';
 
 const router = Router();
 
@@ -21,13 +22,13 @@ const chatBodySchema = z.object({
   documentIds: z.array(z.string().min(1).max(100)).max(200).optional(),
 });
 
-interface MessageRow {
+type MessageRow = {
   id: string;
   role: 'user' | 'assistant';
   content: string;
   citations_json: string | null;
   created_at: number;
-}
+};
 
 interface AssistantMessage {
   id: string;
@@ -111,7 +112,7 @@ export function recentHistory(userId: string, scope?: string[]): (HistoryTurn & 
 })[] {
   const rows = db
     .prepare('SELECT id, role, content, citations_json FROM messages WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 20')
-    .all(userId) as unknown as Pick<MessageRow, 'id' | 'role' | 'content' | 'citations_json'>[];
+    .all(userId) as Pick<MessageRow, 'id' | 'role' | 'content' | 'citations_json'>[];
   const inScope = scope && scope.length > 0 ? new Set(scope) : null;
   return rows
     .map(({ citations_json, ...row }) => ({ ...row, citations: parseCitationsJson(citations_json) }))
@@ -212,9 +213,7 @@ async function answerTurn(
     insert.run(message.id, userId, 'assistant', content, JSON.stringify(payload), message.createdAt, questionId);
   });
 
-  console.log(
-    `[chat] answered in ${Date.now() - started}ms (llm=${result.llmCalls}, tools=${result.toolNames.join(',') || 'none'}, sources=${sources.length})`,
-  );
+  logger.info('chat', `answered in ${Date.now() - started}ms (llm=${result.llmCalls}, tools=${result.toolNames.join(',') || 'none'}, sources=${sources.length})`);
   const deferred = async (signal?: AbortSignal) => {
     if (!options.deferFollowUps) return followUps;
     const late = await suggestFollowUps(userId, question, result.content, sources, signal);
@@ -266,7 +265,7 @@ function prepare(req: Request): { userId: string; question: string; documentIds?
 
 function logFailure(err: unknown, e: ChatError): void {
   // Code, status and error type only: a provider's message can quote the prompt (logs carry no document text).
-  if (e.status >= 500 || e.code.startsWith('ai_')) console.error(`[chat] ${e.code} ${e.status} ${err instanceof Error ? err.name : typeof err}`);
+  if (e.status >= 500 || e.code.startsWith('ai_')) logger.error('chat', `${e.code} ${e.status} ${err instanceof Error ? err.name : typeof err}`);
 }
 
 router.use(requireAuth);
@@ -357,7 +356,7 @@ router.post('/stream', async (req: Request, res: Response) => {
     }
   } catch (err) {
     if (controller.signal.aborted) {
-      console.log('[chat] client disconnected; answer cancelled and not saved');
+      logger.info('chat', 'client disconnected; answer cancelled and not saved');
     } else {
       const e = toChatError(err);
       logFailure(err, e);
@@ -381,7 +380,7 @@ router.get('/history', (req: Request, res: Response, next: NextFunction) => {
          ORDER BY created_at DESC
          LIMIT 100`,
       )
-      .all(req.userId!) as unknown as MessageRow[];
+      .all(req.userId!) as MessageRow[];
 
     rows.reverse();
 

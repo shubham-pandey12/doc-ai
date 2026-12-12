@@ -37,7 +37,7 @@ Run `npm test` from the root or `npm --workspace=backend test`. The backend runs
 
 | File | Coverage |
 | --- | --- |
-| [api.test.ts](../backend/test/api.test.ts) | Authentication, upload, indexing, citations, streaming, cancellation, replacement, deletion, history and provider failures. |
+| [api.test.ts](../backend/test/api.test.ts) and [api/](../backend/test/api/) | Entry point for the API suites (auth, documents, chat, provider summaries and failures): Authentication, upload, indexing, citations, streaming, cancellation, replacement, deletion, history and provider failures. |
 | [api-search.test.ts](../backend/test/api-search.test.ts) | Runs the same API suite with whole-scope search disabled to exercise ranked retrieval. |
 | [history-context.test.ts](../backend/test/history-context.test.ts) | History filtering, cache isolation, cancellation and public error messages. |
 | [scoped-search.test.ts](../backend/test/scoped-search.test.ts) | Retrieval ranking and aggregation within selected documents. |

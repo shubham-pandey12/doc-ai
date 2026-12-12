@@ -1,3 +1,5 @@
+import { logger } from './logger.js';
+
 /**
  * Counts AI provider requests per model and purpose per day (UTC), so the log shows where a quota
  * goes: "[usage] gemini-3.5-flash-lite answer: 14 today". In memory only; model names and counts,
@@ -17,7 +19,7 @@ export function countRequest(model: string, purpose: UsagePurpose): number {
   const key = `${model} ${purpose}`;
   const n = (counts.get(key) ?? 0) + 1;
   counts.set(key, n);
-  console.log(`[usage] ${key}: ${n} today`);
+  logger.info('usage', `${key}: ${n} today`);
   return n;
 }
 

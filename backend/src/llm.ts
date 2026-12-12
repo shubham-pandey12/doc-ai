@@ -2,6 +2,7 @@ import { countRequest } from './usage.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { aiStatus, config } from './config.js';
+import { logger } from './logger.js';
 
 /**
  * One place for LLM calls. Callers get a stream of text deltas (or the full text) and, on
@@ -145,7 +146,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (signal.aborted) throw abortError(signal);
       if (budget.remaining <= 0) {
-        console.warn('[llm] chat turn request budget exhausted');
+        logger.warn('llm', 'chat turn request budget exhausted');
         break models;
       }
       if (stepRemaining <= 0) break models;
@@ -194,7 +195,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         // Text already reached the user: switching models now would produce a spliced answer.
         if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
         if (attempt$.signal.aborted) {
-          console.warn(`[llm] ${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
+          logger.warn('llm', `${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
           lastError = attempt$.signal.reason;
           break;
@@ -205,21 +206,21 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           const longQuota = isLongQuota(err);
           sawQuota ||= longQuota;
           if (longQuota) coolDown(model, 'quota', quotaCooldownMs(err));
-          console.warn(`[llm] ${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
+          logger.warn('llm', `${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
           break;
         }
         if (typeof status === 'number' && status >= 500) {
           if (attempt === 1 && budget.remaining > 0 && stepRemaining > 0) {
-            console.warn(`[llm] ${model}: ${status}, retrying once`);
+            logger.warn('llm', `${model}: ${status}, retrying once`);
             await sleep(OVERLOAD_RETRY_DELAY_MS, signal);
             continue;
           }
-          console.warn(`[llm] ${model}: ${status}, trying next model`);
+          logger.warn('llm', `${model}: ${status}, trying next model`);
           coolDown(model, 'busy', STALL_COOLDOWN_MS);
           break;
         }
         if (status === 400 && /thinking/i.test(messageOf(err)) && !noThinkingConfig.has(model)) {
-          console.warn(`[llm] ${model}: rejects the thinking setting, retrying without it`);
+          logger.warn('llm', `${model}: rejects the thinking setting, retrying without it`);
           noThinkingConfig.add(model);
           attempt--;
           continue;
@@ -229,7 +230,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         }
         if (status === 400 || status === 404) {
           // The model itself is the problem (unsupported parameter, unknown or retired): try the next one.
-          console.warn(`[llm] ${model}: ${status} ${messageOf(err)}; trying next model`);
+          logger.warn('llm', `${model}: ${status} ${messageOf(err)}; trying next model`);
           break;
         }
         throw new AiServiceError('failed', `Gemini request failed: ${messageOf(err)}`, err);

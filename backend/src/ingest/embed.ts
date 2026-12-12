@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config, fakeAi } from '../config.js';
 import { UserFacingError } from './extract.js';
+import { logger } from '../logger.js';
 
 const BATCH_SIZE = 100;
 const MAX_RETRIES = 3;
@@ -127,7 +128,7 @@ async function embedBatchRemote(ai: GoogleGenAI, input: string[], taskType: Task
       const limit = background ? MAX_RATE_LIMIT_WAIT_MS : INTERACTIVE_MAX_WAIT_MS;
       if (wait !== null && wait <= limit && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
         rateLimitWaits++;
-        if (background) console.warn(`[embed] rate limited, waiting ${Math.round(wait / 1000)}s before continuing`);
+        if (background) logger.warn('embed', `rate limited, waiting ${Math.round(wait / 1000)}s before continuing`);
         await sleep(wait);
         continue;
       }

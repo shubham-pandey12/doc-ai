@@ -9,6 +9,7 @@ import { clearQueryCache } from '../ingest/embed.js';
 import { aiStatus } from '../config.js';
 import { UPLOADS_DIR, checkpointAfterDelete, db, queueStoredFileDeletion, removeStoredFile, withTransaction } from '../db.js';
 import { kickWorker } from '../ingest/worker.js';
+import { logger } from '../logger.js';
 
 const router = Router();
 
@@ -23,7 +24,7 @@ const upload = multer({
 
 type Status = 'queued' | 'processing' | 'ready' | 'failed';
 
-interface DocumentRow {
+type DocumentRow = {
   id: string;
   filename: string;
   status: Status;
@@ -31,7 +32,7 @@ interface DocumentRow {
   error: string | null;
   created_at: number;
   replaces_id?: string | null;
-}
+};
 
 const DOC_COLUMNS = 'id, filename, status, pages, error, created_at, replaces_id';
 
@@ -77,7 +78,7 @@ router.get('/', (req: Request, res: Response, next: NextFunction) => {
   try {
     const rows = db
       .prepare(`SELECT ${DOC_COLUMNS} FROM documents WHERE user_id = ? ORDER BY created_at DESC`)
-      .all(req.userId!) as unknown as DocumentRow[];
+      .all(req.userId!) as DocumentRow[];
     res.json({ documents: rows.map(serializeDocument) });
   } catch (err) {
     next(err);
@@ -100,7 +101,7 @@ router.post(
       }
       if (err) {
         // A malformed upload ("Unexpected end of form") is the request's fault, not the server's.
-        console.warn(`[documents] upload rejected: ${err instanceof Error ? err.name : typeof err}`);
+        logger.warn('documents', `upload rejected: ${err instanceof Error ? err.name : typeof err}`);
         res.status(400).json({ error: 'The upload could not be read. Please try again.' });
         return;
       }

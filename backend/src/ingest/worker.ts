@@ -3,6 +3,7 @@ import { aiStatus } from '../config.js';
 import { CHUNKER_VERSION } from './chunk.js';
 import { UserFacingError } from './extract.js';
 import { JobLostError, processDocument } from './process.js';
+import { logger } from '../logger.js';
 
 /**
  * Durable ingestion queue backed by the documents table. Jobs survive restarts, transient
@@ -76,12 +77,12 @@ async function run(job: { id: string; attempts: number }): Promise<void> {
     await processDocument(job.id, job.attempts);
   } catch (err) {
     if (err instanceof JobLostError) {
-      console.warn(`[worker] ${err.message}; stopping this run`);
+      logger.warn('worker', `${err.message}; stopping this run`);
       return;
     }
     const quotaWait = quotaWaitMs(err);
     if (quotaWait !== null) {
-      console.warn(`[worker] document ${job.id}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
+      logger.warn('worker', `document ${job.id}: AI quota used up, waiting ${Math.round(quotaWait / 60_000)} min (attempt not counted)`);
       db.prepare(
         "UPDATE documents SET status = 'queued', attempts = attempts - 1, next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
       ).run(Date.now() + quotaWait, job.id, job.attempts);
@@ -90,7 +91,7 @@ async function run(job: { id: string; attempts: number }): Promise<void> {
     const transient = isTransient(err);
     if (transient && job.attempts < MAX_ATTEMPTS) {
       const delay = BACKOFF_MS[Math.min(job.attempts - 1, BACKOFF_MS.length - 1)]!;
-      console.warn(`[worker] document ${job.id} attempt ${job.attempts} failed, retrying in ${delay / 1000}s`);
+      logger.warn('worker', `document ${job.id} attempt ${job.attempts} failed, retrying in ${delay / 1000}s`);
       db.prepare(
         "UPDATE documents SET status = 'queued', next_attempt_at = ?, error = NULL WHERE id = ? AND status = 'processing' AND attempts = ?",
       ).run(Date.now() + delay, job.id, job.attempts);
@@ -102,7 +103,7 @@ async function run(job: { id: string; attempts: number }): Promise<void> {
         : 'The AI service failed repeatedly while processing this file. Please retry later.';
     const staged = db.prepare('SELECT replaces_id FROM documents WHERE id = ?').get(job.id) as { replaces_id: string | null } | undefined;
     const message = staged?.replaces_id ? `${base} The previous version is still in use.` : base;
-    console.error(`[worker] document ${job.id} failed permanently`);
+    logger.error('worker', `document ${job.id} failed permanently`);
     db.prepare("UPDATE documents SET status = 'failed', error = ? WHERE id = ? AND status = 'processing' AND attempts = ?").run(
       message,
       job.id,
@@ -127,7 +128,7 @@ function reapStale(): void {
     )
     .run(Date.now() - STALE_MS, MAX_ATTEMPTS);
   if (Number(r.changes) + Number(f.changes) > 0) {
-    console.warn(`[worker] reaped stale jobs: requeued=${r.changes} failed=${f.changes}`);
+    logger.warn('worker', `reaped stale jobs: requeued=${r.changes} failed=${f.changes}`);
   }
 }
 
@@ -161,7 +162,7 @@ export function startWorker(): void {
     )
     .run(CHUNKER_VERSION, EMBED_SPACE);
   if (Number(resumed.changes) + Number(stale.changes) > 0) {
-    console.log(`[worker] resumed ${resumed.changes} and re-indexing ${stale.changes} document(s)`);
+    logger.info('worker', `resumed ${resumed.changes} and re-indexing ${stale.changes} document(s)`);
   }
 
   void retryFileDeletions();

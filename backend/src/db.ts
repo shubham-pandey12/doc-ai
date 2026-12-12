@@ -3,6 +3,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as sqliteVec from 'sqlite-vec';
 import { ROOT_DIR, config } from './config.js';
+import { logger } from './logger.js';
 
 export const DATA_DIR = config.DATA_DIR ? path.resolve(config.DATA_DIR) : path.join(ROOT_DIR, 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
@@ -108,7 +109,7 @@ function ensureVectorTable(): void {
 
   if (exists && row && Number(row.value) !== dim) {
     // Dimension changed: every stored vector is unusable. Drop them and re-index all documents.
-    console.warn(`[db] embedding dimension changed ${row.value} -> ${dim}; re-indexing all documents`);
+    logger.warn('db', `embedding dimension changed ${row.value} -> ${dim}; re-indexing all documents`);
     withTransaction(() => {
       db.exec('DROP TRIGGER IF EXISTS chunks_after_delete');
       db.exec('DELETE FROM chunks; DELETE FROM chunks_fts; DROP TABLE chunks_vec;');
@@ -140,7 +141,7 @@ try {
   // FTS5 keeps deleted terms in its index until merged; secure-delete removes them at once.
   db.exec("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('secure-delete', 1)");
 } catch (err) {
-  console.warn('[db] FTS5 secure-delete unavailable:', (err as Error).message);
+  logger.warn('db', 'FTS5 secure-delete unavailable:', (err as Error).message);
 }
 
 /**
@@ -152,9 +153,9 @@ export function checkpointAfterDelete(): void {
     // A reader holding an old snapshot blocks the truncate (busy = 1); the next checkpoint
     // (after the next delete, or SQLite's automatic one) completes it.
     const r = db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number } | undefined;
-    if (r?.busy) console.warn('[db] WAL checkpoint blocked by an open reader; it will complete on a later checkpoint');
+    if (r?.busy) logger.warn('db', 'WAL checkpoint blocked by an open reader; it will complete on a later checkpoint');
   } catch (err) {
-    console.warn('[db] WAL checkpoint failed:', (err as Error).message);
+    logger.warn('db', 'WAL checkpoint failed:', (err as Error).message);
   }
 }
 
@@ -169,7 +170,7 @@ export async function removeStoredFile(filePath: string): Promise<void> {
     await fs.promises.rm(filePath, { force: true });
     db.prepare('DELETE FROM file_deletions WHERE path = ?').run(filePath);
   } catch (err) {
-    console.warn('[files] could not delete a stored file, will retry:', (err as Error).message);
+    logger.warn('files', 'could not delete a stored file, will retry:', (err as Error).message);
     db.prepare(
       `INSERT INTO file_deletions (path, attempts, created_at) VALUES (?, 1, ?)
        ON CONFLICT(path) DO UPDATE SET attempts = attempts + 1`,

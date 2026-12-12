@@ -2,6 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import { z } from 'zod';
+import { configureLogger, logger } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Repo root is two levels up from backend/src/ (or backend/dist/ when compiled)
@@ -31,6 +32,7 @@ const envSchema = z.object({
   /** Vector similarity threshold used to decide whether to send the full ranked result set. */
   MIN_SCORE: z.coerce.number().min(0).max(1).default(0.6),
   NODE_ENV: z.string().optional().default('development'),
+  LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error']).default('info'),
   DATA_DIR: z.string().optional().default(''),
   /** Local cross-encoder reranker (no API calls). 'off' falls back to fused search order. */
   RERANKER: z.enum(['local', 'off']).optional().default('local'),
@@ -58,14 +60,15 @@ const envSchema = z.object({
 const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
-  console.error('Invalid environment configuration:');
+  logger.error('config', 'Invalid environment configuration:');
   for (const issue of parsed.error.issues) {
-    console.error(`  - ${issue.path.join('.') || 'env'}: ${issue.message}`);
+    logger.error('config', `  - ${issue.path.join('.') || 'env'}: ${issue.message}`);
   }
   process.exit(1);
 }
 
 export const config = parsed.data;
+configureLogger(config.LOG_LEVEL);
 
 /** Offline test mode: fake AI providers. Can never be enabled outside NODE_ENV=test. */
 export const fakeAi = config.NODE_ENV === 'test' && config.AI_FAKE === '1';

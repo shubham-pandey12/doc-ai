@@ -37,6 +37,8 @@ The launcher builds both workspaces as needed and waits for the backend health c
 | `npm start` | Set up, build and start both apps. |
 | `npm run dev` | Run both apps with file watching. Run the initial setup first. |
 | `npm run build` | Compile the backend and build the frontend. |
+| `npm run typecheck` | Run TypeScript checks for both workspaces without emitting files. |
+| `npm run lint` | Run frontend ESLint. |
 | `npm test` | Run the backend suite with simulated AI providers. |
 | `npm run samples` | Regenerate the files in `samples/`. |
 | `npm --workspace=frontend run lint` | Lint the frontend. |

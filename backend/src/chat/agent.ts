@@ -4,6 +4,7 @@ import { escapeXml } from '../prompt.js';
 import type { CitationSource } from './citations.js';
 import { classifyIntent } from './intent.js';
 import { retrievePassages, wholeDocument, type RetrievedPassage } from './retrieve.js';
+import { logger } from '../logger.js';
 
 /**
  * The chat brain. The LLM reads the conversation and the candidate's message and decides what to
@@ -51,12 +52,12 @@ interface AgentResult {
   mentionedFilenames: string[];
 }
 
-interface DocumentInfo {
+type DocumentInfo = {
   id: string;
   filename: string;
   pages: number | null;
   status: string;
-}
+};
 
 const SYSTEM_PROMPT = `You are a friendly assistant inside an internal document Q&A app. You talk with a candidate (the user) and help them ONLY with their uploaded documents: answering questions about them, summarising, explaining, comparing, and light conversation.
 
@@ -93,7 +94,7 @@ const FINAL_STEP_NOTE =
 function listDocuments(userId: string): DocumentInfo[] {
   return db
     .prepare('SELECT id, filename, pages, status FROM documents WHERE user_id = ? ORDER BY filename COLLATE NOCASE')
-    .all(userId) as unknown as DocumentInfo[];
+    .all(userId) as DocumentInfo[];
 }
 
 const normalise = (s: string) => s.toLowerCase().replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -351,13 +352,13 @@ export async function runAgent(
       toolNames.push(call.name);
       const label = toolLabel(call.name, call.args);
       options.onStatus?.({ kind: 'tool', tool: call.name, label });
-      console.info(`[agent] step ${step}: ${call.name}`);
+      logger.info('agent', `step ${step}: ${call.name}`);
       let result: string;
       try {
         result = await runTool(call.name, call.args, ctx);
       } catch (err) {
         if (err instanceof AiServiceError || options.signal?.aborted) throw err;
-        console.warn('[agent] tool failed:', (err as Error).message);
+        logger.warn('agent', 'tool failed:', (err as Error).message);
         result = 'The tool failed. Try a different approach or answer with what you have.';
       }
       work.push(`<tool_call>${escapeXml(JSON.stringify(call))}</tool_call>`, `<tool_result>\n${result}\n</tool_result>`);
@@ -402,5 +403,5 @@ function logUnsupportedFigures(content: string, sources: CitationSource[]): void
   const figures = (content.replace(/\[\d+(?:\s*[,;]\s*\d+)*\]/g, '').match(/\d[\d,]*(?:\.\d+)?/g) ?? [])
     .map((f) => f.replace(/,/g, ''))
     .filter((f) => f.length > 1 && !evidence.includes(f));
-  if (figures.length) console.warn(`[agent] ${figures.length} figure(s) not found in cited passages`);
+  if (figures.length) logger.warn('agent', `${figures.length} figure(s) not found in cited passages`);
 }
