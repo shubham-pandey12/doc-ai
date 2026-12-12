@@ -81,7 +81,6 @@ export default function LandingPage() {
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Sticky Navigation + Hairline Scroll Progress */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90 backdrop-blur-md">
         <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6">
           <BrandMark href="/" />
@@ -132,7 +131,6 @@ export default function LandingPage() {
       </header>
 
       <main>
-        {/* Editorial Hero with Architectural Texture & Ambient Depth */}
         <section className="relative overflow-hidden border-b border-[var(--border-subtle)]">
           <div className="vl-dot-grid pointer-events-none absolute inset-0 opacity-60" aria-hidden="true" />
           <div className="vl-hero-wash pointer-events-none absolute inset-0" aria-hidden="true" />
@@ -192,14 +190,12 @@ export default function LandingPage() {
               )}
             </motion.div>
 
-            {/* Interactive 3-Pane Workspace Preview */}
             <motion.div
               initial={{ opacity: 0, y: 26, scale: 0.985 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               transition={{ duration: 0.55, delay: 0.24, ease: [0.16, 1, 0.3, 1] }}
               className="mx-auto mt-14 max-w-5xl overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] text-left shadow-[0_20px_50px_-15px_rgba(28,25,23,0.12)]"
             >
-              {/* Browser chrome */}
               <div className="flex items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-subtle)] px-4 py-2.5">
                 <div className="flex items-center gap-1.5">
                   <span className="h-2.5 w-2.5 rounded-full bg-[#d6d2c9]" />
@@ -213,9 +209,7 @@ export default function LandingPage() {
                 <span className="w-10" aria-hidden="true" />
               </div>
 
-              {/* 3-pane workspace preview */}
               <div className="grid grid-cols-1 divide-y divide-[var(--border-default)] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
-                {/* Left pane */}
                 <div className="bg-[var(--bg-sidebar)]/65 p-4 lg:col-span-3">
                   <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                     <span>Active Documents</span>
@@ -264,7 +258,6 @@ export default function LandingPage() {
                   </div>
                 </div>
 
-                {/* Center pane */}
                 <div className="p-5 lg:col-span-5">
                   <div className="rounded-xl border border-[var(--border-default)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--text-primary)]">
                     <span className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -322,7 +315,6 @@ export default function LandingPage() {
                   </div>
                 </div>
 
-                {/* Right pane — Animated Source Verification */}
                 <div className="bg-[var(--bg-canvas)]/70 p-4 lg:col-span-4">
                   <div className="flex items-center justify-between">
                     <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
@@ -358,7 +350,6 @@ export default function LandingPage() {
                           &ldquo;{currentSource.excerpt}&rdquo;
                         </div>
                       </div>
-                      {/* Subtle auto-cycle progress hairline */}
                       {!userInteracted && (
                         <motion.div
                           key={`bar-${currentSource.n}`}
@@ -376,7 +367,6 @@ export default function LandingPage() {
           </div>
         </section>
 
-        {/* How It Works — Tactile Interactive Cards */}
         <section id="how-it-works" className="mx-auto max-w-6xl px-4 py-16 sm:px-6 sm:py-20">
           <motion.div
             initial={{ opacity: 0, y: 14 }}
@@ -445,7 +435,6 @@ export default function LandingPage() {
           </div>
         </section>
 
-        {/* Privacy & Grounding Principles */}
         <section
           id="privacy"
           className="border-y border-[var(--border-default)] bg-[var(--bg-sidebar)]/70"
@@ -520,7 +509,6 @@ export default function LandingPage() {
         </section>
       </main>
 
-      {/* Minimal Footer */}
       <footer className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-8 text-xs text-[var(--text-muted)] sm:flex-row sm:px-6">
         <BrandMark href="/" compact />
         <div className="flex items-center gap-6">

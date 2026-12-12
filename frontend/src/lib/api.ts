@@ -56,19 +56,13 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   return res.json() as Promise<T>;
 }
 
-export interface StreamHandlers {
-  /** Draft text as the model writes it. The final message replaces it. */
-  onDelta?: (text: string) => void;
-  signal?: AbortSignal;
-}
-
 /**
  * POSTs to a Server-Sent Events endpoint and resolves with the `final` event's payload.
  * Errors before the stream starts arrive as JSON with an HTTP status; errors after it starts
  * arrive as an `error` event. Both reject with ApiError. A stream that ends without `final`
  * (connection dropped) also rejects, so the caller never shows a half answer as complete.
  */
-export async function apiStream<T>(path: string, body: unknown, handlers: StreamHandlers = {}): Promise<T> {
+export async function apiStream<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, {
@@ -76,10 +70,10 @@ export async function apiStream<T>(path: string, body: unknown, handlers: Stream
       credentials: 'include',
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify(body),
-      signal: handlers.signal,
+      signal,
     });
   } catch (err) {
-    if (handlers.signal?.aborted) throw err;
+    if (signal?.aborted) throw err;
     throw new ApiError('Unable to reach the server. Please check that the backend is running and try again.', 0);
   }
 
@@ -113,16 +107,13 @@ export async function apiStream<T>(path: string, body: unknown, handlers: Stream
           if (line.startsWith('event:')) event = line.slice(6).trim();
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
         }
-        if (dataLines.length === 0) continue; // heartbeat comment
+        if (dataLines.length === 0 || (event !== 'final' && event !== 'error')) continue;
         const data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
-        if (event === 'delta' && typeof data.text === 'string') handlers.onDelta?.(data.text);
-        else if (event === 'final') return data as T;
-        else if (event === 'error') {
-          throw new ApiError(
-            typeof data.error === 'string' ? data.error : 'Something went wrong',
-            typeof data.status === 'number' ? data.status : 500,
-          );
-        }
+        if (event === 'final') return data as T;
+        throw new ApiError(
+          typeof data.error === 'string' ? data.error : 'Something went wrong',
+          typeof data.status === 'number' ? data.status : 500,
+        );
       }
     }
   } finally {

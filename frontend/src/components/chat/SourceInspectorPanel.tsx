@@ -67,7 +67,6 @@ export function SourceInspectorPanel({
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-surface)]">
-      {/* Header with Spring Segmented Tabs */}
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-default)] px-4">
         <div
           role="tablist"
@@ -118,7 +117,6 @@ export function SourceInspectorPanel({
         )}
       </div>
 
-      {/* Body */}
       <div className="vl-scroll flex-1 overflow-y-auto p-4">
         {activeTab === 'citations' ? (
           sources.length === 0 ? (

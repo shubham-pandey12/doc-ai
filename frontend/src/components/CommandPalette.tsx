@@ -181,7 +181,6 @@ export function CommandPalette({
             transition={{ type: 'spring', stiffness: 440, damping: 34 }}
             className="w-full max-w-lg overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xl"
           >
-            {/* Search Input */}
             <div className="flex items-center gap-2.5 border-b border-[var(--border-default)] px-4 py-3">
               <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
               <input
@@ -202,7 +201,6 @@ export function CommandPalette({
               </button>
             </div>
 
-            {/* Results */}
             <div className="vl-scroll max-h-80 overflow-y-auto p-2">
               {actions.length === 0 ? (
                 <p className="px-3 py-8 text-center text-sm text-[var(--text-muted)]">
@@ -257,7 +255,6 @@ export function CommandPalette({
               )}
             </div>
 
-            {/* Footer Hints */}
             <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-4 py-2 text-[11px] text-[var(--text-muted)]">
               <div className="flex items-center gap-3">
                 <span>

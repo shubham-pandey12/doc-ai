@@ -138,7 +138,6 @@ function ChatWorkspaceInner() {
   const [error, setError] = useState('');
   const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
 
-  // Right Source Inspector state
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<'citations' | 'documents'>('citations');
@@ -321,10 +320,7 @@ function ChatWorkspaceInner() {
         body.documentIds = selectedDocIds;
       }
 
-      // Only the verified answer (citations checked, unsupported sentences removed) is shown.
-      // The unchecked draft deltas are ignored: showing text that is then rewritten looks broken
-      // and briefly displays sentences the grounding guard may reject. The progress card stays up instead.
-      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body, {});
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', body);
 
       setMessages((prev) => [...prev, res.message]);
       if (res.message.sources.length > 0) {
@@ -491,9 +487,7 @@ function ChatWorkspaceInner() {
       mobileHeaderTitle="Grounded Q&A"
       mobileHeaderRight={mobileSourcesButton}
     >
-      {/* Center Chat Canvas */}
       <div className="flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-        {/* Desktop Workspace Top Bar */}
         <header className="hidden h-14 shrink-0 items-center justify-between border-b border-[var(--border-default)] bg-[var(--bg-canvas)] px-6 lg:flex">
           <div className="flex items-center gap-3">
             <h1 className="font-serif text-xl font-medium tracking-tight text-[var(--text-primary)]">
@@ -553,7 +547,6 @@ function ChatWorkspaceInner() {
           </div>
         </header>
 
-        {/* Mobile Secondary Action Strip */}
         <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2 lg:hidden">
           <button
             type="button"
@@ -583,7 +576,6 @@ function ChatWorkspaceInner() {
           )}
         </div>
 
-        {/* Scrollable Thread */}
         <div className="vl-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-6">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
             <AiStatusBanner status={aiStatus} />
@@ -760,7 +752,6 @@ function ChatWorkspaceInner() {
           </div>
         </div>
 
-        {/* Anchored Elevated Composer */}
         <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-3 sm:px-6 sm:py-4">
           <form
             onSubmit={handleFormSubmit}
@@ -822,7 +813,6 @@ function ChatWorkspaceInner() {
         </div>
       </div>
 
-      {/* Desktop Right Source Inspector (xl+) with smooth spring width */}
       <AnimatePresence initial={false}>
         {inspectorOpen && (
           <motion.aside
@@ -851,7 +841,6 @@ function ChatWorkspaceInner() {
         )}
       </AnimatePresence>
 
-      {/* Tablet/Mobile Slide-Over Source Inspector Drawer (< xl) */}
       <AnimatePresence>
         {mobileInspectorOpen && (
           <motion.div
@@ -894,7 +883,6 @@ function ChatWorkspaceInner() {
         )}
       </AnimatePresence>
 
-      {/* Clear Chat Confirmation Modal */}
       <ConfirmModal
         open={clearModalOpen}
         title="Clear conversation history?"

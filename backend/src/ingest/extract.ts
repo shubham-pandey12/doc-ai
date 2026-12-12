@@ -47,8 +47,6 @@ function looksLikeHeading(text: string, sizeRatio: number): boolean {
   return isAllCapsHeading(text);
 }
 
-// ---------- PDF ----------
-
 export interface RawLine {
   page: number;
   text: string;
@@ -415,8 +413,6 @@ async function extractPdf(filePath: string): Promise<ExtractedDocument> {
     await loadingTask.destroy().catch(() => {});
   }
 }
-
-// ---------- TXT / Markdown ----------
 
 const MD_TABLE_SEPARATOR = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
 

@@ -202,7 +202,6 @@ export function MessageCard({
     );
   }
 
-  // Verified grounded answer card
   return (
     <motion.div
       initial={{ opacity: 0, y: 12 }}
@@ -238,7 +237,6 @@ export function MessageCard({
           </div>
         )}
 
-        {/* Answer Footer */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3">
           {message.sources.length > 0 ? (
             <button

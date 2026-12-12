@@ -28,7 +28,7 @@ This document records the actual AI tools, prompts, verification workflows, and 
 The redesign was driven by the user's comprehensive ViralLens UI/UX Redesign brief:
 - Role: Senior product designer, UI/UX architect, creative director, and senior frontend engineer.
 - Constraints: Preserve Next.js + TypeScript + Tailwind CSS + Express + SQLite/sqlite-vec/FTS5 stack, preserve authentication, RAG pipeline, grounding guard, user isolation, versioning, and deletion; no mock data in production; no fabricated citations or confidence scores; no unbacked features.
-- Workflow: Audit existing UI (`UI_AUDIT.md`) → Configure Google Stitch MCP → Research NotebookLM/Claude/Perplexity/Linear/Notion → Generate 3 visual concepts in Stitch → Get user approval → Create `DESIGN.md` → Implement incrementally → Visually verify in browser → Run functional regression tests → Document everything with clean Git commits.
+- Workflow: Audit existing UI → Configure Google Stitch MCP → Research NotebookLM/Claude/Perplexity/Linear/Notion → Generate 3 visual concepts in Stitch → Get user approval → Document the selected design → Implement incrementally → Visually verify in browser → Run functional regression tests → Document everything with clean Git commits.
 
 ---
 
@@ -39,7 +39,7 @@ The redesign was driven by the user's comprehensive ViralLens UI/UX Redesign bri
   - `"History"` and `"Settings"` navigation items in the Concept B sidebar.
   - A `"Forgot password?"` link on the Concept B Sign-In screen.
   - A `"Confidence: High"` badge on Concept C's answer card and `"Hybrid score: 0.94"` on the Landing Page preview.
-- **How it was discovered:** By visually inspecting every downloaded Stitch PNG screenshot against our backend API contract table in `UI_AUDIT.md` (`POST /api/auth/*`, `/api/documents/*`, `/api/chat/*`).
+- **How it was discovered:** By visually inspecting every downloaded Stitch PNG screenshot against the backend API contract (`POST /api/auth/*`, `/api/documents/*`, `/api/chat/*`).
 - **How it was corrected:** Every unsupported element was explicitly stripped during React implementation (`WorkspaceShell.tsx`, `AuthForm.tsx`, `page.tsx`) so that 100% of visible navigation links, actions, and badges correspond to real backend functionality.
 
 ### Mistake 2 — Windows PowerShell `Invoke-WebRequest` Hung on Stitch MCP Endpoint

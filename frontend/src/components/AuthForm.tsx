@@ -92,7 +92,6 @@ export function AuthForm({ mode }: AuthFormProps) {
 
   return (
     <div className="flex min-h-screen flex-col bg-[var(--bg-canvas)] lg:flex-row">
-      {/* Left Brand Panel (Desktop) */}
       <aside className="relative hidden w-[44%] flex-col justify-between overflow-hidden border-r border-[var(--border-default)] bg-[var(--bg-sidebar)] p-10 xl:p-14 lg:flex">
         <div className="vl-dot-grid pointer-events-none absolute inset-0 opacity-50" aria-hidden="true" />
         <div className="vl-hero-wash pointer-events-none absolute inset-0" aria-hidden="true" />
@@ -133,7 +132,6 @@ export function AuthForm({ mode }: AuthFormProps) {
             })}
           </ul>
 
-          {/* Floating mini verified citation preview */}
           <motion.div
             initial={{ opacity: 0, y: 14 }}
             animate={{ opacity: 1, y: 0 }}
@@ -162,7 +160,6 @@ export function AuthForm({ mode }: AuthFormProps) {
         </p>
       </aside>
 
-      {/* Right Form Column */}
       <main className="flex flex-1 flex-col items-center justify-center px-5 py-10 sm:px-8">
         <div className="mb-8 lg:hidden">
           <BrandMark href="/" />
@@ -282,7 +279,6 @@ export function AuthForm({ mode }: AuthFormProps) {
             </div>
           </div>
 
-          {/* Development Login Helper (dev mode only) */}
           {devCredentials && (
             <div className="mt-4 rounded-xl border border-dashed border-[var(--status-processing-border)] bg-[var(--status-processing-bg)]/80 px-4 py-3 text-sm">
               <button

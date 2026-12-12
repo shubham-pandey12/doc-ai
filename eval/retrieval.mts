@@ -166,8 +166,7 @@ console.log(
 );
 if (failures.length) console.log(`\nmisses:\n  ${failures.join('\n  ')}`);
 
-// Regression gate: CLAUDE.md allows no retrieval regressions, so the eval fails when any overall
-// metric is worse than the recorded baseline for this mode (eval/retrieval-baseline.json).
+// Fail if any overall metric regresses against the recorded baseline for this mode.
 const mode = process.env.WHOLE_CONTEXT_MAX_CHARS === '0' ? 'search' : 'default';
 const measured = {
   recall: total.ans ? total.recall / total.ans : 1,

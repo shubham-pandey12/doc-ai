@@ -93,7 +93,6 @@ export function WorkspaceShell({
 
   const sidebarContent = (isMobile = false) => (
     <div className="flex h-full flex-col bg-[var(--bg-sidebar)]">
-      {/* Top brand row */}
       <div className="flex h-14 shrink-0 items-center justify-between px-4">
         <BrandMark href="/chat" subtitle="Document Intelligence" />
         {isMobile ? (
@@ -118,7 +117,6 @@ export function WorkspaceShell({
         )}
       </div>
 
-      {/* Primary Upload + Quick Jump (Ctrl+K) */}
       <div className="space-y-2 px-3 pb-3">
         {onUploadClick ? (
           <button
@@ -160,7 +158,6 @@ export function WorkspaceShell({
         </button>
       </div>
 
-      {/* Main Nav with shared-element spring pill */}
       <nav aria-label="Workspace navigation" className="space-y-1 px-3">
         {navItems.map((item) => {
           const active = pathname === item.href;
@@ -200,12 +197,10 @@ export function WorkspaceShell({
         })}
       </nav>
 
-      {/* Optional contextual section */}
       <div className="vl-scroll mt-4 flex-1 overflow-y-auto px-3 pb-3">
         {sidebarExtra}
       </div>
 
-      {/* User profile footer */}
       <div className="shrink-0 border-t border-[var(--border-default)] p-3">
         <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -233,7 +228,6 @@ export function WorkspaceShell({
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Desktop Left Sidebar */}
       <motion.aside
         animate={{ width: sidebarCollapsed ? 56 : 256 }}
         transition={{ type: 'spring', stiffness: 360, damping: 34 }}
@@ -296,7 +290,6 @@ export function WorkspaceShell({
         )}
       </motion.aside>
 
-      {/* Mobile Slide-Over Sidebar Drawer */}
       <AnimatePresence>
         {mobileMenuOpen && (
           <motion.div
@@ -327,9 +320,7 @@ export function WorkspaceShell({
         )}
       </AnimatePresence>
 
-      {/* Main Content Column */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Mobile Top Bar (< lg) */}
         <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-default)] bg-[var(--bg-surface)] px-3 lg:hidden">
           <div className="flex min-w-0 items-center gap-2">
             <button
@@ -349,11 +340,9 @@ export function WorkspaceShell({
           )}
         </header>
 
-        {/* Page Body */}
         <div className="flex min-h-0 flex-1 overflow-hidden">{children}</div>
       </div>
 
-      {/* Global Command Palette (Ctrl+K) */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}

@@ -119,7 +119,6 @@ function CitationChip({
         [{n}]
       </motion.button>
 
-      {/* Floating Citation Hover Peek Popover */}
       {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {hovered && (

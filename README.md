@@ -16,7 +16,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 
 - Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
 - The first start downloads two small local models (roughly 100 MB) into `data/models`; answers work while they load (`/api/health` shows `starting`).
-- Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates).
+- Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates). To enable the local login shortcut, set `DEV_ADMIN_EMAIL` and `DEV_ADMIN_PASSWORD` (at least 8 characters) in `.env`, restart the backend, and open `/login`. The shortcut is available only outside production with a loopback backend host.
 - Tests: `npm test` (unit, API and migration tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
 
 ---
@@ -29,7 +29,7 @@ That one command installs dependencies, creates `.env` with a random JWT secret,
 - A summary reads the indexed passages of the selected or named document in order and cites the PDF pages behind its key points. If the text exceeds the input budget for one request, the summary samples across the document and reports how many passages were read. It also flags pages with no searchable text.
 - If the documents in scope are small (≤ 24k characters), the model reads all of them in order and decides itself whether they answer the question. Questions like "how many companies has he worked at?" need every section, and scores could not tell related short questions from unrelated ones.
 - Otherwise hybrid search (vectors + FTS5 keywords, fused with RRF) feeds a local cross-encoder reranker; count/list questions also read the whole sections around the best hits and say when coverage may be partial. On this path a question that no passage relates to (low similarity and low reranker score) is refused before any LLM call.
-- One streamed LLM call writes the answer from the passages, which are wrapped as untrusted evidence. The draft streams to the screen; then the **grounding guard** checks it and the verified answer replaces the draft.
+- One streamed LLM call writes the answer from the passages, which are wrapped as untrusted evidence. The **grounding guard** checks the full response before the app displays the verified answer.
 
 **The grounding guard** (`backend/src/chat/answer.ts`) removes, sentence by sentence:
 - sentences without a valid citation (only a short "not mentioned" note may stand alone);
@@ -52,7 +52,7 @@ If anything is removed, the answer says so. If nothing survives, the answer is "
 | SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
 | Read small scopes whole, let the model judge relevance | Retrieval misses answers spread over sections; on a one-page résumé, related and unrelated short questions had overlapping similarity scores (e.g. "skills" 0.58, "his salary" 0.57) | An unrelated question in a small library costs one LLM call (the model then refuses) |
 | Rule-based intent routing | Free, instant, testable; a wrong guess only changes how much is retrieved | Unusual phrasings fall back to plain lookup |
-| Verify after generation (draft → verified answer) | The guard needs the whole answer; showing the draft keeps it responsive | The draft can show a sentence the verified answer removes; the UI labels the draft |
+| Verify the full answer before display | The guard checks all claims and citations together | The app shows a progress indicator until the check finishes |
 | Exact derivation rules for computed numbers | "Probably right" sums and counts are how wrong answers get through | Some correct computed answers are trimmed (e.g. a rounded "about 4 years") |
 | Local reranker and NLI verifier (ONNX, CPU) | No API cost or quota, no document text leaves the machine for them | A one-time model download (roughly 100 MB) and some CPU time per question |
 | Gemini for embeddings and answers (Claude optional for answers) | Free tier is enough to try the app | Document text is sent to Google (see Privacy); free-tier daily limits |
@@ -98,4 +98,4 @@ With question generation removed, the six-document retrieval eval (December 2026
 - `backend/src/routes` — auth, documents, chat (JSON and streaming).
 - `frontend/src` — Next.js app: library, chat with citations and source inspector.
 - `eval/` — question set and retrieval eval. `samples/` — test documents.
-- [CLAUDE.md](CLAUDE.md) — how AI coding agents should work in this repo. [AI_USAGE.md](AI_USAGE.md) — how AI was used, including where it was wrong. [ARCHITECTURE.md](ARCHITECTURE.md) — data model and API.
+- [AI usage](AI_USAGE.md) and [architecture](ARCHITECTURE.md).

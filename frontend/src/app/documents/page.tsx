@@ -55,11 +55,9 @@ export default function DocumentsPage() {
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState('');
 
-  // Search & Filter
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
 
-  // Confirmation Modals
   const [pendingDelete, setPendingDelete] = useState<DocumentItem | null>(null);
   const [pendingReplaceFile, setPendingReplaceFile] = useState<File | null>(null);
 
@@ -258,7 +256,6 @@ export default function DocumentsPage() {
     >
       <main className="vl-scroll flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-6 sm:px-8 sm:py-8">
         <div className="mx-auto max-w-5xl space-y-6">
-          {/* Page Header */}
           <motion.div
             initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
@@ -290,7 +287,6 @@ export default function DocumentsPage() {
 
           <AiStatusBanner status={aiStatus} />
 
-          {/* Live Workspace Summary Strip (real counts from uploaded documents) */}
           {!docsLoading && documents.length > 0 && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               {[
@@ -318,7 +314,6 @@ export default function DocumentsPage() {
             </div>
           )}
 
-          {/* Animated Drag-and-Drop Upload Zone */}
           <motion.div
             animate={{ scale: dragging ? 1.01 : 1 }}
             transition={{ type: 'spring', stiffness: 400, damping: 28 }}
@@ -388,7 +383,6 @@ export default function DocumentsPage() {
             </motion.button>
           </motion.div>
 
-          {/* Error Alert */}
           <AnimatePresence>
             {error && (
               <motion.div
@@ -414,7 +408,6 @@ export default function DocumentsPage() {
             )}
           </AnimatePresence>
 
-          {/* Search & Spring-Animated Status Filter Toolbar */}
           {documents.length > 0 && (
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="relative flex-1 sm:max-w-xs">
@@ -466,7 +459,6 @@ export default function DocumentsPage() {
             </div>
           )}
 
-          {/* Document List */}
           <section className="overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] shadow-2xs">
             {docsLoading ? (
               <div className="divide-y divide-[var(--border-subtle)]">
@@ -623,7 +615,6 @@ export default function DocumentsPage() {
         </div>
       </main>
 
-      {/* Replace Confirmation Modal */}
       <ConfirmModal
         open={pendingReplaceFile !== null}
         title={`Replace ${pendingReplaceFile?.name ?? 'document'}?`}
@@ -642,7 +633,6 @@ export default function DocumentsPage() {
         }}
       />
 
-      {/* Delete Confirmation Modal */}
       <ConfirmModal
         open={pendingDelete !== null}
         title={pendingDelete?.replacesId ? `Discard replacement for ${pendingDelete.filename}?` : `Delete ${pendingDelete?.filename ?? 'document'}?`}
