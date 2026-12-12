@@ -12,6 +12,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Search,
+  Settings,
   Upload,
   X,
 } from 'lucide-react';
@@ -25,6 +26,8 @@ interface WorkspaceShellProps {
   children: ReactNode;
   sidebarExtra?: ReactNode;
   onUploadClick?: () => void;
+  onOpenSettings?: () => void;
+  needsApiKey?: boolean;
   mobileHeaderTitle?: string;
   mobileHeaderRight?: ReactNode;
   docCount?: number;
@@ -36,6 +39,8 @@ export function WorkspaceShell({
   children,
   sidebarExtra,
   onUploadClick,
+  onOpenSettings,
+  needsApiKey = false,
   mobileHeaderTitle,
   mobileHeaderRight,
   docCount,
@@ -211,16 +216,38 @@ export function WorkspaceShell({
               {email}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={handleLogout}
-            disabled={loggingOut}
-            title="Sign out"
-            aria-label="Sign out"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
-          >
-            <LogOut className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onOpenSettings();
+                }}
+                title="AI settings"
+                aria-label="AI settings"
+                className="group relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
+              >
+                <Settings className="h-4 w-4 transition-transform duration-300 group-hover:rotate-45" />
+                {needsApiKey && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-[var(--bg-sidebar)]"
+                  />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleLogout}
+              disabled={loggingOut}
+              title="Sign out"
+              aria-label="Sign out"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -276,16 +303,35 @@ export function WorkspaceShell({
                 );
               })}
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              disabled={loggingOut}
-              title={`Sign out (${email})`}
-              aria-label="Sign out"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <LogOut className="h-4 w-4" />
-            </button>
+            <div className="flex flex-col items-center gap-1.5">
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenSettings}
+                  title="AI settings"
+                  aria-label="AI settings"
+                  className="group relative flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
+                >
+                  <Settings className="h-4 w-4 transition-transform duration-300 group-hover:rotate-45" />
+                  {needsApiKey && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-2 top-2 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-[var(--bg-sidebar)]"
+                    />
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleLogout}
+                disabled={loggingOut}
+                title={`Sign out (${email})`}
+                aria-label="Sign out"
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         )}
       </motion.aside>
@@ -335,9 +381,26 @@ export function WorkspaceShell({
               {mobileHeaderTitle ?? 'ViralLens Docs'}
             </span>
           </div>
-          {mobileHeaderRight && (
-            <div className="flex shrink-0 items-center gap-1.5">{mobileHeaderRight}</div>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                title="AI settings"
+                aria-label="AI settings"
+                className="relative flex h-9 w-9 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+              >
+                <Settings className="h-4 w-4" />
+                {needsApiKey && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-[var(--bg-surface)]"
+                  />
+                )}
+              </button>
+            )}
+            {mobileHeaderRight}
+          </div>
         </header>
 
         <div className="flex min-h-0 flex-1 overflow-hidden">{children}</div>

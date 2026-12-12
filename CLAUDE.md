@@ -23,7 +23,7 @@ Run from the repository root. Node 22.13 or later (`.nvmrc`). `node:sqlite` need
 
 | Command | Use |
 | --- | --- |
-| `npm start` | The reviewer's path: installs if needed, creates `.env`, asks for a Gemini key (the backend generates its session secret in `data/jwt-secret`), builds, and starts the API (port 4000) and web app (port 3000). |
+| `npm start` | The reviewer's path: installs if needed, creates `.env` (the backend generates its session and key-encryption secrets in `data/`), builds, and starts the API (port 4000) and web app (port 3000). `GEMINI_API_KEY` is optional in `.env`; users can add their own key in Settings after signing in. |
 | `npm run dev` | Both apps with file watching, after a first `npm start`. |
 | `npm test` | Backend tests with fake AI providers. No keys or network needed (except a one-time reranker model download). |
 | `npm run typecheck` | `tsc --noEmit` for both workspaces. |
@@ -41,7 +41,8 @@ backend/src/
   db.ts               SQLite schema (createSchema), file-deletion queue, transactions
   auth.ts             JWT in an HTTP-only cookie (7 days), requireAuth middleware
   logger.ts           Leveled logger (LOG_LEVEL). Use it instead of console
-  llm.ts              Gemini or Claude for answers, model fallbacks, retries, fake provider for tests
+  llm.ts              Gemini or Claude for answers, per-user key/model resolution, fallbacks, retries, fake provider for tests
+  gemini-keys.ts      Per-user AES-256-GCM key encryption, masking, key/model resolution, and connection test
   prompt.ts           escapeXml for anything untrusted that enters a prompt
   ingest/             extract.ts (pdf.js layout, headings, tables) -> chunk.ts -> embed.ts -> process.ts; worker.ts is the durable queue
   chat/agent.ts       Agent loop: system prompt, tools (list/search/read), citation renumbering
@@ -49,12 +50,12 @@ backend/src/
   chat/reranker.ts, local-models.ts   Local cross-encoder (Transformers.js, CPU)
   chat/citations.ts   Saved citation format; purging history when documents change
   chat/followups.ts   Suggested next questions (best effort, never fails an answer)
-  routes/             auth.ts, documents.ts (upload, replace, retry, delete), chat.ts (JSON and SSE stream, history)
+  routes/             auth.ts, documents.ts (upload, replace, retry, delete), chat.ts (JSON and SSE stream, history), settings.ts (per-user Gemini key & model)
 backend/test/         Node test runner; api/*.suite.ts run twice (api.test.ts and api-search.test.ts)
 frontend/src/
   app/                Pages: landing, login, signup, documents, chat
-  components/         UI; chat/MarkdownAnswer.tsx renders answers and citation chips safely
-  lib/                api.ts (fetch + SSE client), hooks (useChatStream, useDocuments, ...), types.ts
+  components/         UI; AiSettingsModal.tsx for per-user Gemini key/model; chat/MarkdownAnswer.tsx renders answers and citation chips safely
+  lib/                api.ts (fetch + SSE client), hooks (useChatStream, useDocuments, useGeminiKey, ...), types.ts
 eval/                 Question set, retrieval and end-to-end evaluation scripts
 docs/                 ARCHITECTURE, API, CONFIGURATION, EVALUATION
 samples/              Demo documents used by the walkthrough, evals and manual checks

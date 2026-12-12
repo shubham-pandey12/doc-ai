@@ -3,25 +3,26 @@
 import Link from 'next/link';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, MessageSquareText, X } from 'lucide-react';
+import { AiSettingsModal } from '@/components/AiSettingsModal';
 import { AiStatusBanner } from '@/components/AiStatusBanner';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { SessionGate } from '@/components/SessionGate';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
 import { DocumentTable } from '@/components/documents/DocumentTable';
 import { UploadDropzone } from '@/components/documents/UploadDropzone';
-import { useAiStatus } from '@/lib/useAiStatus';
 import { useDocuments } from '@/lib/useDocuments';
+import { useGeminiKey } from '@/lib/useGeminiKey';
 import { useUser } from '@/lib/useUser';
 
 export default function DocumentsPage() {
   const { user, loading: authLoading, error: authError, retry: retrySession } = useUser();
-  const aiStatus = useAiStatus(!!user);
-  const uploadsDisabled = aiStatus !== null && !aiStatus.embeddings;
   const {
     documents, docsLoading, uploading, retryingId, deletingId, error, setError, counts, fileInputRef,
     pendingDelete, setPendingDelete, pendingReplaceFile, setPendingReplaceFile, uploadFileConfirmed,
-    handleSelectedFile, handleRetry, confirmDelete,
+    handleSelectedFile, handleRetry, confirmDelete, fetchDocuments,
   } = useDocuments(user);
+  const gemini = useGeminiKey(!!user, { onKeySaved: () => void fetchDocuments() });
+  const uploadsDisabled = gemini.needsKey;
 
   if (authLoading || !user) {
     return <SessionGate loadingLabel="Loading document library…" error={authError} onRetry={retrySession} />;
@@ -33,6 +34,8 @@ export default function DocumentsPage() {
       docCount={documents.length}
       documents={documents}
       onUploadClick={() => fileInputRef.current?.click()}
+      onOpenSettings={gemini.openModal}
+      needsApiKey={gemini.needsKey}
       mobileHeaderTitle="Document Library"
     >
       <main className="vl-scroll flex-1 overflow-y-auto bg-[var(--bg-canvas)] px-4 py-6 sm:px-8 sm:py-8">
@@ -67,7 +70,7 @@ export default function DocumentsPage() {
             )}
           </motion.div>
 
-          <AiStatusBanner status={aiStatus} />
+          <AiStatusBanner needsKey={gemini.needsKey} onOpenSettings={gemini.openModal} />
 
           {!docsLoading && documents.length > 0 && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -172,6 +175,30 @@ export default function DocumentsPage() {
         loading={deletingId !== null}
         onConfirm={() => void confirmDelete()}
         onCancel={() => setPendingDelete(null)}
+      />
+
+      <AiSettingsModal
+        open={gemini.modalOpen}
+        settings={gemini.settings}
+        loading={gemini.loading}
+        draftKey={gemini.draftKey}
+        onDraftKeyChange={gemini.setDraftKey}
+        showKey={gemini.showKey}
+        onToggleShowKey={() => gemini.setShowKey((v) => !v)}
+        saving={gemini.saving}
+        savingModel={gemini.savingModel}
+        testing={gemini.testing}
+        deleting={gemini.deleting}
+        confirmDeleteOpen={gemini.confirmDeleteOpen}
+        onRequestDelete={() => gemini.setConfirmDeleteOpen(true)}
+        onCancelDelete={() => gemini.setConfirmDeleteOpen(false)}
+        onConfirmDelete={() => void gemini.confirmDeleteKey()}
+        testResult={gemini.testResult}
+        error={gemini.error}
+        onSaveKey={() => void gemini.saveKey()}
+        onSelectModel={(model) => void gemini.selectModel(model)}
+        onTestConnection={() => void gemini.runTest()}
+        onClose={gemini.closeModal}
       />
     </WorkspaceShell>
   );

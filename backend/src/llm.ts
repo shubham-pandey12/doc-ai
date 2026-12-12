@@ -1,7 +1,10 @@
+import crypto from 'node:crypto';
 import { countRequest } from './usage.js';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
-import { aiStatus, config } from './config.js';
+import { config, fakeAi } from './config.js';
+import { resolveUserGeminiKey, resolveUserGeminiModel } from './gemini-keys.js';
+import { UserFacingError } from './ingest/extract.js';
 import { logger } from './logger.js';
 
 /**
@@ -42,6 +45,7 @@ export class AiServiceError extends Error {
 }
 
 interface GenerateTextInput {
+  userId: string;
   system: string;
   prompt: string;
   maxTokens: number;
@@ -64,7 +68,6 @@ const FIRST_TOKEN_TIMEOUT_MS = 12_000;
 const GEMINI_THINKING_HEADROOM = 1024;
 
 let anthropic: Anthropic | null = null;
-let gemini: GoogleGenAI | null = null;
 
 const statusOf = (err: unknown) => (err as { status?: number })?.status;
 const messageOf = (err: unknown) => String((err as { message?: string })?.message ?? err);
@@ -98,8 +101,13 @@ function quotaCooldownMs(err: unknown): number {
   return Math.min(MAX_QUOTA_COOLDOWN_MS, delay ? Number(delay[1]) * 1000 : MAX_QUOTA_COOLDOWN_MS);
 }
 
-function geminiModels(): string[] {
-  const list = [config.GEMINI_CHAT_MODEL, ...config.GEMINI_FALLBACK_MODELS.split(',')]
+function keyFingerprint(apiKey: string): string {
+  return crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+}
+
+function geminiModelsForUser(userId: string): string[] {
+  const preferred = resolveUserGeminiModel(userId);
+  const list = [preferred, config.GEMINI_CHAT_MODEL, ...config.GEMINI_FALLBACK_MODELS.split(',')]
     .map((m) => m.trim())
     .filter(Boolean);
   return [...new Set(list)];
@@ -127,15 +135,18 @@ const sleep = (ms: number, signal: AbortSignal) =>
 const GEMINI_MAX_REQUESTS_PER_STEP = 3;
 
 async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): AsyncGenerator<string> {
-  gemini ??= new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
+  const { apiKey } = resolveUserGeminiKey(input.userId);
+  const gemini = new GoogleGenAI({ apiKey });
+  const scope = keyFingerprint(apiKey);
+  const cooldownKey = (model: string) => `${scope}:${model}`;
   let sawQuota = false;
   let lastError: unknown;
 
   const now = Date.now();
-  const models = geminiModels();
-  const available = models.filter((m) => (cooldowns.get(m)?.until ?? 0) <= now);
+  const models = geminiModelsForUser(input.userId);
+  const available = models.filter((m) => (cooldowns.get(cooldownKey(m))?.until ?? 0) <= now);
   if (available.length === 0) {
-    const kinds = models.map((m) => cooldowns.get(m)!.kind);
+    const kinds = models.map((m) => cooldowns.get(cooldownKey(m))!.kind);
     const kind: AiErrorKind = kinds.includes('quota') ? 'quota' : 'busy';
     throw new AiServiceError(kind, 'Every model is cooling down after recent failures');
   }
@@ -184,7 +195,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
           }
         }
         if (emitted) {
-          cooldowns.delete(model);
+          cooldowns.delete(cooldownKey(model));
           return;
         }
         // A model can use its token budget without emitting answer text.
@@ -196,7 +207,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         if (emitted) throw new AiServiceError('failed', 'The answer was interrupted', err);
         if (attempt$.signal.aborted) {
           logger.warn('llm', `${model}: no response in ${FIRST_TOKEN_TIMEOUT_MS / 1000}s, trying next model`);
-          coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          coolDown(cooldownKey(model), 'busy', STALL_COOLDOWN_MS);
           lastError = attempt$.signal.reason;
           break;
         }
@@ -205,7 +216,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         if (status === 429) {
           const longQuota = isLongQuota(err);
           sawQuota ||= longQuota;
-          if (longQuota) coolDown(model, 'quota', quotaCooldownMs(err));
+          if (longQuota) coolDown(cooldownKey(model), 'quota', quotaCooldownMs(err));
           logger.warn('llm', `${model}: ${longQuota ? 'quota exhausted' : 'rate limited'}, trying next model`);
           break;
         }
@@ -216,7 +227,7 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
             continue;
           }
           logger.warn('llm', `${model}: ${status}, trying next model`);
-          coolDown(model, 'busy', STALL_COOLDOWN_MS);
+          coolDown(cooldownKey(model), 'busy', STALL_COOLDOWN_MS);
           break;
         }
         if (status === 400 && /thinking/i.test(messageOf(err)) && !noThinkingConfig.has(model)) {
@@ -228,12 +239,15 @@ async function* streamGemini(input: GenerateTextInput, signal: AbortSignal): Asy
         if (status === 400 && OUR_REQUEST_TOO_LONG.test(messageOf(err))) {
           throw new AiServiceError('too_long', `Request too long for ${model}`, err);
         }
+        if (status === 401 || status === 403 || (status === 400 && /api[_ ]?key/i.test(messageOf(err)))) {
+          throw new UserFacingError('Your Gemini API key was rejected. Check your key in Settings.');
+        }
         if (status === 400 || status === 404) {
           // The model itself is the problem (unsupported parameter, unknown or retired): try the next one.
-          logger.warn('llm', `${model}: ${status} ${messageOf(err)}; trying next model`);
+          logger.warn('llm', `${model}: ${status}; trying next model`);
           break;
         }
-        throw new AiServiceError('failed', `Gemini request failed: ${messageOf(err)}`, err);
+        throw new AiServiceError('failed', `Gemini request failed (${status ?? 'unknown'})`, err);
       } finally {
         clearTimeout(stallTimer);
         signal.removeEventListener('abort', forward);
@@ -379,21 +393,18 @@ export async function* streamText(input: GenerateTextInput): AsyncGenerator<stri
   input.signal?.addEventListener('abort', onCallerAbort, { once: true });
 
   try {
-    switch (aiStatus.answerProvider) {
-      case 'fake':
-        yield* streamFake(input, controller.signal);
-        return;
-      case 'anthropic':
-        yield* streamAnthropic(input, controller.signal);
-        return;
-      case 'gemini':
-        yield* streamGemini(input, controller.signal);
-        return;
-      default:
-        throw new AiServiceError('failed', 'No LLM provider configured');
+    if (fakeAi) {
+      yield* streamFake(input, controller.signal);
+      return;
     }
+    if (config.ANTHROPIC_API_KEY) {
+      yield* streamAnthropic(input, controller.signal);
+      return;
+    }
+    yield* streamGemini(input, controller.signal);
+    return;
   } catch (err) {
-    if (err instanceof AiServiceError) throw err;
+    if (err instanceof AiServiceError || err instanceof UserFacingError) throw err;
     if (controller.signal.aborted) throw abortError(controller.signal);
     throw new AiServiceError('failed', messageOf(err), err);
   } finally {

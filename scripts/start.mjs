@@ -4,8 +4,8 @@
  *
  *   1. checks the Node.js version
  *   2. installs dependencies if they are missing
- *   3. creates .env from .env.example (the backend generates its own session secret)
- *   4. makes sure a Gemini API key is set (asks for it when run in a terminal)
+ *   3. creates .env from .env.example (the backend generates its own session and encryption secrets)
+ *   4. notes if GEMINI_API_KEY is unset (users can add their own key later in Settings)
  *   5. builds the backend and frontend when the sources are newer than the build
  *   6. starts both, on this machine only: http://localhost:3000 (the port in FRONTEND_ORIGIN)
  *
@@ -14,7 +14,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline/promises';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -69,16 +68,9 @@ if (!dev && !fs.existsSync(envPath)) {
   say('Cleared the placeholder JWT secret in .env; the backend will generate one.');
 }
 
-// 4. Gemini key (embeddings always use Gemini).
+// 4. Gemini key is optional in .env: each user can add their own key in Settings after signing in.
 if (!dev && !(process.env.GEMINI_API_KEY ?? getVar(readEnv(), 'GEMINI_API_KEY'))) {
-  if (!process.stdin.isTTY) fail('Set GEMINI_API_KEY in .env (free key: https://aistudio.google.com/apikey), then run npm start again.');
-  console.log('\nA Google Gemini API key is needed (free: https://aistudio.google.com/apikey).');
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const key = (await rl.question('Paste your GEMINI_API_KEY: ')).trim();
-  rl.close();
-  if (!/^[\w-]{20,}$/.test(key)) fail('That does not look like an API key. Set GEMINI_API_KEY in .env and run npm start again.');
-  fs.writeFileSync(envPath, setVar(readEnv(), 'GEMINI_API_KEY', key));
-  say('Saved the key to .env (git-ignored).');
+  say('No GEMINI_API_KEY in .env — you can add your Gemini key in Settings after signing in.');
 }
 
 // 5. Build when the sources changed since the last build.

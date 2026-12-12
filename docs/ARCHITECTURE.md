@@ -22,6 +22,7 @@ ViralLens Docs is an npm-workspaces monorepo. The Next.js frontend handles authe
 | `chunks` | Document and user IDs, sequence, prose or table kind, heading path, page range and text. Document deletion cascades to chunks. |
 | `chunks_fts`, `chunks_vec` | Keyword and vector rows keyed by chunk ID. A chunk-delete trigger removes both index entries. Keyword queries filter by user, and the vector index partitions by user. |
 | `messages` | Owner, role, content, timestamp and saved citation metadata. An answer's `reply_to` links it to its question. |
+| `user_gemini_keys` | Per-user encrypted Gemini API key (`encrypted_key`, `iv`, `auth_tag`), last 4 characters (`key_last4`), and preferred answer `model`. Cascades on user deletion. |
 | `meta`, `file_deletions` | The current embedding dimension and a queue for unlinking files after a database transaction. |
 
 Uploads live under `<DATA_DIR>/uploads/<userId>/` with generated filenames. Retrieval checks ownership at the document and chunk level. [Configuration](CONFIGURATION.md)
@@ -42,7 +43,7 @@ flowchart TD
     J --> K["Mark ready and activate any staged replacement"]
 ```
 
-- The worker runs up to two jobs at once and resumes interrupted jobs at startup. Transient failures retry with backoff. Quota exhaustion can defer a job without using an attempt. Unreadable or scanned PDFs can fail with a user-facing error.
+- The worker runs up to two jobs at once and resumes interrupted jobs at startup. Each job resolves the Gemini key for the document's `user_id` (user's saved key first, then `GEMINI_API_KEY` from `.env`), never reusing another user's key. If neither exists, the job fails with a user-facing message and is automatically requeued when that user saves a key in Settings. Transient failures retry with backoff. Quota exhaustion can defer a job without using an attempt. Unreadable or scanned PDFs can fail with a user-facing error.
 - PDF extraction uses text positions to identify reading order, headings and table columns and to remove repeated headers and footers. Prose chunks carry heading and page information. Table chunks repeat column labels when a continuation is recognized and cite the page with the data rows.
 - Embedding input includes the filename and section. The worker can reuse a document's vectors for unchanged chunks. It records `chunker_version` and `embed_space` and requeues ready documents when either changes. A dimension change rebuilds the vector table.
 - A staged upload replaces the indexed version when its new index is ready. The transaction removes the previous index entries and marks citations to that version outdated, clearing their excerpts.
@@ -68,6 +69,12 @@ The agent prompt limits factual answers to uploaded documents. Greetings, librar
 `search_documents` can include a small eligible scope in full. Ranked retrieval fuses vector matches and FTS5 results, then applies a local reranker when available. Keyword retrieval can still run when query embeddings fail. `read_document` returns passages in reading order and samples long documents, with a note when coverage is incomplete. `list_documents` shows the library.
 
 The agent has up to five model steps and a shared budget of 12 provider requests within that loop. It parses tool calls using a text protocol shared by both providers and the test fake. The backend resolves citation numbers and checks that evidence and recent history are still available before saving. The frontend streams status and draft text before displaying the saved answer and any later follow-ups. [Chat API](API.md#chat)
+
+## Per-user Gemini keys
+
+Users can save their own Gemini API key and choose a supported v1 answer model in **AI settings** (`/api/settings/gemini`). Keys are encrypted at rest in `user_gemini_keys` with AES-256-GCM using a 32-byte key derived from `KEY_ENCRYPTION_SECRET` (auto-generated into `DATA_DIR/key-encryption-secret` when unset). Full keys are never logged, never returned to the browser (only `keyLast4` is returned), never placed in URLs, and never included in error messages.
+
+Every embedding and answer call resolves the key per user, per request: the signed-in user's saved key (or the document owner's key in the background worker) takes precedence, falling back to the server's `GEMINI_API_KEY` from `.env`, or failing with a plain `UserFacingError` (`"Add your Gemini key in Settings"`). Model cooldowns are scoped per key fingerprint so one user's quota does not affect another.
 
 ## Scale path
 

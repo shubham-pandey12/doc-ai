@@ -330,6 +330,7 @@ export async function runAgent(
     let decided: 'tool' | 'answer' | null = null;
     llmCalls++;
     for await (const delta of streamText({
+      userId,
       system: SYSTEM_PROMPT,
       prompt,
       maxTokens: ANSWER_MAX_TOKENS,

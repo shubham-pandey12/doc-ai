@@ -1,3 +1,5 @@
+import type { GeminiSettings, GeminiTestResult } from '@/lib/types';
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
 export class ApiError extends Error {
@@ -174,4 +176,28 @@ async function drain(
   } finally {
     reader.cancel().catch(() => {});
   }
+}
+
+export function getGeminiSettings(signal?: AbortSignal): Promise<GeminiSettings> {
+  return apiFetch<GeminiSettings>('/api/settings/gemini', { signal });
+}
+
+export function saveGeminiSettings(payload: { apiKey?: string; model?: string }): Promise<GeminiSettings> {
+  return apiFetch<GeminiSettings>('/api/settings/gemini', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function testGeminiKey(apiKey?: string): Promise<GeminiTestResult> {
+  return apiFetch<GeminiTestResult>('/api/settings/gemini/test', {
+    method: 'POST',
+    body: JSON.stringify(apiKey ? { apiKey } : {}),
+  });
+}
+
+export function deleteGeminiKey(): Promise<GeminiSettings & { ok: boolean }> {
+  return apiFetch<GeminiSettings & { ok: boolean }>('/api/settings/gemini', {
+    method: 'DELETE',
+  });
 }

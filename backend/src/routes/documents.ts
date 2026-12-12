@@ -6,7 +6,7 @@ import multer from 'multer';
 import { requireAuth } from '../auth.js';
 import { purgeDocumentFromHistory } from '../chat/citations.js';
 import { clearQueryCache } from '../ingest/embed.js';
-import { aiStatus } from '../config.js';
+import { MISSING_GEMINI_KEY_MESSAGE, userHasEmbeddingKey } from '../gemini-keys.js';
 import { UPLOADS_DIR, checkpointAfterDelete, db, queueStoredFileDeletion, removeStoredFile, withTransaction } from '../db.js';
 import { kickWorker } from '../ingest/worker.js';
 import { logger } from '../logger.js';
@@ -64,10 +64,10 @@ function isValidUtf8Text(buffer: Buffer): boolean {
   }
 }
 
-function requireEmbeddings(res: Response, action: string): boolean {
-  if (aiStatus.embeddings) return true;
+function requireEmbeddings(req: Request, res: Response): boolean {
+  if (userHasEmbeddingKey(req.userId!)) return true;
   res.status(503).json({
-    error: `${action}: the server is missing GEMINI_API_KEY. Add it to .env and restart.`,
+    error: `${MISSING_GEMINI_KEY_MESSAGE} to upload documents.`,
   });
   return false;
 }
@@ -87,9 +87,9 @@ router.get('/', (req: Request, res: Response, next: NextFunction) => {
 
 router.post(
   '/',
-  (_req: Request, res: Response, next: NextFunction) => {
+  (req: Request, res: Response, next: NextFunction) => {
     // Checked before reading the body so an upload that cannot be processed costs nothing.
-    if (requireEmbeddings(res, 'Uploads are disabled')) next();
+    if (requireEmbeddings(req, res)) next();
   },
   (req: Request, res: Response, next: NextFunction) => {
     upload.single('file')(req, res, (err: unknown) => {
@@ -237,7 +237,7 @@ router.post('/:id/retry', (req: Request, res: Response, next: NextFunction) => {
       res.status(409).json({ error: 'Only failed documents can be retried' });
       return;
     }
-    if (!requireEmbeddings(res, 'Cannot retry')) return;
+    if (!requireEmbeddings(req, res)) return;
     if (!fs.existsSync(doc.stored_path)) {
       res.status(410).json({ error: 'The original file is no longer available. Please upload it again.' });
       return;

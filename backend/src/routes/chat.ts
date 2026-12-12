@@ -5,8 +5,9 @@ import { requireAuth } from '../auth.js';
 import { runAgent, type AgentStatus, type HistoryTurn } from '../chat/agent.js';
 import { parseCitationsJson, type CitationSource, type StoredCitationsPayload } from '../chat/citations.js';
 import { suggestFollowUps } from '../chat/followups.js';
-import { missingAiKeys } from '../config.js';
+import { MISSING_GEMINI_KEY_MESSAGE, userHasAnswerKey, userHasEmbeddingKey } from '../gemini-keys.js';
 import { checkpointAfterDelete, db, withTransaction } from '../db.js';
+import { UserFacingError } from '../ingest/extract.js';
 import { AiServiceError } from '../llm.js';
 import { clearQueryCache } from '../ingest/embed.js';
 import { logger } from '../logger.js';
@@ -75,6 +76,9 @@ function errorKind(err: unknown): 'quota' | 'busy' | 'timeout' | 'too_long' | 'f
 
 function toChatError(err: unknown): ChatError {
   if (err instanceof ChatError) return err;
+  if (err instanceof UserFacingError) {
+    return new ChatError(503, err.message, 'missing_key');
+  }
   switch (errorKind(err)) {
     case 'quota':
       return new ChatError(
@@ -248,15 +252,10 @@ function prepare(req: Request): { userId: string; question: string; documentIds?
   if (!parsed.success) {
     throw new ChatError(400, parsed.error.issues[0]?.message ?? 'Invalid input', 'invalid');
   }
-  const missing = missingAiKeys();
-  if (missing.length > 0) {
-    throw new ChatError(
-      503,
-      `Chat is disabled: the server is missing ${missing.join(' and ')}. Add ${missing.length > 1 ? 'them' : 'it'} to .env and restart.`,
-      'missing_key',
-    );
-  }
   const userId = req.userId!;
+  if (!userHasAnswerKey(userId) || !userHasEmbeddingKey(userId)) {
+    throw new ChatError(503, `${MISSING_GEMINI_KEY_MESSAGE} to ask questions.`, 'missing_key');
+  }
   if (inFlight.has(userId)) {
     throw new ChatError(409, 'Please wait for the current answer to finish.', 'busy_user');
   }

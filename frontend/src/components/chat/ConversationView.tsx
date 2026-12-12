@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type ComponentProps } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { AiStatusBanner } from '@/components/AiStatusBanner';
@@ -9,7 +9,8 @@ import type { useChatStream } from '@/lib/useChatStream';
 import type { useChatWorkspace } from '@/lib/useChatWorkspace';
 
 interface ConversationViewProps {
-  aiStatus: ComponentProps<typeof AiStatusBanner>['status'];
+  needsApiKey: boolean;
+  onOpenSettings: () => void;
   workspace: Pick<ReturnType<typeof useChatWorkspace>,
     'messages' | 'initialLoading' | 'workspaceError' | 'retryWorkspace' | 'activeMessage' |
     'activeCitation' | 'handleInspectCitation' | 'handleOpenSources'>;
@@ -21,7 +22,7 @@ interface ConversationViewProps {
   activeScopeCount: number;
 }
 
-export function ConversationView({ aiStatus, workspace, stream, readyCount, processingCount, activeScopeCount }: ConversationViewProps) {
+export function ConversationView({ needsApiKey, onOpenSettings, workspace, stream, readyCount, processingCount, activeScopeCount }: ConversationViewProps) {
   const {
     messages, initialLoading, workspaceError, retryWorkspace, activeMessage, activeCitation,
     handleInspectCitation, handleOpenSources,
@@ -56,7 +57,7 @@ export function ConversationView({ aiStatus, workspace, stream, readyCount, proc
   return (
     <div ref={scrollRef} className="vl-scroll flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-5">
-        <AiStatusBanner status={aiStatus} />
+        <AiStatusBanner needsKey={needsApiKey} onOpenSettings={onOpenSettings} />
 
         <AnimatePresence>
           {(workspaceError || error) && (

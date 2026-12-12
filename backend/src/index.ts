@@ -10,6 +10,7 @@ import { rerankerStatus, warmUpReranker } from './chat/reranker.js';
 import authRouter from './routes/auth.js';
 import chatRouter from './routes/chat.js';
 import documentsRouter from './routes/documents.js';
+import settingsRouter from './routes/settings.js';
 import { logger } from './logger.js';
 
 seedDevAdmin();
@@ -52,6 +53,7 @@ app.use(cookieParser());
 app.use('/api/auth', authRouter);
 app.use('/api/documents', documentsRouter);
 app.use('/api/chat', chatRouter);
+app.use('/api/settings', settingsRouter);
 
 app.get('/api/health', (_req: Request, res: Response, next: NextFunction) => {
   try {
@@ -85,6 +87,6 @@ app.listen(config.PORT, config.HOST, () => {
   }
   const missing = missingAiKeys();
   if (missing.length > 0) {
-    logger.warn('config', `Missing ${missing.join(', ')} in .env — uploads and chat are disabled until set (restart after editing .env).`);
+    logger.info('config', `No ${missing.join(', ')} in .env — users can add their own Gemini key in Settings.`);
   }
 });

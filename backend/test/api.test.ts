@@ -4,3 +4,4 @@ import './api/api-provider-failures.suite.js';
 import './api/api-auth.suite.js';
 import './api/api-chat.suite.js';
 import './api/api-documents.suite.js';
+import './api/settings.suite.js';

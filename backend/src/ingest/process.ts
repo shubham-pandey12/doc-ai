@@ -81,7 +81,7 @@ export async function processDocument(docId: string, attempt: number): Promise<v
     if (!ownsJob(docId, attempt)) throw new JobLostError(`document ${docId}: job no longer owned by this run`);
   };
   stillOwned();
-  const fresh = missing.length > 0 ? await embedTexts(missing, stillOwned) : [];
+  const fresh = missing.length > 0 ? await embedTexts(doc.user_id, missing, stillOwned) : [];
   missing.forEach((t, i) => known.set(t, fresh[i]!));
   const vectors = texts.map((t) => known.get(t)!);
   const t2 = Date.now();

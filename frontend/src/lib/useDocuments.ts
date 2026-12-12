@@ -156,6 +156,6 @@ export function useDocuments(user: ReturnType<typeof useUser>['user']) {
   return {
     documents, docsLoading, uploading, retryingId, deletingId, error, setError, counts, fileInputRef,
     pendingDelete, setPendingDelete, pendingReplaceFile, setPendingReplaceFile, uploadFileConfirmed,
-    handleSelectedFile, handleRetry, confirmDelete,
+    handleSelectedFile, handleRetry, confirmDelete, fetchDocuments,
   };
 }

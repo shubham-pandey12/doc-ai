@@ -1,5 +1,4 @@
 import { EMBED_SPACE, db, retryFileDeletions } from '../db.js';
-import { aiStatus } from '../config.js';
 import { CHUNKER_VERSION } from './chunk.js';
 import { UserFacingError } from './extract.js';
 import { JobLostError, processDocument } from './process.js';
@@ -133,7 +132,6 @@ function reapStale(): void {
 }
 
 function pump(): void {
-  if (!aiStatus.embeddings) return;
   reapStale();
   while (active < CONCURRENCY) {
     const job = claimNext();

@@ -52,7 +52,7 @@ it('embedding stops before the next batch once the document is gone', async () =
   const texts = Array.from({ length: 400 }, (_, i) => `chunk ${i} ${'text '.repeat(50)}`);
   let batches = 0;
   await assert.rejects(
-    embedTexts(texts, () => {
+    embedTexts('test-user', texts, () => {
       batches++;
       if (batches > 1) throw new Error('deleted');
     }),
@@ -60,7 +60,7 @@ it('embedding stops before the next batch once the document is gone', async () =
   );
   assert.equal(batches, 2, 'no request after the check failed');
   let all = 0;
-  assert.equal((await embedTexts(texts, () => void all++)).length, texts.length);
+  assert.equal((await embedTexts('test-user', texts, () => void all++)).length, texts.length);
   assert.ok(all > 1, 'the check runs before every batch');
 });
 

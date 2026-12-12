@@ -99,6 +99,18 @@ function createSchema(): void {
       attempts INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL
     );
+
+    -- Per-user encrypted Gemini API keys and preferred answer model.
+    CREATE TABLE IF NOT EXISTS user_gemini_keys (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      encrypted_key TEXT,
+      iv TEXT,
+      auth_tag TEXT,
+      key_last4 TEXT,
+      model TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `);
 }
 

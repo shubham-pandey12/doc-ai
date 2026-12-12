@@ -3,6 +3,7 @@
 import { Suspense, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Loader2 } from 'lucide-react';
+import { AiSettingsModal } from '@/components/AiSettingsModal';
 import { ConfirmModal } from '@/components/ConfirmModal';
 import { SessionGate } from '@/components/SessionGate';
 import { WorkspaceShell } from '@/components/WorkspaceShell';
@@ -11,14 +12,14 @@ import { ChatHeader, MobileSourcesButton } from '@/components/chat/ChatHeader';
 import { ChatSourceInspectors } from '@/components/chat/ChatSourceInspectors';
 import { ConversationView } from '@/components/chat/ConversationView';
 import { DocumentScopePicker } from '@/components/chat/DocumentScopePicker';
-import { useAiStatus } from '@/lib/useAiStatus';
 import { useChatStream } from '@/lib/useChatStream';
 import { useChatWorkspace } from '@/lib/useChatWorkspace';
+import { useGeminiKey } from '@/lib/useGeminiKey';
 import { useUser } from '@/lib/useUser';
 
 function ChatWorkspaceInner() {
   const { user, loading: authLoading, error: authError, retry: retrySession } = useUser();
-  const aiStatus = useAiStatus(!!user);
+  const gemini = useGeminiKey(!!user);
   const searchParams = useSearchParams();
   const initialDocParam = searchParams.get('doc');
   const workspace = useChatWorkspace(user, initialDocParam);
@@ -62,6 +63,8 @@ function ChatWorkspaceInner() {
   return (
     <WorkspaceShell
       email={user.email}
+      onOpenSettings={gemini.openModal}
+      needsApiKey={gemini.needsKey}
       sidebarExtra={workspaceReady ? (
         <DocumentScopePicker
           readyDocs={readyDocs}
@@ -97,7 +100,8 @@ function ChatWorkspaceInner() {
           }}
         />
         <ConversationView
-          aiStatus={aiStatus}
+          needsApiKey={gemini.needsKey}
+          onOpenSettings={gemini.openModal}
           workspace={workspace}
           stream={stream}
           activeScopeCount={activeScopeCount}
@@ -144,6 +148,30 @@ function ChatWorkspaceInner() {
         loading={clearing}
         onConfirm={() => void confirmClearChat()}
         onCancel={() => setClearModalOpen(false)}
+      />
+
+      <AiSettingsModal
+        open={gemini.modalOpen}
+        settings={gemini.settings}
+        loading={gemini.loading}
+        draftKey={gemini.draftKey}
+        onDraftKeyChange={gemini.setDraftKey}
+        showKey={gemini.showKey}
+        onToggleShowKey={() => gemini.setShowKey((v) => !v)}
+        saving={gemini.saving}
+        savingModel={gemini.savingModel}
+        testing={gemini.testing}
+        deleting={gemini.deleting}
+        confirmDeleteOpen={gemini.confirmDeleteOpen}
+        onRequestDelete={() => gemini.setConfirmDeleteOpen(true)}
+        onCancelDelete={() => gemini.setConfirmDeleteOpen(false)}
+        onConfirmDelete={() => void gemini.confirmDeleteKey()}
+        testResult={gemini.testResult}
+        error={gemini.error}
+        onSaveKey={() => void gemini.saveKey()}
+        onSelectModel={(model) => void gemini.selectModel(model)}
+        onTestConnection={() => void gemini.runTest()}
+        onClose={gemini.closeModal}
       />
     </WorkspaceShell>
   );

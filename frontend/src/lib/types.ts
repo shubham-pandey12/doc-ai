@@ -33,3 +33,19 @@ export interface ChatMessage {
   followUps?: string[];
   createdAt?: number;
 }
+
+export type GeminiKeySource = 'user' | 'server' | 'none';
+
+export interface GeminiSettings {
+  hasKey: boolean;
+  keyLast4: string | null;
+  model: string;
+  availableModels: string[];
+  serverKeyAvailable: boolean;
+  source: GeminiKeySource;
+}
+
+export interface GeminiTestResult {
+  ok: boolean;
+  message: string;
+}

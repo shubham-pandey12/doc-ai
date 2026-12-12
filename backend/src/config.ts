@@ -17,19 +17,20 @@ dotenv.config({ path: path.join(ROOT_DIR, '.env') });
  * secret kept in DATA_DIR/jwt-secret (created on first start), so sessions survive restarts.
  * An explicit JWT_SECRET still wins and is still validated below.
  */
-function ensureJwtSecret(): void {
-  if (process.env.JWT_SECRET?.trim()) return;
+function ensureSecretFile(envName: 'JWT_SECRET' | 'KEY_ENCRYPTION_SECRET', filename: string): void {
+  if (process.env[envName]?.trim()) return;
   const dataDir = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(ROOT_DIR, 'data');
-  const file = path.join(dataDir, 'jwt-secret');
+  const file = path.join(dataDir, filename);
   let secret = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim() : '';
   if (secret.length < 32) {
     secret = crypto.randomBytes(48).toString('base64url');
     fs.mkdirSync(dataDir, { recursive: true });
     fs.writeFileSync(file, secret, { mode: 0o600 });
   }
-  process.env.JWT_SECRET = secret;
+  process.env[envName] = secret;
 }
-ensureJwtSecret();
+ensureSecretFile('JWT_SECRET', 'jwt-secret');
+ensureSecretFile('KEY_ENCRYPTION_SECRET', 'key-encryption-secret');
 
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
@@ -42,6 +43,13 @@ const envSchema = z.object({
     .refine(
       (s) => !/replace|change[ _-]?me|example|secret{2,}|^(.)\1+$/i.test(s) && !/\s/.test(s) && new Set(s).size >= 10,
       'JWT_SECRET is a placeholder or too simple. Run `npm start` (it generates one) or set 32+ random characters.',
+    ),
+  KEY_ENCRYPTION_SECRET: z
+    .string()
+    .min(32, 'KEY_ENCRYPTION_SECRET must be at least 32 characters long')
+    .refine(
+      (s) => !/replace|change[ _-]?me|example|secret{2,}|^(.)\1+$/i.test(s) && !/\s/.test(s) && new Set(s).size >= 10,
+      'KEY_ENCRYPTION_SECRET is a placeholder or too simple. Leave it blank to generate one or set 32+ random characters.',
     ),
   GEMINI_API_KEY: z.string().optional().default(''),
   GEMINI_EMBEDDING_MODEL: z.string().optional().default('gemini-embedding-001'),

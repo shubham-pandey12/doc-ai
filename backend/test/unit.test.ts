@@ -6,6 +6,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parseFollowUps } from '../src/chat/followups.js';
+import {
+  decryptApiKey,
+  encryptApiKey,
+  extractKeyLast4,
+  maskApiKey,
+  resolveGeminiKeyFromSources,
+  testGeminiConnection,
+} from '../src/gemini-keys.js';
 import { classifyIntent } from '../src/chat/intent.js';
 import { rateLimitWaitMs } from '../src/ingest/embed.js';
 import { quotaWaitMs } from '../src/ingest/worker.js';
@@ -404,5 +412,86 @@ describe('parseFollowUps', () => {
   it('returns nothing for text that is not a JSON array', () => {
     assert.deepEqual(parseFollowUps('No suggestions.', 'q'), []);
     assert.deepEqual(parseFollowUps('[not json?]', 'q'), []);
+  });
+});
+
+describe('Gemini API key encryption, masking and resolution', () => {
+  const secret = 'unit-test-encryption-secret-with-plenty-of-entropy-123456';
+
+  it('round-trips a key through AES-256-GCM encryption and decryption', () => {
+    const original = 'AIzaSyDemoKeyValue1234567890abcd';
+    const enc = encryptApiKey(original, secret);
+    assert.notEqual(enc.encryptedKey, original);
+    assert.ok(enc.iv.length > 0 && enc.authTag.length > 0);
+    assert.equal(decryptApiKey(enc, secret), original);
+    // Random IV means encrypting the same key twice produces different ciphertexts.
+    const enc2 = encryptApiKey(original, secret);
+    assert.notEqual(enc2.iv, enc.iv);
+    assert.notEqual(enc2.encryptedKey, enc.encryptedKey);
+  });
+
+  it('rejects a tampered ciphertext or auth tag', () => {
+    const enc = encryptApiKey('AIzaSyTamperCheckKey9876543210', secret);
+    const badCipher = Buffer.from(enc.encryptedKey, 'base64');
+    badCipher[0] = (badCipher[0]! ^ 0xff) & 0xff;
+    assert.throws(() => decryptApiKey({ ...enc, encryptedKey: badCipher.toString('base64') }, secret));
+
+    const badTag = Buffer.from(enc.authTag, 'base64');
+    badTag[0] = (badTag[0]! ^ 0xff) & 0xff;
+    assert.throws(() => decryptApiKey({ ...enc, authTag: badTag.toString('base64') }, secret));
+
+    assert.throws(() => decryptApiKey(enc, 'a-completely-different-secret-that-is-also-long-enough'));
+  });
+
+  it('masks keys to show only the last 4 characters', () => {
+    const key = 'AIzaSySecretKeyEndingIn9876';
+    const last4 = extractKeyLast4(key);
+    assert.equal(last4, '9876');
+    assert.equal(maskApiKey(last4), '••••••••9876');
+    assert.equal(maskApiKey(null), '');
+    assert.ok(!maskApiKey(last4).includes('AIzaSy'));
+  });
+
+  it('resolves user key > env key > UserFacingError', () => {
+    assert.deepEqual(resolveGeminiKeyFromSources('user-key-1', 'env-key-1'), { apiKey: 'user-key-1', source: 'user' });
+    assert.deepEqual(resolveGeminiKeyFromSources(null, 'env-key-1'), { apiKey: 'env-key-1', source: 'server' });
+    assert.deepEqual(resolveGeminiKeyFromSources('   ', 'env-key-1'), { apiKey: 'env-key-1', source: 'server' });
+    assert.throws(
+      () => resolveGeminiKeyFromSources(null, ''),
+      (err: unknown) => err instanceof Error && err.name === 'UserFacingError' && /Add your Gemini key in Settings/.test(err.message),
+    );
+  });
+
+  it('maps Gemini test connection responses to plain messages without leaking the key', async () => {
+    const key = 'AIzaSyUnitTestSecretKey1234';
+    const makeFetch = (status: number): typeof fetch => async (input, init) => {
+      assert.ok(!String(input).includes(key), 'key must never be placed in the URL');
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get('x-goog-api-key'), key);
+      return new Response('{}', { status });
+    };
+
+    const ok = await testGeminiConnection(key, makeFetch(200));
+    assert.equal(ok.ok, true);
+    assert.equal(ok.message, 'Connected');
+
+    for (const status of [400, 403]) {
+      const bad = await testGeminiConnection(key, makeFetch(status));
+      assert.equal(bad.ok, false);
+      assert.match(bad.message, /Invalid API key/i);
+      assert.ok(!bad.message.includes(key));
+    }
+
+    const quota = await testGeminiConnection(key, makeFetch(429));
+    assert.equal(quota.ok, false);
+    assert.match(quota.message, /Quota exceeded/i);
+
+    const net = await testGeminiConnection(key, async () => {
+      throw new Error(`ECONNREFUSED raw-internal-error ${key}`);
+    });
+    assert.equal(net.ok, false);
+    assert.match(net.message, /Network error/i);
+    assert.ok(!net.message.includes('ECONNREFUSED'));
+    assert.ok(!net.message.includes(key));
   });
 });

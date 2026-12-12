@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { config, fakeAi } from '../config.js';
+import { resolveUserGeminiKey } from '../gemini-keys.js';
 import { UserFacingError } from './extract.js';
 import { logger } from '../logger.js';
 
@@ -15,16 +16,9 @@ const REQUEST_TIMEOUT_MS = 30_000;
 
 type TaskType = 'RETRIEVAL_DOCUMENT' | 'RETRIEVAL_QUERY';
 
-let client: GoogleGenAI | null = null;
-
-function getClient(): GoogleGenAI {
-  if (!config.GEMINI_API_KEY) {
-    throw new UserFacingError('Server is missing GEMINI_API_KEY');
-  }
-  if (!client) {
-    client = new GoogleGenAI({ apiKey: config.GEMINI_API_KEY });
-  }
-  return client;
+function getClient(userId: string): GoogleGenAI {
+  const { apiKey } = resolveUserGeminiKey(userId);
+  return new GoogleGenAI({ apiKey });
 }
 
 function isRetryableError(err: unknown): boolean {
@@ -124,6 +118,11 @@ async function embedBatchRemote(ai: GoogleGenAI, input: string[], taskType: Task
       }
       return vectors;
     } catch (err) {
+      const status = (err as { status?: number })?.status;
+      const msg = String((err as Error)?.message ?? '');
+      if (status === 401 || status === 403 || (status === 400 && /api[_ ]?key/i.test(msg))) {
+        throw new UserFacingError('Your Gemini API key was rejected. Check your key in Settings.');
+      }
       const wait = rateLimitWaitMs(err);
       const limit = background ? MAX_RATE_LIMIT_WAIT_MS : INTERACTIVE_MAX_WAIT_MS;
       if (wait !== null && wait <= limit && rateLimitWaits < MAX_RATE_LIMIT_WAITS) {
@@ -180,8 +179,8 @@ function fakeEmbedding(text: string): Float32Array {
  * Embeds document chunks in batches. beforeBatch runs before each request and may throw to stop:
  * a document deleted mid-way sends none of its remaining text to the provider.
  */
-export async function embedTexts(texts: string[], beforeBatch?: () => void): Promise<Float32Array[]> {
-  const ai = fakeAi ? null : getClient();
+export async function embedTexts(userId: string, texts: string[], beforeBatch?: () => void): Promise<Float32Array[]> {
+  const ai = fakeAi ? null : getClient(userId);
   const vectors: Float32Array[] = [];
   for (const batch of planBatches(texts)) {
     beforeBatch?.();
@@ -237,7 +236,7 @@ export async function embedQueries(userId: string, texts: string[]): Promise<Flo
     const missingTexts = missing.map((k) => texts[keys.indexOf(k)]!);
     const vectors = fakeAi
       ? await Promise.resolve(missingTexts.map(fakeEmbedding)) // yields like a provider call
-      : (await embedBatch(getClient(), missingTexts, 'RETRIEVAL_QUERY', false)).map((v) => new Float32Array(v));
+      : (await embedBatch(getClient(userId), missingTexts, 'RETRIEVAL_QUERY', false)).map((v) => new Float32Array(v));
     // Cleared while the provider was answering: use the vectors, but do not keep them.
     const keep = (cacheGeneration.get(userId) ?? 0) === generation;
     missing.forEach((k, i) => {

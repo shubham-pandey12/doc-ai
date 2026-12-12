@@ -1,6 +1,6 @@
 # Configuration
 
-The backend reads the repository-root `.env` and keeps values already set in the process environment. `npm start` creates the file from the example, generates the JWT secret if needed, and prompts for a missing Gemini key in an interactive terminal. The defaults below are effective defaults when a variable is absent. Blank values in the example use the documented fallback where applicable. [Example file](../.env.example)
+The backend reads the repository-root `.env` and keeps values already set in the process environment. `npm start` creates the file from the example and the backend generates its session and key-encryption secrets if needed. A server-wide `GEMINI_API_KEY` is optional: users can also add their own key in **AI settings** after signing in. The defaults below are effective defaults when a variable is absent. Blank values in the example use the documented fallback where applicable. [Example file](../.env.example)
 
 | Variable | Default | Required | What it controls |
 | --- | --- | --- | --- |
@@ -10,7 +10,8 @@ The backend reads the repository-root `.env` and keeps values already set in the
 | `FRONTEND_ORIGIN` | `http://localhost:3000` | No | Allowed frontend origin and the frontend port used by the launcher. A localhost or 127.0.0.1 origin also allows its loopback counterpart. |
 | `NEXT_PUBLIC_API_URL` | `http://localhost:4000` | No | Public backend URL used by the frontend. Next.js takes it from the process or root `.env` at build time. |
 | `JWT_SECRET` | Generated into `DATA_DIR/jwt-secret` | No | Signs session tokens. When blank, the backend creates a random secret on first start and reuses it. If set, it needs at least 32 characters and weak placeholders are rejected. |
-| `GEMINI_API_KEY` | Empty | Yes for regular startup, indexing and chat | Authenticates Gemini embeddings and default answer generation. Claude still needs Gemini embeddings. |
+| `KEY_ENCRYPTION_SECRET` | Generated into `DATA_DIR/key-encryption-secret` | No | Encrypts per-user Gemini API keys at rest (AES-256-GCM). When blank, the backend creates a random secret on first start and reuses it. If set, it needs at least 32 characters and weak placeholders are rejected. The generated file sits in `DATA_DIR` beside the database: a leaked database alone doesn't expose saved keys, but a copy of the whole `DATA_DIR` does. To avoid that, set this variable from somewhere outside `DATA_DIR`. |
+| `GEMINI_API_KEY` | Empty | No (optional fallback) | Server-wide Gemini key used when a signed-in user has not saved their own key in Settings. Either a user key or this server key is needed for indexing and chat. |
 | `GEMINI_EMBEDDING_MODEL` | `gemini-embedding-001` | No | Gemini embedding model. A model change requeues indexed documents on startup. |
 | `GEMINI_EMBEDDING_DIM` | `1536` | No | Positive integer for embedding size. Changing it rebuilds the vector table and queues re-indexing. |
 | `GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | No | Primary Gemini generation model when Claude is disabled. |

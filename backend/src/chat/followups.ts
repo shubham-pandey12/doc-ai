@@ -86,6 +86,7 @@ export async function suggestFollowUps(
   try {
     let text = '';
     for await (const delta of streamText({
+      userId,
       system: SYSTEM,
       prompt,
       maxTokens: 300,

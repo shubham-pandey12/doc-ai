@@ -162,6 +162,49 @@ No body. Deletes the user's messages, records the clear time and clears their qu
 curl -X DELETE -b cookies.txt http://localhost:4000/api/chat/history
 ```
 
+## Settings
+
+All routes in this section require the session cookie and follow the same CORS and `Origin` checks as other write routes. Saved API keys are encrypted at rest with AES-256-GCM and are never returned in API responses.
+
+### `GET /api/settings/gemini`
+
+No body. Returns `200 { hasKey, keyLast4, model, availableModels, serverKeyAvailable, source }`. `keyLast4` is the last 4 characters of the user's saved key or `null`. `source` is `"user"`, `"server"` or `"none"`. Errors are `401` and `500`.
+
+```bash
+curl -b cookies.txt http://localhost:4000/api/settings/gemini
+```
+
+### `PUT /api/settings/gemini`
+
+Body is JSON with optional `apiKey` (10–512 characters, no whitespace) and/or `model` (must be one of `availableModels`). At least one field is required. Saving a key encrypts it for the signed-in user and requeues any of their documents that previously failed only because no key was configured.
+
+Returns `200` with the updated settings shape from `GET /api/settings/gemini` (never the full key). Errors are `400`, `401` and `500`.
+
+```bash
+curl -X PUT -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"apiKey":"YOUR_GEMINI_KEY","model":"gemini-3.5-flash-lite"}' \
+  http://localhost:4000/api/settings/gemini
+```
+
+### `POST /api/settings/gemini/test`
+
+Body is optional JSON `{ apiKey?: string }`. Makes a minimal model-list call to the Gemini v1 endpoint (sending the key in `x-goog-api-key`, never in the URL) using the key in the body if provided, otherwise the user's saved key, otherwise the server fallback key. Rate-limited per user (15 attempts per 5 minutes).
+
+Returns `200 { ok: boolean, message: string }` with a plain-sentence status. Errors are `400` for an invalid body, `401`, `429` for rate limit, and `500`.
+
+```bash
+curl -X POST -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{}' http://localhost:4000/api/settings/gemini/test
+```
+
+### `DELETE /api/settings/gemini`
+
+No body. Deletes the signed-in user's stored Gemini key and resets their settings to the server fallback (if any). Returns `200 { ok: true, hasKey, keyLast4, model, availableModels, serverKeyAvailable, source }`. Errors are `401` and `500`.
+
+```bash
+curl -X DELETE -b cookies.txt http://localhost:4000/api/settings/gemini
+```
+
 ## Health
 
 ### `GET /api/health`
