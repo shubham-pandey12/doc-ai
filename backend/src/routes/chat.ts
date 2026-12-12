@@ -136,8 +136,14 @@ async function answerTurn(
   userId: string,
   question: string,
   documentIds: string[] | undefined,
-  options: { onDelta?: (text: string) => void; onStatus?: (status: AgentStatus) => void; signal?: AbortSignal },
-): Promise<AssistantMessage> {
+  options: {
+    onDelta?: (text: string) => void;
+    onStatus?: (status: AgentStatus) => void;
+    signal?: AbortSignal;
+    /** Return the answer at once and write follow-up suggestions afterwards (streaming). */
+    deferFollowUps?: boolean;
+  },
+): Promise<{ message: AssistantMessage; followUps: (signal?: AbortSignal) => Promise<string[]> }> {
   const started = Date.now();
   const scope = ownedDocumentIds(userId, documentIds);
   const history = recentHistory(userId, scope);
@@ -149,7 +155,7 @@ async function answerTurn(
   if (result.coverageNote) content += `\n\n**Coverage is incomplete.** ${result.coverageNote}`;
   if (result.truncated) content += '\n\n_The answer was cut short. Ask about a narrower part to see the rest._';
   const { sources } = result;
-  const followUps = await suggestFollowUps(userId, question, result.content, sources, options.signal);
+  const followUps = options.deferFollowUps ? [] : await suggestFollowUps(userId, question, result.content, sources, options.signal);
   if (options.signal?.aborted) throw new ChatError(499, 'Request was cancelled', 'cancelled');
 
   const now = Date.now();
@@ -197,7 +203,32 @@ async function answerTurn(
   console.log(
     `[chat] answered in ${Date.now() - started}ms (llm=${result.llmCalls}, tools=${result.toolNames.join(',') || 'none'}, sources=${sources.length})`,
   );
-  return message;
+  const deferred = async (signal?: AbortSignal) => {
+    if (!options.deferFollowUps) return followUps;
+    const late = await suggestFollowUps(userId, question, result.content, sources, signal);
+    return late.length > 0 && saveFollowUps(userId, message.id, sources, late) ? late : [];
+  };
+  return { message, followUps: deferred };
+}
+
+/**
+ * Adds suggestions to an answer already saved. Skipped when the answer is gone or a document it
+ * cites was deleted or replaced meanwhile: suggestions are written from those documents.
+ */
+function saveFollowUps(userId: string, messageId: string, sources: CitationSource[], followUps: string[]): boolean {
+  return withTransaction(() => {
+    const row = db.prepare('SELECT citations_json FROM messages WHERE id = ? AND user_id = ?').get(messageId, userId) as
+      | { citations_json: string | null }
+      | undefined;
+    if (!row) return false;
+    const exists = db.prepare('SELECT 1 FROM documents WHERE id = ? AND user_id = ?');
+    if (sources.some((s) => !exists.get(s.documentId, userId))) return false;
+    const payload = parseCitationsJson(row.citations_json);
+    if (payload.sources.some((s) => s.deleted || s.outdated)) return false;
+    db.prepare('UPDATE messages SET citations_json = ? WHERE id = ? AND user_id = ?')
+      .run(JSON.stringify({ ...JSON.parse(row.citations_json ?? '{}'), followUps }), messageId, userId);
+    return true;
+  });
 }
 
 /** Validation, AI-key and concurrency checks shared by both endpoints. */
@@ -235,7 +266,7 @@ router.post('/', async (req: Request, res: Response) => {
     const input = prepare(req);
     userId = input.userId;
     inFlight.add(userId);
-    const message = await answerTurn(input.userId, input.question, input.documentIds, {});
+    const { message } = await answerTurn(input.userId, input.question, input.documentIds, {});
     res.json({ message });
   } catch (err) {
     const e = toChatError(err);
@@ -251,6 +282,7 @@ router.post('/', async (req: Request, res: Response) => {
  *   event: status data: {"label": "Searching…"}     tool activity: drop any draft text
  *   event: delta  data: {"text": "..."}            draft text as the model writes it
  *   event: final  data: {"message": {...}}         grounded answer: replaces the draft
+ *   event: followups data: {"messageId", "followUps"} suggested next questions, after the answer is saved
  *   event: error  data: {"error": "...", "code"}   nothing was saved
  * Errors before the stream starts (validation, missing key, busy) are plain JSON responses.
  * Closing the connection cancels the LLM call.
@@ -267,6 +299,12 @@ router.post('/stream', async (req: Request, res: Response) => {
 
   const { userId } = input;
   inFlight.add(userId);
+  let released = false;
+  const release = () => {
+    // Once released, the lock may belong to the user's next question: never clear it twice.
+    if (!released) inFlight.delete(userId);
+    released = true;
+  };
   const controller = new AbortController();
   let finished = false;
   res.on('close', () => {
@@ -290,12 +328,21 @@ router.post('/stream', async (req: Request, res: Response) => {
   }, 15_000);
 
   try {
-    const message = await answerTurn(userId, input.question, input.documentIds, {
+    const { message, followUps } = await answerTurn(userId, input.question, input.documentIds, {
       signal: controller.signal,
       onDelta: (text) => send('delta', { text }),
       onStatus: (status) => send('status', status),
+      deferFollowUps: true,
     });
     send('final', { message });
+    // The answer is saved and shown; the user may ask the next question while suggestions are written.
+    release();
+    try {
+      const late = await followUps(controller.signal);
+      if (late.length > 0) send('followups', { messageId: message.id, followUps: late });
+    } catch {
+      // Best effort: suggestions never fail an answer that was already delivered.
+    }
   } catch (err) {
     if (controller.signal.aborted) {
       console.log('[chat] client disconnected; answer cancelled and not saved');
@@ -307,7 +354,7 @@ router.post('/stream', async (req: Request, res: Response) => {
   } finally {
     finished = true;
     clearInterval(heartbeat);
-    inFlight.delete(userId);
+    release();
     if (!res.writableEnded) res.end();
   }
 });

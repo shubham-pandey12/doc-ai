@@ -232,6 +232,8 @@ function ChatWorkspaceInner() {
   const followRef = useRef(true);
   // Answers that replace a streamed draft already on screen: shown without the fade-in.
   const streamedIds = useRef(new Set<string>());
+  /** Suggestions that arrived before their answer was added to the list. */
+  const lateFollowUps = useRef(new Map<string, string[]>());
   const followBottom = useCallback(() => {
     const el = scrollRef.current;
     if (el && followRef.current) el.scrollTop = el.scrollHeight;
@@ -433,6 +435,13 @@ function ChatWorkspaceInner() {
         if (event === 'status') {
           setLiveStatus(typeof data.label === 'string' ? data.label : null);
           typeReset();
+        } else if (event === 'followups') {
+          // Arrives after the answer, possibly before it has finished typing out.
+          const id = typeof data.messageId === 'string' ? data.messageId : '';
+          const followUps = Array.isArray(data.followUps) ? data.followUps.filter((q): q is string => typeof q === 'string') : [];
+          if (!id || followUps.length === 0) return;
+          lateFollowUps.current.set(id, followUps);
+          setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, followUps } : m)));
         } else if (typeof data.text === 'string') {
           typeAppend(data.text);
         }
@@ -440,7 +449,8 @@ function ChatWorkspaceInner() {
       await typeFinished();
 
       if (typing.current.target) streamedIds.current.add(res.message.id);
-      setMessages((prev) => [...prev, res.message]);
+      const early = lateFollowUps.current.get(res.message.id);
+      setMessages((prev) => [...prev, early ? { ...res.message, followUps: early } : res.message]);
       if (res.message.sources.length > 0) {
         setSelectedMessageId(res.message.id);
         setActiveCitation(res.message.sources[0]?.n ?? null);

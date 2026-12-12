@@ -314,7 +314,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
       const revised = await client.askStream('explain that in simpler words', undefined, undefined, scope);
       assert.equal(revised.status, 200);
       assert.ok(revised.events.some((e) => e.event === 'delta'));
-      const message = revised.events.at(-1)!.data.message;
+      const message = revised.events.find((e) => e.event === 'final')!.data.message;
       assert.match(message.content, /10 days of sick leave/);
       assert.deepEqual(message.sources.map((s: { excerpt: string }) => s.excerpt), sick.sources.map((s: { excerpt: string }) => s.excerpt));
       assert.equal(embedded, beforeRevision);
@@ -626,18 +626,20 @@ describe('chat API (end to end)', () => {
     assert.equal(scoped.body.message.sources[0].filename, 'travel.txt');
   });
 
-  it('streams draft text, then the grounded final message', async () => {
+  it('streams draft text, then the final message, then follow-up suggestions without delaying it', async () => {
     const r = await alice.askStream('How much is the home office stipend for new employees?');
     assert.equal(r.status, 200);
     const kinds = r.events.map((e) => e.event);
     assert.ok(kinds.filter((k) => k === 'delta').length > 1, 'expected several deltas');
-    assert.equal(kinds.at(-1), 'final');
-    const message = r.events.at(-1)!.data.message;
+    assert.deepEqual(kinds.slice(-2), ['final', 'followups'], 'suggestions come after the answer');
+    const message = r.events.find((e) => e.event === 'final')!.data.message;
     assert.equal(message.sources[0].filename, 'sample-policy.pdf');
-    assert.deepEqual(Object.keys(message).sort(), ['content', 'createdAt', 'followUps', 'id', 'role', 'sources']);
-    assert.ok(message.followUps.length > 0 && message.followUps.every((q: string) => q.endsWith('?')));
+    assert.deepEqual(Object.keys(message).sort(), ['content', 'createdAt', 'id', 'role', 'sources']);
+    const late = r.events.at(-1)!.data;
+    assert.equal(late.messageId, message.id);
+    assert.ok(late.followUps.length > 0 && late.followUps.every((q: string) => q.endsWith('?')));
     const { body: history } = await alice.json('GET', '/api/chat/history');
-    assert.deepEqual(history.messages.find((m: { id: string }) => m.id === message.id)?.followUps, message.followUps);
+    assert.deepEqual(history.messages.find((m: { id: string }) => m.id === message.id)?.followUps, late.followUps);
     assert.equal(r.events.filter((e) => e.event === 'delta').map((e) => e.data.text).join('').trim().length > 0, true);
   });
 

@@ -66,8 +66,11 @@ export async function apiStream<T>(
   path: string,
   body: unknown,
   signal?: AbortSignal,
-  /** Progress while the answer is written: `status` (tool activity) and `delta` (answer text). */
-  onEvent?: (event: 'status' | 'delta', data: Record<string, unknown>) => void,
+  /**
+   * Progress while the answer is written: `status` (tool activity) and `delta` (answer text).
+   * `followups` may arrive after `final`: the stream is read to its end in the background.
+   */
+  onEvent?: (event: 'status' | 'delta' | 'followups', data: Record<string, unknown>) => void,
 ): Promise<T> {
   let res: Response;
   try {
@@ -97,6 +100,7 @@ export async function apiStream<T>(
 
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = '';
+  let keepReading = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -114,13 +118,17 @@ export async function apiStream<T>(
           else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
         }
         if (dataLines.length === 0) continue;
-        if (event === 'status' || event === 'delta') {
+        if (event === 'status' || event === 'delta' || event === 'followups') {
           onEvent?.(event, JSON.parse(dataLines.join('\n')) as Record<string, unknown>);
           continue;
         }
         if (event !== 'final' && event !== 'error') continue;
         const data = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
-        if (event === 'final') return data as T;
+        if (event === 'final') {
+          keepReading = true;
+          void drain(reader, buffer, onEvent);
+          return data as T;
+        }
         throw new ApiError(
           typeof data.error === 'string' ? data.error : 'Something went wrong',
           typeof data.status === 'number' ? data.status : 500,
@@ -128,7 +136,34 @@ export async function apiStream<T>(
       }
     }
   } finally {
-    reader.cancel().catch(() => {});
+    if (!keepReading) reader.cancel().catch(() => {});
   }
   throw new ApiError('The connection was interrupted before the answer finished. Please try again.', 0);
+}
+
+/** Reads the events sent after `final` (follow-up suggestions) until the server closes the stream. */
+async function drain(
+  reader: ReadableStreamDefaultReader<string>,
+  buffer: string,
+  onEvent?: (event: 'status' | 'delta' | 'followups', data: Record<string, unknown>) => void,
+): Promise<void> {
+  try {
+    while (true) {
+      let boundary: number;
+      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+        const raw = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const event = /^event:\s*(.+)$/m.exec(raw)?.[1]?.trim();
+        const data = raw.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trimStart()).join('\n');
+        if (event === 'followups' && data) onEvent?.('followups', JSON.parse(data) as Record<string, unknown>);
+      }
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += value;
+    }
+  } catch {
+    // Suggestions are optional: a dropped connection only means none are shown.
+  } finally {
+    reader.cancel().catch(() => {});
+  }
 }
