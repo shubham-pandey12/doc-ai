@@ -1,92 +1,90 @@
 # ViralLens Docs
 
-Ask questions about your documents and check the cited passages. The assistant can also summarize files, compare documents and answer general questions.
+Upload PDFs, text files and Markdown, then ask questions about their contents.
+Answers cite the passages they use so you can check the evidence.
 
----
+## Features
 
-## Run it
+- Upload PDF, TXT and Markdown files up to 25 MiB and track indexing in the document library.
+- Ask follow-up questions, request summaries or compare documents. Limit a question to selected files if needed.
+- Open a citation to see its file, page, section and excerpt when available.
+- See tool status and answer text as they stream. Suggested follow-up questions may arrive after the answer.
+- Upload a new version under the same filename and keep the existing version searchable until its replacement is ready.
+- Sign in to your own library and chat history. Delete documents or clear your chat history from the app.
 
-Requires **Node.js ≥ 22.13** and a Google Gemini API key (free: https://aistudio.google.com/apikey).
+## Requirements
+
+- **Node.js 22.13 or later** and npm. The launcher checks this: `node:sqlite` works without a flag from 22.13.
+- A **Gemini API key** for embeddings and, by default, answers. [Google AI Studio](https://aistudio.google.com/apikey)
+- Network access for the first install and build, the initial reranker download, and AI provider requests.
+
+## Quick start
+
+From the repository root, run:
 
 ```bash
 npm start
 ```
 
-That one command installs dependencies, creates `.env` with a random JWT secret, asks for your Gemini key (or reads `GEMINI_API_KEY` from `.env`), builds both apps and starts them. Open **http://localhost:3000**, create an account, upload a file from `samples/`, and ask about it.
+The launcher installs dependencies when needed, creates `.env` from `.env.example` with a random JWT secret, and prompts for a Gemini key if one is missing. For a non-interactive run, provide `GEMINI_API_KEY` in the root `.env` or process environment before starting. Keep `.env` private.
 
-- Both servers listen on this machine only (`127.0.0.1`). No Docker, no external database: everything lives in `data/`.
-- The first start downloads the local reranker (about 23 MB) into `data/models`; search can use the fused keyword and vector results while it loads (`/api/health` shows `starting`).
-- Development with hot reload: `npm run dev` (needs the `.env` that `npm start` creates). To enable the local login shortcut, set `DEV_ADMIN_EMAIL` and `DEV_ADMIN_PASSWORD` (at least 8 characters) in `.env`, restart the backend, and open `/login`. The shortcut is available only outside production with a loopback backend host.
-- Tests: `npm test` (unit and API tests, offline, no API key). Retrieval eval: `npm run eval:retrieval` (needs the key).
+The launcher builds both workspaces as needed and waits for the backend health check before starting the frontend. Open **http://localhost:3000** and sign up. The API defaults to **http://localhost:4000**. Local files and the database are stored under `data/` by default. [Configuration](docs/CONFIGURATION.md)
 
----
+## Scripts
 
-## How it works
+| Command | What it does |
+| --- | --- |
+| `npm start` | Set up, build and start both apps. |
+| `npm run dev` | Run both apps with file watching. Run the initial setup first. |
+| `npm run build` | Compile the backend and build the frontend. |
+| `npm test` | Run the backend suite with simulated AI providers. |
+| `npm run samples` | Regenerate the files in `samples/`. |
+| `npm --workspace=frontend run lint` | Lint the frontend. |
+| `npm run eval` | Evaluate answers, citations and document lifecycle against a running backend. |
+| `npm run eval:retrieval` | Measure retrieval against the recorded baseline. |
 
-**Upload.** A file (PDF, TXT, Markdown, ≤ 25 MB) is stored under a random name and queued in SQLite. A background worker extracts text with its layout (headings, tables, two-column pages, running headers removed), splits it into searchable passages, embeds them with Gemini, and writes chunks, vectors (`sqlite-vec`) and keywords (`FTS5`) in one transaction. When a PDF omits table headers on later pages, the app carries them over if the columns align and the layout or text indicates a continuation. Each table passage cites the page containing its data rows.
+## Project structure
 
-**Ask.** The chat model (`backend/src/chat/agent.ts`) reads the recent conversation, document list and message before choosing how to respond.
+```text
+.
+├── .env.example   Environment defaults
+├── package.json   Workspace scripts
+├── backend/
+│   ├── scripts/   Sample generator
+│   ├── src/       API, ingestion and chat agent
+│   └── test/      Unit and API tests
+├── docs/
+├── eval/
+│   ├── questions.json
+│   ├── retrieval-baseline.json
+│   ├── retrieval.mts
+│   └── run.mts
+├── frontend/
+│   └── src/       Next.js pages, components and client code
+├── samples/       Files for the walkthrough
+└── scripts/
+    └── start.mjs  App launcher
+```
 
-- ordinary conversation, general questions, or "make it shorter" → it answers directly;
-- a question about the documents → it calls `search_documents` (hybrid vector + keyword search with a local reranker), possibly several times with different wording;
-- a summary or overview → it calls `read_document`, which reads the document in order (sampled across long documents, with a coverage note);
-- "what have I uploaded?" → `list_documents`.
+## How to verify in 5 minutes
 
-It then writes a natural answer in the requested shape (short, detailed, table, bullets), citing passages as `[n]`; the sources panel shows the file, section, page and excerpt. When the documents don't cover something it says so and suggests related topics. The UI shows what the assistant is doing ("Searching documents…") and streams the answer.
+Once the app is running, sign up and upload [the policy PDF](samples/sample-policy.pdf), [the budget table](samples/sample-table.pdf) and [the on-call runbook](samples/sample-runbook.txt). Wait for all three to show **Ready**, then open Chat.
 
-**Versions.** Uploading a file with the same name stages the new version next to the old one; the old one stays searchable until the new one is indexed, then they swap in one transaction. If the new version fails, the old one stays in use. Answers that cited the old version keep their text but lose the excerpt and are marked "replaced by a newer version".
+| Ask | Expect |
+| --- | --- |
+| How much is the home office stipend for new employees? | $1,200, with a citation to `sample-policy.pdf`. |
+| What is the Q1 budget for Datadog? | $14,300, with a citation to the budget table. |
+| And for Figma? | $5,100 from the same table, using the preceding question for context. |
+| Who should I escalate payments incidents to? | Priya Nair, with a citation to `sample-runbook.txt`. |
+| What is the capital of France? | The assistant should say the uploaded files do not contain the answer. |
 
-**Delete.** Deleting an active document removes its stored file, chunks, vectors and keywords, and discards any pending replacement. Saved answers citing any version and library overviews that listed the file are removed with their questions. The app records the file removal in the same transaction as the deletion so it can retry after an interruption. SQLite `secure_delete`, FTS5 secure-delete and a WAL checkpoint clear the deleted text from the local database. If an answer is being generated when one of its sources or context messages is removed, the app asks the user to retry. Local deletion cannot remove data held by an AI provider.
+Open a citation and compare the answer with its excerpt. Then delete the budget table and ask about Datadog again. The deleted passages should be unavailable, and saved answers that cited them should disappear from history.
 
-**Privacy.** Every query is scoped by user id (database, vector partition, keyword index, files). Server logs contain counts and ids, never document text, answers or filenames.
+## Documentation
 
----
-
-## Decisions and trade-offs
-
-| Decision | Why | Cost |
-|---|---|---|
-| SQLite + sqlite-vec + FTS5, no external services | One command, nothing to install, transactions across text, vectors and keywords, so delete and replace are atomic | One machine; vectors are scanned per user partition, fine to tens of thousands of chunks |
-| Read small scopes whole | The model sees details spread across multiple sections | More document text goes into the model request |
-| Let the model choose document tools | Follow-ups use the conversation and difficult questions can use several searches | Each tool round adds a model step |
-| Local reranker (ONNX, CPU) | No API cost or quota, no document text leaves the machine for it | A one-time model download and some CPU time per search |
-| Gemini for embeddings and answers (Claude optional for answers) | Free tier is enough to try the app | Document text is sent to Google (see Privacy); free-tier daily limits |
-| Local run, no deployment | A hosted backend would cost money for a take-home | Reviewers run it themselves |
-
----
-
-## Retrieval and quota use
-
-Uploads use Gemini for chunk embeddings. Search combines vector and keyword results with a local reranker. Keyword search still runs when the embedding provider is unavailable. The agent has up to five model steps and a shared budget of 12 provider requests per turn, including retries and fallback models. Gemini also caps attempts at three per step. The server logs request counts by model.
-
----
-
-## What we didn't build, and why
-
-- **OCR for scanned PDFs.** Detected and refused with a clear message. OCR adds a large dependency and its errors would undermine "wrong answer is worse than none".
-- **Full table reconstruction.** Merged cells, cells wrapped across multiple lines, and tables whose columns shift between pages without a repeated header can lose structure. Simple two-column prose layouts are supported.
-- **Bounded-memory extraction for very large PDFs.** Files are capped at 25 MB; a whole PDF's text is held in memory while it is indexed.
-- **Multiple conversations, version history.** One chat history per user; only the latest version of a file is kept.
-- **Server-side session revocation.** Sessions are signed cookies valid for 7 days; logging out clears the cookie but does not revoke a copied token.
-- **Deployment and CI.** Not needed for a local take-home, and hosting costs money.
-
----
-
-## Biggest risks
-
-1. **A wrong detail in a natural answer.** The model can misread a person, year or condition in a cited passage. Readers can open the citation, and the server logs counts of numeric claims missing from the cited passages.
-2. **Untrusted documents.** Document text is passed as evidence, never as instructions, and answers render without remote images or unsafe links; a cleverly written document can still bias how the model words an answer.
-3. **Retrieval misses in large scopes.** Ranked search can miss an answer when the wording differs from the document. The model may try another query or read the document.
-4. **Third-party AI.** Gemini receives chunk text for embeddings at upload. The answer provider receives evidence passages when generating an answer. Quotas and outages surface as clear errors; uploads wait for quota instead of failing.
-5. **Single-machine data.** `data/` holds everything; there is no backup.
-
----
-
-## Project map
-
-- `backend/src/ingest` — extraction, chunking, embedding, durable queue.
-- `backend/src/chat` — the agent (`agent.ts`), retrieval and reranker.
-- `backend/src/routes` — auth, documents, chat (JSON and streaming).
-- `frontend/src` — Next.js app: library, chat with citations and source inspector.
-- `eval/` — question set, retrieval eval and end-to-end chat eval. `samples/` — test documents.
-- [AI usage](AI_USAGE.md) and [architecture](ARCHITECTURE.md).
+- [Architecture](docs/ARCHITECTURE.md) for the data model, indexing and agent flows.
+- [API](docs/API.md) for routes, responses and examples.
+- [Decisions](docs/DECISIONS.md) for trade-offs, omissions and risks.
+- [Evaluation](docs/EVALUATION.md) for checks and recorded baseline results.
+- [Configuration](docs/CONFIGURATION.md) for environment variables and defaults.
+- [AI Usage](docs/AI_USAGE.md) for how AI tools were used during development.
