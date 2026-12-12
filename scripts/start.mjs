@@ -34,7 +34,11 @@ const fail = (msg) => {
 };
 
 function run(cmd, args, cwd = root) {
-  const r = spawnSync(cmd, args, { cwd, stdio: 'inherit', shell: isWindows });
+  // npm.cmd needs a shell on Windows. Pass one command string there: Node deprecates (DEP0190)
+  // passing an args array with shell: true. The args here are fixed words, never user input.
+  const r = isWindows
+    ? spawnSync([cmd, ...args].join(' '), { cwd, stdio: 'inherit', shell: true })
+    : spawnSync(cmd, args, { cwd, stdio: 'inherit' });
   if (r.status !== 0) fail(`"${cmd} ${args.join(' ')}" failed (exit ${r.status}).`);
 }
 

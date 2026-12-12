@@ -99,15 +99,20 @@ export function useDocuments(user: ReturnType<typeof useUser>['user']) {
     }
   }
 
-  function handleSelectedFile(file: File) {
+  /**
+   * One file, or several dropped or picked at once. New files upload one after another. A file
+   * whose name already exists asks before replacing; with several files, that one waits until the end.
+   */
+  async function handleSelectedFile(selected: File | File[]) {
     setError('');
-    const trimmedName = file.name.trim();
-    const alreadyExists = documents.some((doc) => doc.filename === trimmedName);
-    if (alreadyExists) {
-      setPendingReplaceFile(file);
-      return;
+    const files = Array.isArray(selected) ? selected : [selected];
+    const exists = (file: File) => documents.some((doc) => doc.filename === file.name.trim());
+    const replacements = files.filter(exists);
+    for (const file of files.filter((f) => !exists(f))) await uploadFileConfirmed(file);
+    if (replacements.length > 0) setPendingReplaceFile(replacements[0]!);
+    if (replacements.length > 1) {
+      toast(`${replacements.length - 1} more file(s) already exist. Upload them one at a time to replace them.`, 'info');
     }
-    void uploadFileConfirmed(file);
   }
 
   async function handleRetry(doc: DocumentItem) {

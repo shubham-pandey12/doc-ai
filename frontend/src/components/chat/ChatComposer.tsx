@@ -1,6 +1,6 @@
 import { useEffect, useRef, type FormEvent, type KeyboardEvent } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowUp, FileText, Loader2 } from 'lucide-react';
+import { ArrowUp, FileText, Square } from 'lucide-react';
 
 interface ChatComposerProps {
   input: string;
@@ -11,10 +11,11 @@ interface ChatComposerProps {
   activeScopeCount: number;
   openDocumentScope: () => void;
   submitQuestion: () => Promise<void>;
+  stopAnswer: () => void;
 }
 
 export function ChatComposer({
-  input, setInput, sending, workspaceReady, hasReadyDocs, activeScopeCount, openDocumentScope, submitQuestion,
+  input, setInput, sending, workspaceReady, hasReadyDocs, activeScopeCount, openDocumentScope, submitQuestion, stopAnswer,
 }: ChatComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   // Give focus back to the input once an answer is done.
@@ -52,6 +53,8 @@ export function ChatComposer({
         <div className="flex items-end gap-2">
           <textarea
             ref={textareaRef}
+            id="chat-question"
+            name="question"
             rows={1}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -74,19 +77,28 @@ export function ChatComposer({
               </button>
             )}
 
-            <motion.button
-              type="submit"
-              whileTap={{ scale: 0.93 }}
-              disabled={sending || !workspaceReady || !input.trim()}
-              aria-label="Send question"
-              className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              {sending ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
+            {sending ? (
+              <motion.button
+                type="button"
+                whileTap={{ scale: 0.93 }}
+                onClick={stopAnswer}
+                aria-label="Stop answer"
+                title="Stop answer"
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)]"
+              >
+                <Square className="h-3.5 w-3.5 fill-current" />
+              </motion.button>
+            ) : (
+              <motion.button
+                type="submit"
+                whileTap={{ scale: 0.93 }}
+                disabled={!workspaceReady || !input.trim()}
+                aria-label="Send question"
+                className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-white transition-colors hover:bg-[var(--accent-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              >
                 <ArrowUp className="h-4 w-4" />
-              )}
-            </motion.button>
+              </motion.button>
+            )}
           </div>
         </div>
       </form>

@@ -30,6 +30,7 @@ export function useChatStream({
   const streamedIds = useRef(new Set<string>());
   /** Suggestions that arrived before their answer was added to the list. */
   const lateFollowUps = useRef(new Map<string, string[]>());
+  const controller = useRef<AbortController | null>(null);
 
   async function submitQuestion(overrideText?: string, retry?: ChatRequest) {
     const question = (retry?.question ?? overrideText ?? input).trim();
@@ -39,6 +40,8 @@ export function useChatStream({
     setError('');
     setFailedRequest(null);
     setSending(true);
+    const abort = new AbortController();
+    controller.current = abort;
 
     const optimisticUserMsg: ChatMessage = {
       id: `temp-${Date.now()}`,
@@ -50,7 +53,7 @@ export function useChatStream({
     if (!overrideText) setInput((draft) => !retry || draft.trim() === question ? '' : draft);
 
     try {
-      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', request, undefined, (event, data) => {
+      const res = await apiStream<{ message: ChatMessage }>('/api/chat/stream', request, abort.signal, (event, data) => {
         if (event === 'status') {
           setLiveStatus(typeof data.label === 'string' ? data.label : null);
           typeReset();
@@ -72,15 +75,18 @@ export function useChatStream({
       setMessages((prev) => [...prev, early ? { ...res.message, followUps: early } : res.message]);
       onAnswer(res.message);
     } catch (err: unknown) {
+      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
+      setInput((draft) => draft || question);
+      // Stopped by the user: the server discards the unfinished answer, so put the question back quietly.
+      if (abort.signal.aborted) return;
       setError(err instanceof Error ? err.message : 'Failed to send question');
       if (err instanceof ApiError && err.code === 'bad_selection') {
         onBadSelection();
       } else {
         setFailedRequest(request);
       }
-      setMessages((prev) => prev.filter((m) => m.id !== optimisticUserMsg.id));
-      setInput((draft) => draft || question);
     } finally {
+      if (controller.current === abort) controller.current = null;
       setSending(false);
       setLiveStatus(null);
       typeReset();
@@ -103,6 +109,10 @@ export function useChatStream({
     }
   }
 
+  function stopAnswer() {
+    controller.current?.abort();
+  }
+
   function dismissError() {
     setError('');
     setFailedRequest(null);
@@ -110,6 +120,6 @@ export function useChatStream({
 
   return {
     input, setInput, sending, liveStatus, hasDraft, typing, streamedIds, error, failedRequest,
-    submitQuestion, clearing, confirmClearChat, dismissError,
+    submitQuestion, stopAnswer, clearing, confirmClearChat, dismissError,
   };
 }

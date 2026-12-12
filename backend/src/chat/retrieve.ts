@@ -213,7 +213,7 @@ export async function retrievePassages(
   const comparing = intent.kind === 'compare';
   const identifiers = identifiersIn(question).slice(0, 4);
   const whole = identifiers.length > 0 ? null : wholeScope(userId, documentIds);
-  if (whole) return { passages: whole };
+  if (whole) return { passages: keywordMatchesFirst(whole, keywordSearch(userId, question, CANDIDATES, documentIds)) };
 
   const queries = [question, ...(intent.parts ?? [])];
   // If the embedding provider is unavailable, search by keywords and rerank the candidates.
@@ -363,6 +363,23 @@ export function trimOverlap(prev: string, next: string): string {
     if (prev.endsWith(next.slice(0, n))) return next.slice(n).trimStart() || next;
   }
   return next;
+}
+
+/**
+ * Whole-scope results list every document in filename order, and a model can overlook a short
+ * document in the middle. Documents with keyword matches for the question go first (best match
+ * first); passages inside each document keep their reading order.
+ */
+export function keywordMatchesFirst(passages: RetrievedPassage[], hitChunkIds: number[]): RetrievedPassage[] {
+  const chunkRank = new Map(hitChunkIds.map((id, i) => [id, i]));
+  const docRank = new Map<string, number>();
+  for (const p of passages) {
+    const r = chunkRank.get(p.chunkId);
+    if (r !== undefined) docRank.set(p.documentId, Math.min(docRank.get(p.documentId) ?? r, r));
+  }
+  if (docRank.size === 0) return passages;
+  const rank = (p: RetrievedPassage) => docRank.get(p.documentId) ?? Number.POSITIVE_INFINITY;
+  return passages.map((p, i) => ({ p, i })).sort((a, b) => rank(a.p) - rank(b.p) || a.i - b.i).map(({ p }) => p);
 }
 
 /**

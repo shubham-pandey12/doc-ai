@@ -6,17 +6,15 @@ interface UploadDropzoneProps {
   fileInputRef: RefObject<HTMLInputElement | null>;
   uploading: boolean;
   uploadsDisabled: boolean;
-  handleSelectedFile: (file: File) => void;
+  handleSelectedFile: (files: File[]) => void;
 }
 
 export function UploadDropzone({ fileInputRef, uploading, uploadsDisabled, handleSelectedFile }: UploadDropzoneProps) {
   const [dragging, setDragging] = useState(false);
 
   function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (file) {
-      handleSelectedFile(file);
-    }
+    const files = Array.from(e.target.files ?? []);
+    if (files.length > 0) handleSelectedFile(files);
   }
 
   function handleDragOver(e: DragEvent<HTMLDivElement>) {
@@ -33,10 +31,8 @@ export function UploadDropzone({ fileInputRef, uploading, uploadsDisabled, handl
     e.preventDefault();
     setDragging(false);
     if (uploadsDisabled) return;
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      handleSelectedFile(file);
-    }
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length > 0) handleSelectedFile(files);
   }
 
   return (
@@ -54,7 +50,10 @@ export function UploadDropzone({ fileInputRef, uploading, uploadsDisabled, handl
     >
       <input
         ref={fileInputRef}
+        id="document-upload"
+        name="documents"
         type="file"
+        multiple
         accept=".pdf,.txt,.md"
         onChange={handleFileChange}
         disabled={uploading || uploadsDisabled}
@@ -79,8 +78,8 @@ export function UploadDropzone({ fileInputRef, uploading, uploadsDisabled, handl
           : uploading
             ? 'Uploading document…'
             : dragging
-              ? 'Drop your file to start indexing'
-              : 'Drag and drop a file here, or browse'}
+              ? 'Drop your files to start indexing'
+              : 'Drag and drop files here, or browse'}
       </p>
       <p className="mt-1 text-xs text-[var(--text-muted)]">
         Private per-user workspace indexing with verifiable page and section citations

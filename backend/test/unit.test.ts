@@ -360,9 +360,23 @@ describe('agent protocol', () => {
     assert.equal(parseToolCall('<tool>not json</tool>'), null);
   });
 
-  it('reads every citation form', async () => {
-    const { citedNumbers } = await import('../src/chat/agent.js');
-    assert.deepEqual(citedNumbers('A [1]. B [2, 4]. C [3][5]. Year [2026] too.').sort((a, b) => a - b), [1, 2, 3, 4, 5, 2026]);
+  it('puts documents with keyword matches first in whole-scope results, keeping reading order', async () => {
+    const { keywordMatchesFirst } = await import('../src/chat/retrieve.js');
+    const p = (chunkId: number, documentId: string) => ({
+      chunkId, documentId, filename: documentId, headingPath: '', kind: 'prose' as const,
+      pageStart: 1, pageEnd: 1, text: String(chunkId), similarity: null, relevance: null,
+    });
+    const passages = [p(1, 'a'), p(2, 'a'), p(3, 'b'), p(4, 'c'), p(5, 'c')];
+    assert.deepEqual(keywordMatchesFirst(passages, [5, 3]).map((x) => x.chunkId), [4, 5, 3, 1, 2]);
+    assert.deepEqual(keywordMatchesFirst(passages, []).map((x) => x.chunkId), [1, 2, 3, 4, 5]);
+  });
+
+  it('renumbers every citation form in reading order', async () => {
+    const { renumberCitations } = await import('../src/chat/agent.js');
+    const known = (n: number) => n >= 1 && n <= 40;
+    const r = renumberCitations('A [13]. B [31, 4]. C [4][13]. D [2; 99]. Year [2026] too.', known);
+    assert.equal(r.content, 'A [1]. B [2][3]. C [3][1]. D [4]. Year [2026] too.');
+    assert.deepEqual(r.order, [13, 31, 4, 2]);
   });
 
   it('resolves document names loosely but never guesses between unrelated files', async () => {

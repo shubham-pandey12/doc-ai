@@ -113,6 +113,7 @@ function ChatWorkspaceInner() {
           activeScopeCount={activeScopeCount}
           openDocumentScope={openDocumentScope}
           submitQuestion={stream.submitQuestion}
+          stopAnswer={stream.stopAnswer}
         />
       </div>
 

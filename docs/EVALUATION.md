@@ -26,10 +26,10 @@ The script selects a mode from [eval/retrieval-baseline.json](../eval/retrieval-
 
 | Mode | Setting | Recall | MRR |
 | --- | --- | ---: | ---: |
-| Default | Positive `WHOLE_CONTEXT_MAX_CHARS` | 1 | 0.1528102119693205 |
+| Default | Positive `WHOLE_CONTEXT_MAX_CHARS` | 1 | 0.44765017117958295 |
 | Ranked search | `WHOLE_CONTEXT_MAX_CHARS=0` | 0.9803921568627451 | 0.9248366013071896 |
 
-In default mode, small scopes are passed to the model whole rather than ranked, so passage order carries no meaning and MRR is low by design. Ranked search is the mode where MRR measures retrieval quality. The baseline file contains recall and MRR only. The latency percentiles come from the current run. Explicit whole-document cases use the document-read path in both modes.
+In default mode, small scopes are passed to the model whole rather than ranked. Documents with keyword matches for the question come first and passages keep reading order inside each document, so MRR is lower than in ranked search by design. Ranked search is the mode where MRR measures retrieval quality. The baseline file contains recall and MRR only. The latency percentiles come from the current run. Explicit whole-document cases use the document-read path in both modes.
 
 ## Automated tests
 
