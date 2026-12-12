@@ -45,14 +45,15 @@ export default function DocumentsPage() {
           >
             <div>
               <h1 className="font-serif text-2xl font-medium tracking-tight text-[var(--text-primary)] sm:text-[28px]">
-                Document Library
+                Your documents
               </h1>
               <p className="mt-1 text-sm text-[var(--text-secondary)]">
-                Upload private PDF, TXT, or Markdown files up to 25 MB. Re-uploading a filename replaces the previous version.
+                Add PDFs, text, or Markdown files (up to 25 MB each) and ask questions about them. Uploading a file
+                with the same name updates it to the latest version.
               </p>
               <p className="mt-1 text-xs text-[var(--text-muted)]">
-                Files are stored only on this machine. To index and answer, document text is sent to Google Gemini
-                (embeddings, summaries, and the passages used for each answer); other users never see it.
+                Your files are private to you. To find answers, relevant text from your documents is processed by
+                Google Gemini.
               </p>
             </div>
             {counts.ready > 0 && (
