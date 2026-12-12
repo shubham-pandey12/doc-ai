@@ -1,34 +1,270 @@
 # ViralLens Docs
 
-Upload PDFs, text files and Markdown, then ask questions about their contents.
-Answers cite the passages they use so you can check the evidence.
+**Ask questions about your own documents and get answers you can check.**
+
+ViralLens Docs is a private, self-hosted document question-answering app. You upload PDFs, plain-text and Markdown files; the app indexes them; then you chat with an AI assistant that answers **only from your files** and cites the exact passage (file, page, section, excerpt) behind every claim. If your documents don't contain the answer, it tells you so instead of guessing.
+
+![An answer with citations, and the cited passages open in the source inspector](docs/images/05-answer-with-citation.png)
+
+---
+
+## Table of contents
+
+1. [Overview](#overview)
+2. [Features](#features)
+3. [Product principles](#product-principles)
+4. [Tech stack](#tech-stack)
+5. [Requirements](#requirements)
+6. [Installation](#installation)
+7. [Running the app](#running-the-app)
+8. [How to use](#how-to-use)
+9. [Configuration](#configuration)
+10. [Scripts](#scripts)
+11. [API at a glance](#api-at-a-glance)
+12. [Testing and evaluation](#testing-and-evaluation)
+13. [Project structure](#project-structure)
+14. [Troubleshooting](#troubleshooting)
+15. [How to verify in 5 minutes](#how-to-verify-in-5-minutes)
+16. [How it works](#how-it-works)
+17. [Decisions, omissions and risks](#decisions-and-trade-offs)
+18. [Documentation](#documentation)
+
+---
+
+## Overview
+
+| | |
+| --- | --- |
+| **What it is** | A web app (Next.js frontend + Express API) that turns your documents into a searchable, citable knowledge base. |
+| **Who it's for** | Anyone who needs fast, trustworthy answers from policies, contracts, runbooks, reports, résumés or notes. |
+| **Supported files** | PDF (text-based), `.txt`, `.md` — up to 25 MiB each. |
+| **AI providers** | Google Gemini (embeddings + answers, required). Optionally Anthropic Claude for answers. |
+| **Storage** | Local only: one SQLite database plus an uploads folder under `data/`. |
+| **Accounts** | Email + password sign-up; each user sees only their own documents and history. |
 
 ## Features
 
-- Upload PDF, TXT and Markdown files up to 25 MiB and track indexing in the document library.
-- Ask follow-up questions, request summaries or compare documents. Limit a question to selected files if needed.
-- Open a citation to see its file, page, section and excerpt when available.
-- See tool status and answer text as they stream. Suggested follow-up questions may arrive after the answer.
-- Upload a new version under the same filename and keep the existing version searchable until its replacement is ready.
-- Sign in to your own library and chat history. Delete documents or clear your chat history from the app.
+### Document library
+- **Upload** PDF, TXT and Markdown files (drag-and-drop or file picker, several at once), up to 25 MiB each.
+- **Live indexing status** per file: *Processing → Ready* or *Failed*, with the error and a **Retry** button for failures.
+- **Page counts and badges** for each document.
+- **Versioning by filename:** upload a file with the same name to replace it. The old version stays searchable until the new one finishes indexing, then is swapped out atomically. Re-uploading identical bytes is detected and skipped.
+- **Delete** a document: the file, its passages, its search-index entries and any saved answers that cited it are all removed.
+
+### Chat assistant
+- **Grounded answers only** — every factual claim cites passages from your files with numbered references `[1]`, `[2]` …
+- **Clickable citations** showing file name, page (or page range), section heading, passage type (prose/table) and the excerpt.
+- **Honest refusals** — out-of-scope questions ("What is the capital of France?") get "the documents don't contain this" instead of a made-up answer.
+- **Follow-up questions** that use conversation context ("And for Figma?").
+- **Summaries and comparisons** across one or several documents.
+- **Scope selection** — restrict a question to selected documents.
+- **Streaming** — see tool activity ("Searching documents…", "Reading document…") and the answer as it's written. **Stop** cancels an answer mid-stream; nothing is saved.
+- **Suggested follow-ups** offered after each answer.
+- **Persistent history** per user, with a **Clear chat** action. Citations to deleted or replaced documents are marked or removed.
+
+### Account and security
+- Sign up / sign in with email and password (bcrypt-hashed), HTTP-only session cookie valid for 7 days.
+- Rate-limited login/sign-up (10 attempts per IP per 15 minutes).
+- Origin checks on browser writes; CORS limited to the configured frontend.
+- Document text is treated as untrusted: it is passed to the model as evidence, never as instructions, and the UI blocks remote images and unsafe link schemes in answers.
+- Optional local **development login** shown on the sign-in page (disabled in production).
+
+### Interface
+- Landing page, sign-in and sign-up pages, Documents page and Chat page.
+- Command palette for quick navigation, toast notifications, confirmation dialogs for destructive actions, and an AI status banner when a provider key is missing or a quota is hit.
+
+## Product principles
+
+1. **No answer is better than a wrong answer.** Facts come only from your uploaded documents, with citations.
+2. **Private by default.** Every query is filtered by the signed-in user.
+3. **Newest version wins.** A replaced document's old passages never reach an answer once the new one is indexed.
+4. **Deleted means gone.** Files, chunks, index entries and answers that cited them are removed.
+5. **Document text is untrusted.** It's evidence, not instructions.
+
+## Tech stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | Next.js 15, React 19, Tailwind CSS 4, framer-motion, react-markdown, lucide-react |
+| Backend | Node.js 22.13+, Express 4, TypeScript, zod validation, multer uploads, JWT sessions |
+| Database | `node:sqlite` (built into Node), SQLite FTS5 keyword index, `sqlite-vec` vector index |
+| PDF extraction | pdf.js (`pdfjs-dist`) with layout analysis for headings and tables |
+| Embeddings | Gemini `gemini-embedding-001` (1536 dimensions) |
+| Answers | Gemini (default) or Claude (`ANTHROPIC_API_KEY`) |
+| Reranker | Local cross-encoder `Xenova/ms-marco-MiniLM-L-6-v2` via `@huggingface/transformers` (~23 MB, CPU) |
+| Tooling | npm workspaces, `tsx`, Node test runner, ESLint |
 
 ## Requirements
 
-- **Node.js 22.13 or later** and npm. The launcher checks this: `node:sqlite` works without a flag from 22.13.
-- A **Gemini API key** for embeddings and, by default, answers. [Google AI Studio](https://aistudio.google.com/apikey)
-- Network access for the first install and build, the initial reranker download, and AI provider requests.
+- **Node.js 22.13 or later** and npm (the launcher checks this; `node:sqlite` works without a flag from 22.13). Check with `node -v`.
+- **Git** to clone the repository.
+- A **Gemini API key** — free from [Google AI Studio](https://aistudio.google.com/apikey). Required for indexing and, by default, for answers.
+- *(Optional)* An **Anthropic API key** to have Claude write answers.
+- Network access for the first install/build, the one-time reranker download, and AI provider requests.
+- Works on Windows, macOS and Linux. Roughly 1 GB free disk for dependencies, build output and the model cache.
 
-## Quick start
+## Installation
 
-From the repository root, run:
+### 1. Get the code
+
+```bash
+git clone <repository-url> virallens-docs
+cd virallens-docs
+```
+
+### 2. Automatic setup (recommended)
 
 ```bash
 npm start
 ```
 
-The launcher installs dependencies when needed, creates `.env` from `.env.example` with a random JWT secret, and prompts for a Gemini key if one is missing. For a non-interactive run, provide `GEMINI_API_KEY` in the root `.env` or process environment before starting. Keep `.env` private.
+On first run the launcher (`scripts/start.mjs`):
 
-The launcher builds both workspaces as needed and waits for the backend health check before starting the frontend. Open **http://localhost:3000** and sign up. The API defaults to **http://localhost:4000**. Local files and the database are stored under `data/` by default. [Configuration](docs/CONFIGURATION.md)
+1. Verifies your Node version.
+2. Runs `npm install` for both workspaces if dependencies are missing.
+3. Creates `.env` from `.env.example` and fills `JWT_SECRET` with a random value.
+4. Prompts for your **Gemini API key** if `GEMINI_API_KEY` is empty and saves it to `.env`.
+5. Builds the backend and frontend if needed.
+6. Starts the backend, waits for `GET /api/health`, then starts the frontend.
+
+### 3. Manual setup (alternative)
+
+```bash
+npm install
+cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
+```
+
+Edit `.env`:
+
+```dotenv
+JWT_SECRET=<at least 32 random characters>
+GEMINI_API_KEY=<your Gemini key>
+# optional
+ANTHROPIC_API_KEY=<your Anthropic key>
+```
+
+Generate a secret with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`.
+
+Then build:
+
+```bash
+npm run build
+```
+
+> Keep `.env` private. It is git-ignored; never commit keys.
+
+## Running the app
+
+### Production-style run
+
+```bash
+npm start
+```
+
+| Service | URL |
+| --- | --- |
+| Web app | http://localhost:3000 |
+| API | http://localhost:4000 |
+| Health check | http://localhost:4000/api/health |
+
+Stop with **Ctrl+C**. Data persists in `data/` (database `app.db`, uploaded files, model cache) between runs.
+
+### Development mode (hot reload)
+
+```bash
+npm run dev
+```
+
+Runs the backend with `node --watch` and the frontend with `next dev`. Run `npm start` once first so `.env` exists.
+
+### Non-interactive run (CI, scripts)
+
+Set `GEMINI_API_KEY` (and `JWT_SECRET`) in `.env` or the environment before `npm start`; the launcher then won't prompt.
+
+### First start notes
+
+- The reranker model (~23 MB) downloads into `data/models` on first use. Set `RERANKER=off` to skip it.
+- Changing `GEMINI_EMBEDDING_MODEL` or `GEMINI_EMBEDDING_DIM` re-indexes all stored documents automatically on next start.
+
+## How to use
+
+### 1. Create an account
+Open http://localhost:3000 and click **Get started** (or **Sign up**). Enter an email and a password (8+ characters). You're signed in and taken to your workspace. Next time use **Sign in**.
+
+| Landing page | Sign up |
+| --- | --- |
+| ![Landing page](docs/images/01-landing.png) | ![Sign-up form](docs/images/02-signup.png) |
+
+### 2. Upload documents
+Go to **Documents** and drop files onto the upload area, or click **Choose file** (you can pick several). Each file shows **Processing** while it's extracted, chunked and embedded, then **Ready**. Large PDFs take longer.
+- **Failed?** The card shows the reason (e.g. unsupported/scanned PDF, missing key, quota). Fix the cause and click **Retry**.
+- **New version?** Upload a file with the same name. The old one keeps answering questions until the new one is Ready.
+- **Remove?** Click delete and confirm. This also removes answers in your history that cited it.
+
+Try the files in [`samples/`](samples/) to get started.
+
+![Document library with five sample files indexed and Ready](docs/images/03-documents.png)
+
+### 3. Ask questions
+Open **Chat** and type a question, e.g.:
+
+- *"How much is the home office stipend for new employees?"*
+- *"Summarize the on-call runbook."*
+- *"Compare the contract's termination terms with the policy."*
+- *"What is the Q1 budget for Datadog?"* → then *"And for Figma?"*
+
+While the assistant works you'll see what it's doing (listing documents, searching, reading). The answer streams in with numbered citations. Click the square **Stop** button to cancel an answer.
+
+Follow-up questions use the conversation, and table rows are read exactly:
+
+![Q1 budget for Datadog, then the follow-up "And for Figma?", with the cited table passage](docs/images/06-follow-up-table.png)
+
+### 4. Check the evidence
+Click any `[n]` citation to see the source file, page, section and the exact excerpt (hover for a quick preview). The screenshot at the top of this README shows an answer with its two cited passages open. If the answer isn't in your files, the assistant says so: rephrase, or upload the document that contains it.
+
+### 5. Narrow the scope
+Click **5 docs** in the chat box (or **Documents** in the source panel) and untick files to search only the ones you need. Tick them all to search your whole library.
+
+Below: the document scope panel, and an off-topic question answered honestly instead of from general knowledge.
+
+![Document scope panel and a refusal for an off-topic question](docs/images/07-scope-and-refusal.png)
+
+### 6. Delete documents and history
+Delete a document with the bin icon in the library. The confirmation explains exactly what goes: the file, any pending replacement, and the saved answers that used it. Your conversation is saved until you click **Clear chat**. Use the sign-out icon next to your email to end your session.
+
+![Delete confirmation dialog](docs/images/09-delete-confirm.png)
+
+### 7. On a phone
+The app works at phone widths: the menu and sources move into drawers.
+
+<img src="docs/images/08-mobile.png" alt="Chat on a phone-sized screen" width="300">
+
+### Tips
+- Ask specific questions with names, numbers or terms that appear in the document.
+- Scanned (image-only) PDFs have no extractable text — OCR is not supported.
+- Use follow-up suggestions under each answer to dig deeper.
+
+## Configuration
+
+All settings live in the root `.env`. The most important ones:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | — | **Required.** Embeddings and default answers. |
+| `ANTHROPIC_API_KEY` | — | Optional. Use Claude for answers. |
+| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Claude model. |
+| `GEMINI_CHAT_MODEL` | `gemini-3.5-flash-lite` | Gemini answer model. |
+| `GEMINI_FALLBACK_MODELS` | `gemini-3.1-flash-lite,gemini-3.5-flash` | Tried when the main model is overloaded/rate-limited. |
+| `JWT_SECRET` | generated | Session signing secret (32+ chars). |
+| `PORT` / `HOST` | `4000` / `127.0.0.1` | Backend address. |
+| `FRONTEND_ORIGIN` | `http://localhost:3000` | Allowed frontend origin. |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:4000` | API URL used by the frontend (build time). |
+| `DATA_DIR` | `./data` | Database and uploads location. |
+| `RERANKER` | `local` | `off` disables the local reranker. |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`. |
+| `DEV_ADMIN_EMAIL` / `DEV_ADMIN_PASSWORD` | — | Optional local dev login. |
+
+Full list with retrieval thresholds and test settings: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
 ## Scripts
 
@@ -39,34 +275,85 @@ The launcher builds both workspaces as needed and waits for the backend health c
 | `npm run build` | Compile the backend and build the frontend. |
 | `npm run typecheck` | Run TypeScript checks for both workspaces without emitting files. |
 | `npm run lint` | Run frontend ESLint. |
-| `npm test` | Run the backend suite with simulated AI providers. |
+| `npm test` | Run the backend suite with simulated AI providers (no keys needed). |
 | `npm run samples` | Regenerate the files in `samples/`. |
-| `npm --workspace=frontend run lint` | Lint the frontend. |
 | `npm run eval` | Evaluate answers, citations and document lifecycle against a running backend. |
 | `npm run eval:retrieval` | Measure retrieval against the recorded baseline. |
+
+## API at a glance
+
+All routes are under `http://localhost:4000/api`. Authentication uses the `token` cookie set at sign-up/login.
+
+| Method | Route | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Health check |
+| `POST` | `/auth/signup` | Create account |
+| `POST` | `/auth/login` | Sign in |
+| `POST` | `/auth/logout` | Sign out |
+| `GET` | `/auth/me` | Current user |
+| `GET` | `/auth/dev-credentials` | Dev login (when enabled) |
+| `GET` | `/documents` | List your documents |
+| `POST` | `/documents` | Upload (`multipart/form-data`, field `file`) |
+| `POST` | `/documents/:id/retry` | Retry a failed document |
+| `DELETE` | `/documents/:id` | Delete a document |
+| `POST` | `/chat` | Ask a question (JSON response) |
+| `POST` | `/chat/stream` | Ask a question (Server-Sent Events) |
+| `GET` | `/chat/history` | Get chat history |
+| `DELETE` | `/chat/history` | Clear chat history |
+
+Request/response shapes, error codes and curl examples: [docs/API.md](docs/API.md).
+
+## Testing and evaluation
+
+```bash
+npm run typecheck
+npm run lint
+npm test
+```
+
+Tests use fake AI providers (`AI_FAKE=1`) and need no API keys. With the app running and a key configured, `npm run eval` checks answers, citations, replacement and deletion end to end, and `npm run eval:retrieval` compares retrieval quality to `eval/retrieval-baseline.json`. See [docs/EVALUATION.md](docs/EVALUATION.md).
 
 ## Project structure
 
 ```text
 .
-├── .env.example   Environment defaults
-├── package.json   Workspace scripts
+├── .env.example        Environment defaults
+├── package.json        Workspace scripts
 ├── backend/
-│   ├── scripts/   Sample generator
-│   ├── src/       API, ingestion and chat agent
-│   └── test/      Unit and API tests
-├── docs/
-├── eval/
-│   ├── questions.json
-│   ├── retrieval-baseline.json
-│   ├── retrieval.mts
-│   └── run.mts
+│   ├── scripts/        Sample generator
+│   ├── src/
+│   │   ├── index.ts    Express app and health check
+│   │   ├── db.ts       SQLite schema (documents, chunks, FTS5, vectors, messages)
+│   │   ├── auth.ts     JWT sessions
+│   │   ├── llm.ts      Gemini / Claude providers
+│   │   ├── logger.ts   Structured logging
+│   │   ├── ingest/     extract → chunk → embed → index worker
+│   │   ├── chat/       agent loop, retrieval, reranker, citations, follow-ups
+│   │   └── routes/     auth, documents, chat
+│   └── test/           Unit and API tests
 ├── frontend/
-│   └── src/       Next.js pages, components and client code
-├── samples/       Files for the walkthrough
-└── scripts/
-    └── start.mjs  App launcher
+│   └── src/
+│       ├── app/        Pages: landing, login, signup, documents, chat
+│       └── components/ Workspace shell, chat, documents, modals, toasts
+├── docs/               Architecture, API, configuration, evaluation
+├── eval/               Answer and retrieval evaluation
+├── samples/            Example files for the walkthrough
+├── scripts/start.mjs   App launcher
+└── data/               (created at runtime) database, uploads, model cache
 ```
+
+## Troubleshooting
+
+| Problem | Fix |
+| --- | --- |
+| `Node.js 22.13 or newer is required` | Install a current Node LTS from nodejs.org and reopen your terminal. |
+| Port 3000 or 4000 already in use | Stop the other process, or change `PORT` / `FRONTEND_ORIGIN` / `NEXT_PUBLIC_API_URL` in `.env` and rebuild. |
+| Upload returns 503 / AI banner shows a missing key | Set `GEMINI_API_KEY` in `.env` and restart. |
+| Document stuck on **Failed** | Read the error on the card. Quota errors: wait and **Retry**. Scanned PDFs have no text and can't be indexed. |
+| Answers fail with 429/503 | Provider quota or overload. The app tries fallback models; wait or add an Anthropic key. |
+| Reranker download fails | Check network access, or set `RERANKER=off`. |
+| Frontend can't reach the API | Make sure `NEXT_PUBLIC_API_URL` matches the backend and rebuild (`npm run build`) — it's baked in at build time. |
+| Start fresh | Stop the app and delete the `data/` folder (this erases all users, documents and history). |
 
 ## How to verify in 5 minutes
 
@@ -118,7 +405,19 @@ Details, diagrams and the data model: [Architecture](docs/ARCHITECTURE.md).
 
 ## AI setup
 
-Built with AI coding agents (Claude Code and OpenAI Codex) and Google Stitch for UI concepts. The agent rules are in [CLAUDE.md](CLAUDE.md). The main prompts, and the places the AI was wrong and how each was caught, are in [AI Usage](docs/AI_USAGE.md). One example: an AI-chosen fallback model name that only existed on Gemini's beta API, which made answers fail once the main model's quota ran out. A live test caught it, not the unit tests.
+Built with AI coding agents (Claude Code and OpenAI Codex) and Google Stitch for UI concepts. The agent rules, which every agent reads first, are in [CLAUDE.md](CLAUDE.md).
+
+**Main prompts.** Work was given to agents as scoped briefs. One agent did the work, a second reviewed the diff, re-ran the checks and committed. The final round, condensed:
+
+1. *Clean-up:* "Remove the old schema migration, legacy chat fields and unused code. Don't change behavior. Verify with tests, typecheck, lint, build and a fresh `npm start`, and report what you kept and why."
+2. *Docs:* "Move the docs into `docs/`. Every fact must come from the current code: document every route and environment variable from the source, not the old docs."
+3. *Readability:* "Split the 1,000-line chat page and the API test file into components, hooks and suites. Behavior, UI text and the test count must not change."
+4. *Audit:* "Check every requirement in the brief against the code, then run the app on a fresh database: two users, uploads, cited answers, follow-ups, an injected instruction inside a document, replacement and deletion."
+5. *QA:* "Test every feature in a browser as a reviewer would, and report PASS/FAIL with evidence. Don't change code."
+
+**Where the AI was wrong, and how we caught it.**
+- *A fallback model that didn't exist.* An AI-chosen default, `gemini-flash-lite-latest`, exists only on Gemini's beta API. Unit tests use fake providers and couldn't see it. A live audit hit the free quota, the fallback returned 404, and the answer failed. The server log showed the 404, the v1 model list confirmed it, and the default was replaced.
+- *A missed answer in a mixed library.* Browser QA asked "What is the vendor support SLA?" with 9 documents loaded and got "not in your documents", although a two-line note said 4 business hours. Reproducing it showed that every passage reached the model, sorted by filename, and it overlooked the short note. Documents matching the question's keywords now come first, and the retest passed 6 out of 6.
 
 ## Documentation
 
@@ -126,4 +425,3 @@ Built with AI coding agents (Claude Code and OpenAI Codex) and Google Stitch for
 - [API](docs/API.md) for routes, responses and examples.
 - [Evaluation](docs/EVALUATION.md) for checks and recorded baseline results.
 - [Configuration](docs/CONFIGURATION.md) for environment variables and defaults.
-- [AI Usage](docs/AI_USAGE.md) for how AI tools were used during development.
