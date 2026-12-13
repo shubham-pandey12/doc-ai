@@ -59,7 +59,7 @@ it('survives provider failures without burning quota: keyword fallback and a per
   const address = provider.address();
   assert.ok(address && typeof address !== 'string');
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-failure-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-failure-'));
   const port = providerPort + 1;
   const baseUrl = `http://127.0.0.1:${port}`;
   let log = '';

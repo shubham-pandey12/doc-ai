@@ -1,8 +1,8 @@
-# ViralLens Docs
+# docAi
 
 **Ask questions about your own documents and get answers you can check.**
 
-ViralLens Docs is a private, self-hosted document question-answering app. You upload PDFs, plain-text and Markdown files; the app indexes them; then you chat with an AI assistant that answers **only from your files** and cites the exact passage (file, page, section, excerpt) behind every claim. If your documents don't contain the answer, it tells you so instead of guessing.
+docAi is a private, self-hosted document question-answering app. You upload PDFs, plain-text and Markdown files; the app indexes them; then you chat with an AI assistant that answers **only from your files** and cites the exact passage (file, page, section, excerpt) behind every claim. If your documents don't contain the answer, it tells you so instead of guessing.
 
 ![An answer with citations, and the cited passages open in the source inspector](docs/images/05-answer-with-citation.png)
 
@@ -108,8 +108,8 @@ ViralLens Docs is a private, self-hosted document question-answering app. You up
 ### 1. Get the code
 
 ```bash
-git clone <repository-url> virallens-docs
-cd virallens-docs
+git clone <repository-url> docai
+cd docai
 ```
 
 ### 2. Automatic setup (recommended)

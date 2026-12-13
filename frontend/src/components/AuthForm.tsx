@@ -62,7 +62,7 @@ export function AuthForm({ mode }: AuthFormProps) {
       .catch(() => setDevCredentials(null));
   }, [isSignup]);
 
-  const heading = isSignup ? 'Create your account' : 'Sign in to ViralLens Docs';
+  const heading = isSignup ? 'Create your account' : 'Sign in to docAi';
   const subtitle = isSignup
     ? 'Start uploading private documents and verifying AI answers.'
     : 'Enter your account credentials to open your workspace.';

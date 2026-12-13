@@ -88,7 +88,7 @@ export function LandingDetails() {
               Privacy &amp; Grounding Principles
             </h2>
             <p className="mt-3 text-sm leading-relaxed text-[var(--text-secondary)]">
-              Every design decision reflects how ViralLens Docs actually stores, indexes, and
+              Every design decision reflects how docAi actually stores, indexes, and
               retrieves your data—no inflated claims.
             </p>
           </motion.div>

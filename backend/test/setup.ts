@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-test-'));
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-test-'));
 
 process.env.NODE_ENV = 'test';
 process.env.AI_FAKE = '1';

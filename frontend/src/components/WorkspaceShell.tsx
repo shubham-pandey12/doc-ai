@@ -378,7 +378,7 @@ export function WorkspaceShell({
               <Menu className="h-5 w-5" />
             </button>
             <span className="truncate font-serif text-lg font-medium text-[var(--text-primary)]">
-              {mobileHeaderTitle ?? 'ViralLens Docs'}
+              {mobileHeaderTitle ?? 'docAi'}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">

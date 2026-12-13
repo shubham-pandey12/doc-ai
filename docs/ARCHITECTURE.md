@@ -1,6 +1,6 @@
 # Architecture
 
-ViralLens Docs is an npm-workspaces monorepo. The Next.js frontend handles authentication, the document library and chat. The Express backend manages sessions, ingestion, retrieval, model calls and persistence. SQLite, uploaded files and the reranker cache live on the backend machine.
+docAi is an npm-workspaces monorepo. The Next.js frontend handles authentication, the document library and chat. The Express backend manages sessions, ingestion, retrieval, model calls and persistence. SQLite, uploaded files and the reranker cache live on the backend machine.
 
 ## Stack
 

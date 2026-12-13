@@ -78,7 +78,7 @@ it('uses embeddings for uploads and calls the generation endpoint only for a que
   const address = provider.address();
   assert.ok(address && typeof address !== 'string');
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-upload-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-upload-'));
   const port = providerPort;
   const baseUrl = `http://127.0.0.1:${port}`;
   let log = '';

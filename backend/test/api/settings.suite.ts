@@ -161,7 +161,7 @@ it('uses per-user Gemini keys with env fallback, isolates users, and tests conne
   const stubBaseUrl = `http://127.0.0.1:${address.port}`;
 
   async function startServer(port: number, envGeminiKey: string) {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-settings-'));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-settings-'));
     let log = '';
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: backendDir,

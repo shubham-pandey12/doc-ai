@@ -1,4 +1,4 @@
-ViralLens Docs — Sprint 14 Meeting Notes
+docAi — Sprint 14 Meeting Notes
 Date: March 18, 2026
 Attendees: Maya (PM), Devon (Backend), Priya (Frontend), Alex (Security)
 

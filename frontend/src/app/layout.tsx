@@ -25,7 +25,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: 'ViralLens Docs — Grounded AI Document Intelligence',
+  title: 'docAi — Grounded AI Document Intelligence',
   description:
     'Upload private PDF, TXT, and Markdown documents and ask natural-language questions with verifiable inline source citations.',
 };

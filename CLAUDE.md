@@ -4,7 +4,7 @@ Guidance for AI coding agents (Claude Code, Codex and similar) working in this r
 
 ## What this project is
 
-ViralLens Docs: people sign up, upload their own documents (PDF, TXT, Markdown) and ask questions about them. Answers come only from those documents and cite the passages they use. It is a retrieval-augmented generation (RAG) app built from scratch: no "chat with your docs" framework or template.
+docAi: people sign up, upload their own documents (PDF, TXT, Markdown) and ask questions about them. Answers come only from those documents and cite the passages they use. It is a retrieval-augmented generation (RAG) app built from scratch: no "chat with your docs" framework or template.
 
 ## Product rules
 

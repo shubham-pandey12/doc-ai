@@ -105,7 +105,7 @@ export function createApiSuite() {
   let serverLog = '';
 
   before(async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-api-'));
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-api-'));
     server = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: backendDir,
       env: { ...process.env, DATA_DIR: dir, PORT: String(port), LOG_LEVEL: 'info', FRONTEND_ORIGIN: 'http://localhost:3000' },

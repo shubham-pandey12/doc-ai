@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'virallens-eval-'));
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'docai-eval-'));
 process.env.DATA_DIR = tmp;
 process.env.MODELS_DIR ??= path.join(ROOT, 'data', 'models');
 // Sample files only: repeated runs reuse their embeddings instead of spending quota again.

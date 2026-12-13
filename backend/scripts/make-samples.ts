@@ -32,11 +32,11 @@ async function createSamplePolicy(): Promise<void> {
 
   const pagesContent = [
     {
-      heading: 'ViralLens Remote Work & Equipment Policy',
+      heading: 'docAi Remote Work & Equipment Policy',
       sections: [
         {
           title: '1. Purpose and Scope',
-          body: 'This policy defines expectations for remote and hybrid employees at ViralLens Inc. All full-time staff and contractors working outside the San Francisco headquarters must follow these guidelines for working hours, communication, and company-issued hardware.',
+          body: 'This policy defines expectations for remote and hybrid employees at docAi Inc. All full-time staff and contractors working outside the San Francisco headquarters must follow these guidelines for working hours, communication, and company-issued hardware.',
         },
         {
           title: '2. Core Collaboration Hours',
@@ -57,11 +57,11 @@ async function createSamplePolicy(): Promise<void> {
         },
         {
           title: '5. Network and Travel Policy',
-          body: 'When working from public Wi-Fi networks, employees must connect through the ViralLens WireGuard VPN before accessing internal dashboards or repositories. International remote work is permitted for up to 30 calendar days per year with prior manager and legal approval.',
+          body: 'When working from public Wi-Fi networks, employees must connect through the docAi WireGuard VPN before accessing internal dashboards or repositories. International remote work is permitted for up to 30 calendar days per year with prior manager and legal approval.',
         },
         {
           title: '6. Lost or Stolen Hardware',
-          body: 'Any lost or stolen company device must be reported to security@virallens.example within 4 hours of discovery so IT can remotely lock and wipe the machine. Replacement hardware is shipped via overnight courier.',
+          body: 'Any lost or stolen company device must be reported to security@docai.example within 4 hours of discovery so IT can remotely lock and wipe the machine. Replacement hardware is shipped via overnight courier.',
         },
       ],
     },
@@ -74,11 +74,11 @@ async function createSamplePolicy(): Promise<void> {
         },
         {
           title: '8. Internet and Coworking Reimbursement',
-          body: 'ViralLens reimburses up to $100 per month for residential high-speed internet and up to $250 per month for coworking space day passes. Monthly reimbursement claims are processed on the last business day of each month.',
+          body: 'docAi reimburses up to $100 per month for residential high-speed internet and up to $250 per month for coworking space day passes. Monthly reimbursement claims are processed on the last business day of each month.',
         },
         {
           title: '9. Policy Review',
-          body: 'People Operations reviews this policy annually in January. Questions or exception requests may be directed to people-ops@virallens.example. Effective Date: January 15, 2026.',
+          body: 'People Operations reviews this policy annually in January. Questions or exception requests may be directed to people-ops@docai.example. Effective Date: January 15, 2026.',
         },
       ],
     },
@@ -133,7 +133,7 @@ async function createSampleTable(): Promise<void> {
   const page = pdf.addPage([612, 792]);
   let y = 748;
 
-  page.drawText('ViralLens Quarterly Cloud & Vendor Budget Report (Q1 2026)', {
+  page.drawText('docAi Quarterly Cloud & Vendor Budget Report (Q1 2026)', {
     x: 40,
     y,
     size: 14,
@@ -192,7 +192,7 @@ async function createSampleTable(): Promise<void> {
     'Engineering cloud compute spend in US-East and EU-West is capped at $42,500 for Q1 2026, with automatic billing alerts triggered at 80% utilization. Any reserved instance commitments over $15,000 require VP Engineering and Finance sign-off prior to execution.',
     'Data Science allocates $12,200 to OpenAI text-embedding-3-small batch indexing and $18,900 to Anthropic Claude API inference. Cost per thousand indexed documents is tracked weekly to keep gross margins above 78% across all enterprise tiers.',
     'Security is evaluating Cloudflare Zero Trust for contractor VPN replacement; once approved, legacy bastion hosts will be decommissioned by the end of Q2 2026. Customer Support renewal with Zendesk Suite Pro includes 25 agent seats and automated SLA reporting.',
-    'All vendor invoices must reference a valid purchase order number and be submitted to accounts-payable@virallens.example on Net-30 terms. Quarterly variance reviews occur on the first Tuesday of April, July, October, and January.',
+    'All vendor invoices must reference a valid purchase order number and be submitted to accounts-payable@docai.example on Net-30 terms. Quarterly variance reviews occur on the first Tuesday of April, July, October, and January.',
     'Department leads must reconcile actual spend against budgeted amounts within 10 business days of quarter close. Unused budget does not automatically roll over into the following quarter unless explicitly approved by the CFO.',
   ];
 
@@ -210,7 +210,7 @@ async function createSampleTable(): Promise<void> {
 
 async function createSampleNotes(): Promise<void> {
   const content = [
-    'ViralLens Docs — Sprint 14 Meeting Notes',
+    'docAi — Sprint 14 Meeting Notes',
     'Date: March 18, 2026',
     'Attendees: Maya (PM), Devon (Backend), Priya (Frontend), Alex (Security)',
     '',

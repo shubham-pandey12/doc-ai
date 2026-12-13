@@ -1,6 +1,6 @@
-# Master Services Agreement — Brightwater Design Studio and ViralLens Inc.
+# Master Services Agreement — Brightwater Design Studio and docAi Inc.
 
-This Master Services Agreement ("Agreement") is entered into on February 2, 2026 between Brightwater Design Studio LLC ("Provider") and ViralLens Inc. ("Client").
+This Master Services Agreement ("Agreement") is entered into on February 2, 2026 between Brightwater Design Studio LLC ("Provider") and docAi Inc. ("Client").
 
 ## 1. Term
 The Agreement starts on the effective date and continues for 18 months. It renews automatically for successive 12-month periods unless either party gives written notice of non-renewal at least 60 days before the end of the current period.

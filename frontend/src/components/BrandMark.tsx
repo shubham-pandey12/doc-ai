@@ -24,7 +24,7 @@ export function BrandMark({ href, subtitle, compact = false }: BrandMarkProps) {
             compact ? 'text-sm' : 'text-[15px]'
           }`}
         >
-          ViralLens Docs
+          docAi
         </span>
         {subtitle && (
           <span className="text-[11px] font-normal text-[var(--text-muted)]">{subtitle}</span>
