@@ -18,16 +18,17 @@ docAi is a private, self-hosted document question-answering app. You upload PDFs
 6. [Installation](#installation)
 7. [Running the app](#running-the-app)
 8. [How to use](#how-to-use)
-9. [Configuration](#configuration)
-10. [Scripts](#scripts)
-11. [API at a glance](#api-at-a-glance)
-12. [Testing and evaluation](#testing-and-evaluation)
-13. [Project structure](#project-structure)
-14. [Troubleshooting](#troubleshooting)
-15. [How to verify in 5 minutes](#how-to-verify-in-5-minutes)
-16. [How it works](#how-it-works)
-17. [Decisions, omissions and risks](#decisions-and-trade-offs)
-18. [Documentation](#documentation)
+9. [Deployment](#deployment)
+10. [Configuration](#configuration)
+11. [Scripts](#scripts)
+12. [API at a glance](#api-at-a-glance)
+13. [Testing and evaluation](#testing-and-evaluation)
+14. [Project structure](#project-structure)
+15. [Troubleshooting](#troubleshooting)
+16. [How to verify in 5 minutes](#how-to-verify-in-5-minutes)
+17. [How it works](#how-it-works)
+18. [Decisions, omissions and risks](#decisions-and-trade-offs)
+19. [Documentation](#documentation)
 
 ---
 
@@ -257,6 +258,10 @@ The app works at phone widths: the menu and sources move into drawers.
 - Scanned (image-only) PDFs have no extractable text — OCR is not supported.
 - Use follow-up suggestions under each answer to dig deeper.
 
+## Deployment
+
+To put docAi online for free (Oracle Cloud Always Free VM, DuckDNS domain, HTTPS with Caddy), follow [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). On the server it is one command: `DOMAIN=<your domain> bash deploy/setup.sh`.
+
 ## Configuration
 
 All settings live in the root `.env`. The most important ones:
@@ -444,3 +449,4 @@ Built with AI coding agents (Claude Code and OpenAI Codex) and Google Stitch for
 - [API](docs/API.md) for routes, responses and examples.
 - [Evaluation](docs/EVALUATION.md) for checks and recorded baseline results.
 - [Configuration](docs/CONFIGURATION.md) for environment variables and defaults.
+- [Deployment](docs/DEPLOYMENT.md) for a free Oracle Cloud + DuckDNS + Caddy setup.

@@ -57,7 +57,8 @@ frontend/src/
   components/         UI; AiSettingsModal.tsx for per-user Gemini key/model; chat/MarkdownAnswer.tsx renders answers and citation chips safely
   lib/                api.ts (fetch + SSE client), hooks (useChatStream, useDocuments, useGeminiKey, ...), types.ts
 eval/                 Question set, retrieval and end-to-end evaluation scripts
-docs/                 ARCHITECTURE, API, CONFIGURATION, EVALUATION
+docs/                 ARCHITECTURE, API, CONFIGURATION, EVALUATION, DEPLOYMENT
+deploy/               Free VM deployment: setup.sh, update.sh, Caddyfile, pm2 ecosystem.config.cjs
 samples/              Demo documents used by the walkthrough, evals and manual checks
 scripts/start.mjs     The one-command launcher
 ```

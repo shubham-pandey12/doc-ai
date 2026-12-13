@@ -1,0 +1,16 @@
+# One domain for both apps, so the session cookie is same-origin.
+# The frontend has no /api routes, so every /api request goes to the backend.
+{$DOMAIN} {
+	encode gzip
+	request_body /api/* {
+		max_size 60MB
+	}
+	handle /api/* {
+		reverse_proxy localhost:4000 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy localhost:3000
+	}
+}
